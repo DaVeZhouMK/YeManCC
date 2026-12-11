@@ -5,7 +5,7 @@ struct SgResumeClassificationState {
     std::atomic<unsigned long long> generation{0},observedGeneration{0};
     std::atomic<ULONGLONG> retrySuspendBoundary{0};
     ULONGLONG origin=0,attemptTick=0,firstReceiptTick=0,deadlineTick=0,interactiveReceiptTick=0,retrySuspendSequence=0;
-    ULONGLONG firstReceiptFileTime=0; // Original PBT receipt; UI-owned, never refreshed by duplicates.
+    ULONGLONG firstReceiptFileTime=0,interactiveReceiptFileTime=0; // Original PBT receipts; UI-owned, never refreshed by duplicates.
     std::atomic<ULONGLONG> nonUserWakeEntry{0}; // Existing classifier, observation-only entry anchor.
     bool entryObservation=false; // UI-only, original short window after resource recovery
     ULONGLONG entryExitFileTime=0;
@@ -379,6 +379,19 @@ static void sgFinishResumeClassification(const char* reason,ULONGLONG acceptedBu
     // A validated 507 can finish a newer wake, but it cannot rejuvenate the
     // old interactive PBT. An untimed veto grants no new recovery boundary.
     const auto completionReceipt=acceptedButtonMessage&&confirmedUserWake?receiptWake:firstReceipt;
+    const auto interactiveAt=g_sgResumeClassification.interactiveReceiptFileTime;
+    const auto qualifiedEntry=sgLatestKernelControlSuspendEntryFileTime();
+    const auto nativeSuspend=g_sleepPowerDispatch.latestSleepBoundary();
+    // Win5 can issue even RESUMESUSPEND during the entry edge. A timer or
+    // delayed delivery does not make that receipt a game wake. Reuse the
+    // classifier's existing ambiguity interval, measured from original entry
+    // (or the newer Native Suspend), never from processing/Ready time.
+    const auto gameEntry=(std::max)(qualifiedEntry,nativeSuspend?nativeSuspend.fileTime100ns:0ULL);
+    const bool interactiveBeyondEntry=interactive&&interactiveAt&&interactiveAt>=firstReceipt&&
+        interactiveAt>gameEntry&&interactiveAt<=sgNowFileTime()&&
+        interactiveAt-gameEntry>=SG_NON_USER_WAKE_CLASSIFY_MS*10000ULL;
+    const bool gameReadyOnly=receiptOrigin&&qualifiedEntry==receiptOrigin&&
+        !confirmedUserWake&&!interactiveBeyondEntry;
     const auto completionCurrent=[&](const char* stage) {
         if(generation!=currentPowerGeneration()||g_exitRequested.load(std::memory_order_acquire))return false;
         const auto entry=sgLatestKernelControlSuspendEntryFileTime();
@@ -432,14 +445,15 @@ static void sgFinishResumeClassification(const char* reason,ULONGLONG acceptedBu
         observe("steam-interactive",[&]{sleepRecoveryAutoInteractiveResume(generation,PBT_APMRESUMESUSPEND,interactive);});
     if(!completionCurrent("after-steam-interactive"))return;
     observe("completion-journal",[&]{sgRecordFact("resume-classification-complete",{{"generation",generation},{"reason",reason?reason:"unknown"},
-        {"confirmedUserWake",confirmedUserWake},{"originalHumanIntent100ns",receiptOrigin},
+        {"confirmedUserWake",confirmedUserWake},{"gameReadyOnly",gameReadyOnly},
+        {"interactiveReceiptFileTime100ns",interactiveAt},{"originalHumanIntent100ns",receiptOrigin},
         {"powerButtonWake100ns",receiptWake},{"observedPowerButtonWake100ns",buttonWake},
         {"timeoutObservationRetained",timeoutRetained},
         {"entryObservationRetained",entryRetained},{"retryAdmissionRetained",retryAdmissionRetained},{"powerActionDispatched",false},
         {"detailLogsRequired",false},{"mandatoryEvidence",true}});});
     // Final resource recovery uses the original common owner and exact lease.
     if(!completionCurrent("before-common-recovery"))return;
-    handlePowerResumeNotification(SgWork::WakeSuspend,reason);
+    handlePowerResumeNotification(SgWork::WakeSuspend,reason,nullptr,gameReadyOnly);
     // Input Ready may already have been de-duplicated. Notify the existing
     // deferred software consumer in this same generation, without a new budget.
     if(completionCurrent("before-shared-publication")&&sharedSleepWakeClassified(generation))
@@ -465,8 +479,10 @@ static bool sgDeferModernResume(const ymcc::sleeppower::Dispatch::Receipt& recei
        !sgSleepTimeoutSuccessAfter(original))return true; // the accepted retry owns classification
     if(sgResumeClassificationOwned(generation)){
         if(!sgResumeClassificationHeld(generation)){sgStopResumeClassificationWait("known-veto-or-retired");return false;}
-        if(type==PBT_APMRESUMESUSPEND&&!g_sgResumeClassification.interactiveReceiptTick)
+        if(type==PBT_APMRESUMESUSPEND&&receiptTick&&!g_sgResumeClassification.interactiveReceiptTick){
             g_sgResumeClassification.interactiveReceiptTick=receiptTick;
+            g_sgResumeClassification.interactiveReceiptFileTime=receipt.fileTime100ns;
+        }
         return true;
     }
     if((sgSleepRetryActive()&&!unissuedTimeout)||
@@ -508,6 +524,7 @@ static bool sgDeferModernResume(const ymcc::sleeppower::Dispatch::Receipt& recei
     g_sgResumeClassification.firstReceiptFileTime=receipt.fileTime100ns;
     g_sgResumeClassification.deadlineTick=first+SG_NON_USER_WAKE_CLASSIFY_MS;
     g_sgResumeClassification.interactiveReceiptTick=type==PBT_APMRESUMESUSPEND?receiptTick:0;
+    g_sgResumeClassification.interactiveReceiptFileTime=type==PBT_APMRESUMESUSPEND?receipt.fileTime100ns:0;
     g_sgResumeClassification.retrySuspendBoundary.store(retrySuspendBoundary,std::memory_order_release);
     g_sgResumeClassification.retrySuspendSequence=retrySuspendBoundary?suspend.sequence:0;
     g_sgResumeClassification.observedGeneration.store(generation,std::memory_order_release);

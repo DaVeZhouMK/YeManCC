@@ -43,6 +43,10 @@ await check('global mouse defaults to automatic YMCC while retaining saved choic
     [{mouseBackend: 'joyxoff'}, {mouseMode: 'auto', mouseBackend: 'joyxoff'}],
     [{mouseMode: null}, {mouseMode: 'off', mouseBackend: 'ymcc'}],
     [{mouseBackend: null}, {mouseMode: 'auto', mouseBackend: 'joyxoff'}],
+    [{mouseBackend: 'unknown-provider'}, {mouseMode: 'auto', mouseBackend: 'joyxoff'}],
+    [{mouseMode: 'invalid', mouseBackend: ''}, {mouseMode: 'off', mouseBackend: 'joyxoff'}],
+    [{mouseMode: 'off', mouseBackend: 'steam'}, {mouseMode: 'off', mouseBackend: 'steam'}],
+    [{mouseMode: 'on', mouseBackend: 'gamebar'}, {mouseMode: 'on', mouseBackend: 'gamebar'}],
     [{mouseMode: 'off', mouseBackend: false}, {mouseMode: 'off', mouseBackend: 'joyxoff'}],
   ]) {
     const initial = detached(defaults);
@@ -59,6 +63,32 @@ await check('global mouse defaults to automatic YMCC while retaining saved choic
     assert.deepEqual(mouse(await fixture.repo.loadSettings()), expected);
     assert.equal(fixture.state.writes.length, writes);
     assert.equal(fixture.text(), savedBytes);
+  }
+});
+await check('repairing global mouse shape retains the already applied scene preset', async () => {
+  for (const [mode, saved, repaired] of [
+    ['global', {mouseMode:'auto', mouseBackend:false}, {mouseMode:'auto', mouseBackend:'joyxoff'}],
+    ['xbox', {mouseMode:null, mouseBackend:'ymcc'}, {mouseMode:'off', mouseBackend:'ymcc'}],
+    ['steam', {mouseMode:'unknown', mouseBackend:''}, {mouseMode:'off', mouseBackend:'joyxoff'}],
+    ['xbox-steam', {mouseMode:'on', mouseBackend:'unknown-provider'}, {mouseMode:'on', mouseBackend:'joyxoff'}],
+  ]) {
+    const initial = detached(defaults);
+    Object.assign(initial.gamepad, saved);
+    const selection = { schema:1, revision:9, current:mode, boot:mode, bootEnabled:true,
+      activeSnapshot:{input:{mouse:'ymcc', desktopMousePreset:2}},
+      scenes:{[mode]:{overrides:{input:{mouse:'ymcc', desktopMousePreset:2}}, rememberedOverrides:{input:{mouse:'off'}}}} };
+    initial.extensions.bootModes = selection;
+    initial.extensions.bootModesAppliedBoot = 'fixture-same-windows-boot';
+    const f = createFixture(code, initial);
+    await f.repo.loadSettings();
+    assert.equal(f.state.writes.length, 1, mode);
+    const durable = f.document();
+    assert.deepEqual({mouseMode:durable.gamepad.mouseMode, mouseBackend:durable.gamepad.mouseBackend}, repaired, mode);
+    assert.deepEqual(durable.extensions.bootModes, selection, mode);
+    assert.equal(durable.extensions.bootModesAppliedBoot, initial.extensions.bootModesAppliedBoot, mode);
+    f.repo.clearSettingsCache();
+    await f.repo.loadSettings();
+    assert.equal(f.state.writes.length, 1, mode + ': no repeated repair');
   }
 });
 await check('common Steam overlay startup preserves missing ON and explicit OFF through legacy and current four-mode storage', async () => {

@@ -1,5 +1,7 @@
 ## ONEXPLAYER APEX AIR 现场适配（2026-12-09）
 
+**2026-12-10 工程机补证：** 21:08:53（香港时间）只读探针在 BIOS `5.04`、SMBIOS EC `0.6` 的 AIR 上枚举到唯一 `SuRwECRegInterface` 实例。`ReadECReg` 的两条逗号回执均为 STAR=0，`0x044A` 值 0，`0x044B` 原始值 37。现有 Host 读取链的隔离夹具已用原样回执验证地址、解析及资源释放；未验证写入、物理调速或交还，AIR 仍未注册正式写入路线。本节涉及尚未拿到读取回执的描述保留为旧样本的结论。
+
 **当前主线：** HC 固定工厂选择器没有 AIR 类。YMCC 已加入独立类 `YeManCC.SourceDevices.OneXPlayerApexAir`，只接受现场确认的 `ONE-NETBOOK / ONEXPLAYER APEX AIR` 板号，不把同 OEM 分支的 Apex i 一并放开。
 
 - **专用键：** 固定 OneXConsole 0.10.4-fix3 的 AIR 分支沿用 `initMatchKeys(U,F)`。默认 Turbo = Ctrl+Win+Alt、Keyboard = Ctrl+Win+O，与 HC `OneXPlayerX1.cs` 两个组合一致。第二包证明两组组合键到达 Windows 的通道不同，主线按下面的家族信号契约接入，仍只公布这两个键；韩语布局备用和弦、CommonHid 专用报告、Orange 和背键未接入。
@@ -31,6 +33,24 @@
 | 灯光 | `native-lifecycle.log:1389,1577` 查询均为 `ledAvailable=false / machine-unsupported`，未发出写入；键盘 `MI_00` 不是 HC 灯光 vendor collection 的证据。 | 先采 `FF00:0001` vendor collection 的方向、报告长度及原厂切换前后的报告；不得只按 `1A86:FE00` 借用 OneXPlayer 3 writer。 |
 
 准入按信号，不按营销名称或家族通配：`usesCommonKeyboardSignal` 独立于机型 DMI 和 HID/风扇/灯光协议。AIR 是当前首个成员；其他机型确认同一键盘接口、两组完整边沿及来源后接入同一实现，旧 Apex、X1、X2、OneXPlayer 3 的既有路径不变。旧日志上看见 Windows 边沿不等于新构建的快捷键已在真机执行。现场下一步用新构建录两枚键的按下和松开；风扇和灯光应另取原厂操作和硬件回执，而不是重导同一类日志。ZIP 校验与证据索引见同目录 `ONEX-FAMILY-COVERAGE.json`。
+
+## APEX AIR Intel G3E【工程机型】与误标 OP3 的日志（2026-12-10）
+
+更名前优先检查 `日志/其他` 下文件名含 `OP3` 的 8 份 ZIP，再补查 `onexplayer3` 的 3 份。文件名只用于找包；可读包按 `native-lifecycle.log` 中的机器类和 CPU 归组，不能按“OP3”互借协议或验收结论。
+
+| 分组 | 证据与边界 |
+| --- | --- |
+| APEX AIR Intel G3E【工程机型】 | 报送方更正确认为 AIR Intel G3E 工程机，不是 OP3。归档已更名为 `YeManCC-logs-20261210-181805-7508-361468-1-AIR-intel-G3E-工程机-风扇无法控制.zip`，内容不变，沿用前次 389,120 字节全零的核验结果，不能核验 DMI、固件、WMI 回执或风扇失败阶段。G3E 仅为报送标签，不作为运行时匹配条件。 |
+| AMD `ONEXPLAYER APEX` | 2026-11-05 六份含 `OP3` 的包（`093203`、`112441`、`130214`、`163720`、`180756`、`190847`），以及三份 `onexplayer3` 旧包（`232953`、`011001`、`023324`），均为 `OneXPlayerApex` / Ryzen AI Max+ 395。`023324` 的 `fan-api.log:30,69` 报 `hc-x1-inherited-ec-contract` 和已观察写入，不证明自动归还。 |
+| AMD `ONEXPLAYER X2MINI PRO` | `20261118-182326-12904-1524093-1-OP3.zip` 的 `native-lifecycle.log:5567` 确认 `OneXPlayerX2MiniPro` / Ryzen AI Max+ 395；`fan-api.log:5589` 选中 `SuperIo16`，HTTP 200，但该条回执没有证明硬件写入或自动归还。 |
+
+固定 HC `OneXPlayer3`/X2 的 `WmiBankedEc`（`0x044A/0x044B`，量程 184）仅作为 AIR 的协议对照。AIR 原厂静态配置选 `OxpWMI`，地址和量程一致，但当前 YMCC 风扇目录没有 AIR；不能冒用 OP3 或 AMD 身份。当前共用 WMI 风扇传输的软件探针确认：旧逗号回执和全零连续写 ACK 可接受，连续 16 hex 读回执及零状态带非零载荷的连续写 ACK 会被拒，单次调用不重放。此为软件差额，不证明 AIR 工程机返回该格式。AIR 需先核同一端点的只读回执，再验证独占接管、调速回读及释放后恢复自动控制；不因样本标签放宽准入。
+
+**风扇消费端接线依据：** 已回查固定 OneXConsole `0.10.4-fix3` 的原始 `background.js`：默认 `C=1098,S=0,L=1,T=1099`，AIR 分支设 `ecAccessType=2`、只将风扇量程 `A` 从 255 改为 184；初始化先调用 `setECAccessType`，再调用 `init(fanMode,C,S,L,T,A)`，默认 `fanMode=common`。同包 `ECOxpWMI` 的静态 IL 中四个 EC 读写方法仅留下 `Runtime exception` 占位体，不能从中证明真实 WMI 端点、回执形态或恢复顺序，也不代表原厂运行时会抛该异常。HC X2 的 `0x0470` 温度地址没有随 AIR 风扇参数得到确认，不应一并复制。后续用同一 AIR 端点核验控制模式和 duty 回执；确认合同后，复用现有 YMCC 风扇会话的接管及 `ControlOff` 回读，而不是复制 HC 的设备关闭顺序。量产 AIR 与工程机应各自留下验证回执。
+
+**工程机取证：** 在目标机上从脚本所在目录运行 `powershell.exe -NoProfile -File .\apex-air-fan-read-probe.ps1 -HostStyle -OutputPath .\apex-air-fan-host-read.json`。脚本只接受 `ONE-NETBOOK / ONEXPLAYER APEX AIR` 板号及唯一 `SuRwECRegInterface` 实例，只调用 `ReadECReg`，记录 `0x044A/0x044B` 的原样回执。`-HostStyle` 使用与 Host 相同的 `System.Management` 反射重载、位置参数及输出槽，不要求额外的 CIM 方法元数据；不加该参数时可单独采命名参数 CIM 回执。两模式不自动回退。PowerShell 7 与 Windows PowerShell 5.1 的 13 个模拟用例均通过，含位置参数读取、资源释放、多端点拒绝和加载失败无回退；工程机、实际产品 Host 读写和自动归还仍未实测。
+
+取证脚本另记录目标机的 SMBIOS BIOS 版本与可用 EC 版本字段；未知值 `255` 不作有效版本使用。固件查询失败单独记载，不阻止 WMI 读取。新增的固件查询失败用例在两种 PowerShell 均通过，总计各 14 项。
 
 <!-- HC100-INTEL-OP3-LIFECYCLE:BEGIN -->
 ## Intel OP3 当前停止链与身份证据（2026-11-07）

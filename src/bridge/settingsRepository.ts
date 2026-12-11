@@ -512,9 +512,10 @@ export function normalizeSettings(raw: unknown): UnifiedSettings {
   // Invalid saved modes stay off; only absent modes inherit the automatic default.
   const savedMouseMode = isObject(source.gamepad) ? source.gamepad.mouseMode : undefined;
   if (savedMouseMode !== undefined && !['off', 'auto', 'on'].includes(savedMouseMode)) merged.gamepad.mouseMode = 'off';
-  // Match Native's fallback for damaged saved backends. Keep legacy strings for migration.
+  // Match the native startup reader for damaged backends. Preserve recognized legacy values for migration.
   const savedMouseBackend = isObject(source.gamepad) ? source.gamepad.mouseBackend : undefined;
-  if (savedMouseBackend !== undefined && typeof savedMouseBackend !== 'string') merged.gamepad.mouseBackend = 'joyxoff';
+  if (savedMouseBackend !== undefined && !['ymcc', 'joyxoff', 'gamebar', 'steam'].includes(savedMouseBackend))
+    merged.gamepad.mouseBackend = 'joyxoff';
   // Missing input uses intentional defaults; damaged saved input never inherits
   // their provenance just because DEFAULTS supplied finite display numbers.
   merged.performanceSchedule.templateDefaults = performanceTemplateDefaults(source);
@@ -1397,7 +1398,7 @@ async function writeBootPreference(next:UnifiedSettings,current:UnifiedSettings,
   return committed;
 }
 
-export async function saveSettingsSection(section: SettingsSection, value: JsonObject, expectedGeneration = settingsGeneration, options: BootPreferenceWrite = {}, beforeSubmit?: () => void, power?: ScopedSettingsPublication): Promise<void> {
+export async function saveSettingsSection(section: SettingsSection, value: JsonObject, expectedGeneration = settingsGeneration, options: BootPreferenceWrite = {}, beforeSubmit?: (current?: Readonly<UnifiedSettings>) => void, power?: ScopedSettingsPublication): Promise<void> {
   const submittedOrigin = captureBootPreferenceWrite(options);
   assertSettingsGeneration(expectedGeneration);
   if (section === 'input') throw new Error('input section requires compareAndSwapInputSettings');
@@ -1408,7 +1409,7 @@ export async function saveSettingsSection(section: SettingsSection, value: JsonO
     beforeSubmit?.();
     const current = await (power ? loadScopedSettings() : loadSettings());
     assertSettingsGeneration(generation);
-    beforeSubmit?.();
+    beforeSubmit?.(current);
     const path = SETTINGS_FILE;
     const next = normalize(current);
     (next as any)[section] = mergeSettings((next as any)[section], snapshot);
@@ -1858,6 +1859,29 @@ async function loadScopedSettings(): Promise<UnifiedSettings> {
 
 export async function readPersistedDynamicBackgroundEnabled(): Promise<boolean> {
   return (await loadScopedSettings()).ui.dynamicBackgroundEnabled === true;
+}
+
+/** Read only the runtime preferences, without recovery or cache publication. */
+async function readScopedUiPreferences(check: () => void): Promise<UnifiedSettings['ui']> {
+  const generation = settingsGeneration;
+  await writeQueue;
+  assertSettingsGeneration(generation);
+  check();
+  const { ui } = await loadScopedSettings();
+  assertSettingsGeneration(generation);
+  check();
+  return ui;
+}
+
+export async function readPersistedWindowPlacement(check: () => void): Promise<'left' | 'right'> {
+  return (await readScopedUiPreferences(check)).windowPlacement === 'left' ? 'left' : 'right';
+}
+
+export async function readPersistedUiScopedSwitch(key: import('./uiSettings').UiScopedSwitch, check: () => void): Promise<boolean> {
+  const ui = await readScopedUiPreferences(check);
+  if (key === 'radialTestingEnabled') return ui[key] === true;
+  return key === 'floatingSummonEnabled' || key === 'videoBatteryPause' || key === 'trainerAutoPrepare'
+    ? ui[key] !== false : ui[key] === undefined || ui[key] === true;
 }
 
 /** Read the monitor output without cache, migration, or default-file recovery. */

@@ -51,6 +51,13 @@ STATUS_ERROR_TAGS = {
     'operation-deadline-180s': 'operation-deadline',
     'operation-canceled-or-deadline': 'operation-canceled-or-deadline',
     'restore-canceled-or-deadline': 'restore-canceled-or-deadline',
+    'restore-read: device-name-or-instance-identity-changed': 'restore-device-identity-unconfirmed',
+    'restore-prewrite-read: device-name-or-instance-identity-changed': 'restore-device-identity-unconfirmed',
+    'restore-write: device-identity-ambiguous': 'restore-device-identity-unconfirmed',
+    'restore-readback: device-name-or-instance-identity-changed': 'restore-device-identity-unconfirmed',
+    **{f'{stage}: {reason}': f'restore-{reason}'
+       for stage in ('restore-read', 'restore-prewrite-read', 'restore-write', 'restore-readback')
+       for reason in ('device-label-not-found', 'device-label-not-unique', 'device-instance-id-mismatch')},
 }
 JOURNAL_SECURITY = re.compile(
     r'journal-(load|persist): journal-(directory|file)-'

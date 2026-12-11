@@ -188,6 +188,12 @@ class ReadByteBudgetExceeded(ValueError):
             self.evidence['container'] = container
 
 
+def checked_zip_member_bytes(info, data):
+    if len(data) != info.file_size:
+        raise zipfile.BadZipFile(f'Member length mismatch: {len(data)} bytes read, {info.file_size} declared')
+    return data
+
+
 def iter_log_members(archive, *, max_member=MAX_MEMBER, max_total=MAX_TOTAL, on_member_error=None,
                      verify_directories=None, read_outer_member=None):
     """(logical entry, original bytes, metadata), including verified cost volumes.
@@ -217,7 +223,8 @@ def iter_log_members(archive, *, max_member=MAX_MEMBER, max_total=MAX_TOTAL, on_
             raise ReadByteBudgetExceeded(info.filename, occurrence, info.file_size, total, max_member, max_total)
         counts[info.filename] += 1
         try:
-            data = read_outer_member(info)  # ZipInfo preserves duplicate members; validates CRC.
+            # Keep exact occurrences; ZIP CRC success alone does not verify the length.
+            data = checked_zip_member_bytes(info, read_outer_member(info))
         except ZIP_READ_ERRORS as ex:
             if on_member_error is None:
                 raise
@@ -248,13 +255,17 @@ def iter_log_members(archive, *, max_member=MAX_MEMBER, max_total=MAX_TOTAL, on_
                                                      member.file_size, total, max_member, max_total,
                                                      container=info.filename)
                     total += member.file_size
-                begin_data, end_data = volume.read('BEGIN.json'), volume.read('END.json')
+                def read_member(name):
+                    member = volume.getinfo(name)
+                    return checked_zip_member_bytes(member, volume.read(member))
+
+                begin_data, end_data = read_member('BEGIN.json'), read_member('END.json')
                 if len(begin_data) > LINE_BYTES or len(end_data) > LINE_BYTES:
                     raise ValueError('oversize volume markers')
                 begin, end = evidence_json_loads(begin_data), evidence_json_loads(end_data)
                 if not isinstance(begin, dict) or not isinstance(end, dict):
                     raise ValueError('volume markers must be objects')
-                payload = volume.read('input-host-cost.log')
+                payload = read_member('input-host-cost.log')
                 digest = hashlib.sha256(payload).hexdigest()
                 volume_id = PurePosixPath(info.filename).name
                 if (begin.get('schema') != 'ymcc-log-volume/1' or end.get('schema') != 'ymcc-log-volume/1'
@@ -2638,7 +2649,8 @@ def _reader_manifest_export_operation(archive, manifest_index_entry, *, require_
     if require_index_entry and manifest_index_entry is None:
         return 'manifest-index-entry-missing', None
     try:
-        raw = archive.read(manifests[0])
+        info = manifests[0]
+        raw = checked_zip_member_bytes(info, archive.read(info))
     except ZIP_READ_ERRORS:
         return 'manifest-read-failed', None
     if manifest_index_entry is not None and (
@@ -4536,7 +4548,9 @@ def iter_ai_records(path, *, index_only=False, retain_index_mismatches=False, bi
                 if indexes:
                     if indexes[0].file_size > 16 * 1024 * 1024:
                         raise ValueError('AI index size budget exceeded')
-                    expected = validated_ai_index(archive.read(indexes[0]), validation_info=index_validation)
+                    info = indexes[0]
+                    expected = validated_ai_index(checked_zip_member_bytes(info, archive.read(info)),
+                                                  validation_info=index_validation)
             except ZIP_READ_ERRORS + (ValueError, KeyError, TypeError) as ex:
                 index_invalid = True
                 failures += 1
@@ -4555,7 +4569,7 @@ def iter_ai_records(path, *, index_only=False, retain_index_mismatches=False, bi
                 info = archive.getinfo(_STEAM_CURRENT_MEMBER)
                 if info.file_size <= 8 * 1024 * 1024:
                     try:
-                        raw_snapshot = archive.read(info)
+                        raw_snapshot = checked_zip_member_bytes(info, archive.read(info))
                         snapshot_value = evidence_json_loads(raw_snapshot)
                         if isinstance(snapshot_value, dict):
                             snapshot = _steam_current_snapshot(snapshot_value, operation)

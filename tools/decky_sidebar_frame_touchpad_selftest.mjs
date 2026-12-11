@@ -1,6 +1,6 @@
 // Exact production host, relay, original stores and adapters; memory-only IO.
 import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';
-import {root,task} from './fixtures/decky_task_paths.mjs';import {load,seed,profile,main,fixture as memoryStoreFixture,functions,gamePolicyKey} from './fixtures/decky_game_memory_store.mjs';
+import {root,load,seed,profile,main,fixture as memoryStoreFixture,functions,gamePolicyKey} from './fixtures/decky_game_memory_store.mjs';
 import {createHash} from 'node:crypto';
 if (process.argv.includes('--queued-save-only')) {
   // Reuse the complete original memory store and the actual current action.
@@ -10,9 +10,10 @@ if (process.argv.includes('--queued-save-only')) {
   const {createFrameMirrorActions}=load(fs.readFileSync(path.join(root,'src/bridge/deckyFrameActions.ts'),'utf8'),{'./frameRateModel':model,'./deckyGameActions':{gameMirrorIdentity:identity}});
   const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};};
   const selected=[];
-  for(const kind of ['different-game','aba-lease','pending-only','same-live-target','committed-then-revoked']) {
+  for(const kind of ['different-game','aba-lease','pending-only','same-live-target','committed-then-revoked','same-game-source-changed','other-game-source-changed']) {
     const state={game:{name:'game.exe',path:'C:\\Games\\game.exe',pid:10,processCreated:'100',identityGeneration:1},allowed:true};
-    let armed=false,powerReads=0,applies=0,released=0,running,timer,observed;
+    const sourceChanged=kind.endsWith('-source-changed');
+    let armed=false,powerReads=0,applies=0,released=0,running,timer,observed,replacement;
     const entered=deferred(),gate=deferred(),initial=seed();
     const pair=()=>model.frameRatePair({ac:{fps:120,ceiling:120,lastFps:120},dc:{fps:60,ceiling:60,lastFps:60}});
     initial.rtss['game.exe']=model.dedicatedFrameRateRecord(pair());
@@ -30,18 +31,26 @@ if (process.argv.includes('--queued-save-only')) {
         allowed:()=>state.allowed,game:()=>state.game,side:()=> 'ac',
         power:async()=>{if(++powerReads===2&&kind!=='same-live-target'&&kind!=='committed-then-revoked')armed=true;return {generation:9,phase:'ready',hardwareWritesAllowed:true};},
         acquire:()=>()=>{released++;},
-        read:async()=>({pair:pair(),global:model.frameRatePair({}),config:await memory.store.loadGameCustomConfig(),schedule:{enabled:true},game:state.game,dedicated:true,source:'actual-store-source'}),
+        read:async()=>{
+          const config=await memory.store.loadGameCustomConfig();
+          return {pair:model.dedicatedFrameRatePair(config.rtss['game.exe'],pair()),global:pair(),config,schedule:{enabled:true},game:state.game,dedicated:true,source:JSON.stringify(config)};
+        },
         key:gamePolicyKey,label:()=> 'Game',gyro:async()=>{throw Error('FPS-only action cannot use gyro');},
         save:memory.store.saveGameCustomConfig,saveGlobal:async()=>{throw Error('Dedicated action cannot create global config');},
         apply:async current=>{if(!current())return false;applies++;return true;},
       });
-      const context={generation:9,gameIdentity:identity(state.game),controlAdmission:{frames:'actual-store-source'},checkpoint:()=>{}};
+      const context={generation:9,gameIdentity:identity(state.game),controlAdmission:{frames:JSON.stringify(memory.store.getGameCustomConfig())},checkpoint:()=>{}};
       running=action.execute({field:'acFps',value:'90'},context).then(value=>({ok:true,value}),error=>({ok:false,error:String(error)}));
       if(kind!=='same-live-target') {
         try{await Promise.race([entered.promise,running.then(()=>{throw Error('QUEUED_SAVE_BOUNDARY_NOT_REACHED');}),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('QUEUED_SAVE_BOUNDARY_NOT_REACHED')),1200);})]);}finally{clearTimeout(timer);}
         if(kind==='different-game')state.game={name:'other.exe',path:'C:\\Games\\other.exe',pid:20,processCreated:'200',identityGeneration:2};
         else if(kind==='aba-lease')state.game={...state.game,identityGeneration:3};
-        else state.allowed=false;
+        else if(sourceChanged){
+          const key=kind.startsWith('same-game')?'game.exe':'other.exe';
+          replacement=structuredClone(before);
+          replacement.rtss[key]={...replacement.rtss[key],acFps:105,acCeiling:120,acLastFps:105};
+          memory.documents.set(main,JSON.stringify(replacement));
+        } else state.allowed=false;
         gate.resolve();
       }
       const outcome=await running,unchanged=JSON.stringify(before)===JSON.stringify(memory.raw());
@@ -55,6 +64,11 @@ if (process.argv.includes('--queued-save-only')) {
         verify('accepted atomic data publishes in original store cache',memory.store.getGameCustomConfig().rtss['game.exe']?.acFps===90);
         verify('committed revoked request reports saved and pending',outcome.ok===true&&outcome.value.saved===true&&outcome.value.pending===true&&outcome.value.applied===false);
         verify('revoked request does not apply',applies===0);
+      } else if(sourceChanged) {
+        verify('edited document stays unchanged by the old request',JSON.stringify(memory.raw())===JSON.stringify(replacement));
+        verify('stale save reports a source conflict',outcome.ok===false&&outcome.error.includes('FRAME_MIRROR_SOURCE_CHANGED'));
+        verify('stale save performs no fake write',memory.stats().fakeWrites===beforeWrites);
+        verify('stale save does not apply',applies===0);
       } else {
         verify('queued revoked save rejects for actual target cancellation',outcome.ok===false&&outcome.error.includes('FRAME_MIRROR_TARGET_CHANGED'));
         verify('queued revoked save leaves durable data untouched',unchanged);
@@ -63,6 +77,14 @@ if (process.argv.includes('--queued-save-only')) {
       }
       verify('original acquisition released exactly once',released===1);
       verify('original store deadline timers returned',memory.stats().pendingDeadlineTimers===0);
+      if(sourceChanged){
+        const config=await memory.store.loadGameCustomConfig();
+        const fresh=await action.execute({field:'acFps',value:'95'},{...context,controlAdmission:{frames:JSON.stringify(config)}});
+        verify('fresh request saves and applies once',fresh.saved&&fresh.applied&&applies===1&&released===2);
+        verify('fresh request retains the other game',memory.raw().rtss['other.exe'].acFps===replacement.rtss['other.exe'].acFps);
+        verify('fresh request commits requested frame rate',memory.raw().rtss['game.exe'].acFps===95);
+        verify('fresh save retires all store timers',memory.stats().pendingDeadlineTimers===0);
+      }
       selected.push({case:kind,status:'PASS',checks,observed});
     } catch(error) {
       selected.push({case:kind,status:'FAIL',checks,observed,error:{name:error.name,message:error.message,stack:error.stack}});
@@ -72,14 +94,19 @@ if (process.argv.includes('--queued-save-only')) {
   }
   const sourceBindings=['src/bridge/deckyFrameActions.ts','src/bridge/performanceSchedule.ts','src/bridge/frameRateModel.ts','src/bridge/deckyGameActions.ts','tools/fixtures/decky_game_memory_store.mjs'].map(file=>({file,sha256:createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')}));
   const result={suite:'decky_sidebar_frame_touchpad_selftest',selection:'queued-save',option:'--queued-save-only',selected:selected.length,passed:selected.filter(row=>row.status==='PASS').length,failed:selected.filter(row=>row.status==='FAIL').length,cases:selected,sourceBindings,actualCurrentFrameAction:true,actualCompleteOriginalStore:true,fullOriginalSuiteExecuted:false,hostRelayTopologyExecuted:false,identityClosureComplete:false,realConfigWrites:0,hardwareWrites:0};
-  fs.writeFileSync(path.join(task,'validation/FRAME-QUEUED-SAVE.json'),JSON.stringify(result,null,2)+'\n');
+  if(process.argv.includes('--stdout'))console.log(JSON.stringify(selected.filter(row=>row.status==='FAIL')));
+  else {
+    const {validation}=await import('./fixtures/decky_task_paths.mjs');
+    fs.writeFileSync(path.join(validation,'FRAME-QUEUED-SAVE.json'),JSON.stringify(result,null,2)+'\n');
+  }
   console.log(JSON.stringify({suite:result.suite,selection:result.selection,passed:result.passed,failed:result.failed}));
   if(result.failed)process.exitCode=1;
 
 } else {
 const {createMirrorHostFixture}=await import('./fixtures/decky_mirror_host_fixture.mjs');
 const runId='d'.repeat(32),peer={connection:'1',runId},cases=[];let sequence=0;
-const requestedCases=new Set();for(let i=2;i<process.argv.length;i+=2){const name=process.argv[i+1];assert(process.argv[i]==='--case'&&name&&!requestedCases.has(name),'Use unique exact --case names');requestedCases.add(name);}const notRun=[];
+const args=process.argv.slice(2).filter(arg=>arg!=='--stdout');
+const requestedCases=new Set();for(let i=0;i<args.length;i+=2){const name=args[i+1];assert(args[i]==='--case'&&name&&!requestedCases.has(name),'Use unique exact --case names');requestedCases.add(name);}const notRun=[];
 const flush=async()=>{for(let i=0;i<200;i++)await Promise.resolve();};const stripLegacyProfile=(value)=>{const copy=JSON.parse(JSON.stringify(value));for(const key of ['acMode','dcMode','corePolicyEnabled','corePolicyMode','hyperThreadPolicyEnabled','hyperThreadPolicy','tdpMax','cpuPreset','coreMode','fpsTarget','cpuTarget','tdpStrategy'])delete copy[key];return copy;};
 async function fixture(initial,options={}){const f=await createMirrorHostFixture({initial,...options});f.ready();f.read=async()=>{f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId}});await flush();return f.replies.at(-1).message.snapshot;};f.edit=async(command,field,value,expected)=>{const s=expected??await f.read(),n=++sequence;f.emit('deckySidebar.mirrorRequest',{...peer,request:{command,runId,clientId:'newcontrols',id:'newcontrols:'+n,sequence:n,generation:s.generation,revision:s.revision,identity:command==='frame.setField'?s.game?.identity??'':undefined,args:{field,value}}});await flush();return f.replies.findLast(r=>r.message.id==='newcontrols:'+n)?.message;};return f;}
 async function check(name,fn){if(requestedCases.size&&!requestedCases.has(name)){notRun.push(name);return;}await fn();cases.push(name);}
@@ -260,6 +287,10 @@ await check('a committed FPS edit cannot dispatch an old apply across a new powe
 });
 
 assert(!requestedCases.size||cases.length===requestedCases.size,'Unknown original frame case selection');
-fs.writeFileSync(path.join(task,'validation/MAINLINE23-FRAME-TOUCHPAD.json'),JSON.stringify({selection:[...requestedCases],notRun,fullOriginalSuiteExecuted:!requestedCases.size,cases:cases.length,results:cases,productionHostRelayAdapters:true,originalStore:true,independentFrameModel:true,touchpadsGlobalOnly:true,realConfigWrites:0,hardwareWrites:0},null,2));console.log('Frame/touchpad '+(requestedCases.size?'SELECTED ':'')+'PASS '+cases.length);
+if(!process.argv.includes('--stdout')){
+  const {validation}=await import('./fixtures/decky_task_paths.mjs');
+  fs.writeFileSync(path.join(validation,'MAINLINE23-FRAME-TOUCHPAD.json'),JSON.stringify({selection:[...requestedCases],notRun,fullOriginalSuiteExecuted:!requestedCases.size,cases:cases.length,results:cases,productionHostRelayAdapters:true,originalStore:true,independentFrameModel:true,touchpadsGlobalOnly:true,realConfigWrites:0,hardwareWrites:0},null,2));
+}
+console.log('Frame/touchpad '+(requestedCases.size?'SELECTED ':'')+'PASS '+cases.length);
 
 }

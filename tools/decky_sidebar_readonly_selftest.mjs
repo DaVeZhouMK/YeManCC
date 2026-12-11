@@ -121,7 +121,7 @@ await check('host read is side-effect free and exposes only continuous performan
   const {models}=await import('./fixtures/performance_memory_fixture.mjs');
   let configFails=true,audioFails=false;
   const {owner}=build({performanceSchedule:{version:2,configured:true,enabled:true,controls:{version:1,ac:models.defaultContinuousBank('ac'),dc:models.defaultContinuousBank('dc')}},rtss:{templateDefaults:false,frameRates:frameModel.frameRatePair(null,90,40)}},{gameActive:true,beforeSettingsLoad:async()=>{if(configFails)throw Error('inert-sustained-root-read-failure');}});
-  const f=await createMirrorHostFixture({performanceOwner:owner.schedule,frameOwner:owner.frameRateService,readHooks:{fxSound:async()=>{if(audioFails)throw Error('inert-audio-read-failure');}}});f.state.game=structuredClone(owner.game);
+  const f=await createMirrorHostFixture({performanceOwner:owner.schedule,frameOwner:owner.frameRateService,scopedAudioPower:true,readHooks:{fxSound:async()=>{if(audioFails)throw Error('inert-audio-read-failure');}}});f.state.game=structuredClone(owner.game);
   const latest=()=>f.replies.filter(row=>row.message.type==='snapshot').at(-1)?.message.snapshot;
   let sequence=0;const command=async(view,enabled)=>{const id='audio-fault:'+ ++sequence;f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'audioOptimization.setEnabled',runId,id,clientId:'audio-fault',sequence,generation:view.generation,revision:view.revision,args:{enabled}}});await flush();return f.replies.find(row=>row.message.id===id)?.message;};
   try{
@@ -155,7 +155,7 @@ await check('host read is side-effect free and exposes only continuous performan
  {
   let failing=true;
   const {owner}=build({performanceSchedule:{version:2,configured:true,enabled:true,controls:{version:1,ac:controlModels71.defaultContinuousBank('ac'),dc:controlModels71.defaultContinuousBank('dc')}},rtss:{templateDefaults:false,frameRates:frameModel.frameRatePair(null,90,40)}},{gameActive:true,beforeSettingsLoad:async()=>{if(failing)throw Error('inert-sustained-settings-root-failure');}});
-  const f=await createMirrorHostFixture({performanceOwner:owner.schedule,frameOwner:owner.frameRateService});f.state.game=structuredClone(owner.game);
+  const f=await createMirrorHostFixture({performanceOwner:owner.schedule,frameOwner:owner.frameRateService,scopedAudioPower:true});f.state.game=structuredClone(owner.game);
   const latest=()=>f.replies.filter(row=>row.message.type==='snapshot').at(-1)?.message.snapshot;
   let seq=0;
   const command=async(view,enabled)=>{const id='fault-monitor:'+ ++seq;f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'monitor.setEnabled',runId,id,clientId:'fault-monitor',sequence:seq,generation:view.generation,revision:view.revision,args:{enabled}}});await flush();return f.replies.find(row=>row.message.id===id)?.message;};
@@ -259,7 +259,7 @@ await check('host read is side-effect free and exposes only continuous performan
    let calls=0,failing=true,releaseMonitor,monitorEntered=false;
    const monitorGate=new Promise(resolve=>releaseMonitor=resolve);
    const {owner,ports}=build({performanceSchedule:{version:2,configured:true,enabled:true,controls:{version:1,ac:controlModels71.defaultContinuousBank('ac'),dc:controlModels71.defaultContinuousBank('dc')}},rtss:{templateDefaults:false,frameRates:frameModel.frameRatePair(null,90,40)}},{gameActive:true,beforeSettingsLoad:async()=>{calls++;if(failing&&(mode==='profile'?calls===2:mode==='independent-actions'||calls===1))throw Error('inert-settings-root-read-failure');}});
-   const host=await createMirrorHostFixture({performanceOwner:owner.schedule,frameOwner:owner.frameRateService,readHooks:{monitor:async()=>{if((mode==='generation'||mode==='hide')&&!monitorEntered){monitorEntered=true;await monitorGate;}}}});host.state.game=structuredClone(owner.game);
+   const host=await createMirrorHostFixture({performanceOwner:owner.schedule,frameOwner:owner.frameRateService,scopedAudioPower:true,readHooks:{monitor:async()=>{if((mode==='generation'||mode==='hide')&&!monitorEntered){monitorEntered=true;await monitorGate;}}}});host.state.game=structuredClone(owner.game);
    let sequence=0;
    const snapshots=()=>host.replies.filter(row=>row.message.type==='snapshot').map(row=>row.message.snapshot);
    const read=async()=>{host.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId}});await flush();return snapshots().at(-1);};
@@ -719,6 +719,7 @@ await check('host read is side-effect free and exposes only continuous performan
   const prior=ports.generation??1;ports.generation=prior+1;
   const stale={generation:prior,custom,globalFrameRates:frameTask};
   await assert.rejects(owner.schedule.getContinuousPerformanceSnapshot('effective',undefined,undefined,'read-only',stale));
+  await assert.rejects(frameTask,assert.AssertionError,'The pre-reset FPS read must settle as stale');
   const before=observations.customReads;const actual=await owner.schedule.getContinuousPerformanceSnapshot('effective',undefined,undefined,'ensure',{...stale,globalFrameRates:Promise.resolve(frameModel.frameRatePair(null,200,200))});
   assert.equal(actual.frameRates.ac.fps,90);assert.equal(actual.frameRates.dc.fps,40);assert.equal(observations.customReads,before+1,'Action read ignores the display input and reloads the original config');assert.equal(owner.effects.length,0);assert.equal(owner.hardwareWrites.length,0);
   sharedOwnerMeasurements.push({oldGenerationRejected:true,actionReadOwnsFreshConfig:true,displayInputIgnoredByAction:true});

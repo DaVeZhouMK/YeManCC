@@ -2,6 +2,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <atomic>
+#pragma comment(lib, "user32.lib")
 // Observation only: delegate to real Winsock without changing return values,
 // socket buffers, clocks or errors. Enabled only by --write-deadline.
 namespace writeProbe {
@@ -44,6 +45,7 @@ static int observedBrokerRecv(SOCKET socket,char* data,int size,int flags){
 #undef recv
 #undef send
 #include "../native/decky_sidebar_diagnostics.h"
+#include "../native/decky_sidebar_runtime.h"
 #include <iostream>
 #include <stdexcept>
 using namespace ymcc::deckymirror;
@@ -132,6 +134,77 @@ struct LoopbackSocket {
     }
 };
 // Explicit bounded current-peer branch; default protocol and write tests stay separate.
+static int closeRuntimeTest(){
+    using ymcc::deckysidebar::ConnectionHealth;
+    std::atomic<unsigned> healthy{0},closeNotices{0},reconnects{0},requests{0};
+    std::atomic<bool> retiredAtNotice{false},wakeAccepted{false},returnWakeAccepted{false};
+    std::atomic<unsigned long long> reconnectEpisode{0},recoveredEpisode{0};
+    ymcc::deckysidebar::Runtime runtime;
+    Broker broker;
+    struct StopOwners {
+        Broker& broker;
+        ymcc::deckysidebar::Runtime& runtime;
+        ~StopOwners(){broker.stop();runtime.shutdown();}
+    } stopOwners{broker,runtime};
+    check(broker.start({[&](const auto&,const auto&){++requests;},
+        [&](const std::string& connection,const std::string& run,bool connected){
+            if(connected){
+                if(closeNotices.load()==1)returnWakeAccepted=runtime.requestConnectionCheck();
+                return;
+            }
+            const auto state=broker.status();
+            retiredAtNotice=!broker.authenticatedPeerTick()&&!broker.requestStamp(connection)&&broker.matchesRunId(run)&&
+                state.at("peerClose").at("websocketCloseCode")==1001;
+            wakeAccepted=runtime.requestConnectionCheck();
+            ++closeNotices;
+        }}),"start broker for isolated close wake");
+    LoopbackSocket socket(broker.bootstrap());
+    check(waitUntil([&]{return broker.authenticatedPeerTick().has_value();},1000),"loopback authenticates before Runtime starts");
+    ymcc::deckysidebar::Config config;
+    config.executable=L"NEVER-LAUNCH.exe";config.home=L"NEVER-WRITE";
+    config.launchAdmission=[] {return ymcc::deckysidebar::LaunchAdmission{false,"decky-context-already-loaded",false};};
+    config.connectionHealth=[&]{
+        const bool authenticated=broker.authenticatedPeerTick().has_value();
+        if(authenticated)++healthy;
+        ConnectionHealth health{true,authenticated,authenticated?"decky-channels-connected":"authenticated-peer-missing",false,"isolated-loopback"};
+        health.transportConnected=authenticated;
+        return health;
+    };
+    config.bindingDiagnostic=[&](const Json& row){
+        if(row.value("scope",std::string{})!="global-connection")return;
+        if(row.value("stage",std::string{})=="reconnect"&&row.value("reason",std::string{})=="authenticated-peer-missing"){
+            reconnectEpisode=row.value("recoveryEpisode",0ull);++reconnects;
+        }
+        if(row.value("recoveryPhase",std::string{})=="connected"&&row.value("reason",std::string{})=="decky-channels-connected")
+            recoveredEpisode=row.value("recoveryEpisode",0ull);
+    };
+    runtime.initialize(std::move(config));runtime.observeSteam(1);
+    check(runtime.setEnabled(true)&&waitUntil([&]{const auto state=runtime.snapshot();
+        return healthy>0&&state.phase=="waiting-manual-steam"&&state.reason=="decky-context-already-loaded";},1000),
+        "Runtime parks with healthy peer and an already loaded context before remote close");
+    check(!reconnects&&!recoveredEpisode,"Runtime has no recovery episode while initially authenticated");
+    const auto initial=broker.status();
+    socket.sendFrame(std::string{"\x03\xe9",2},8);
+    check(waitUntil([&]{return closeNotices==1;},1000),"real close delivers one Broker notification");
+    check(retiredAtNotice&&wakeAccepted&&requests==0,"closed peer is retired before wake; no business ingress");
+    check(waitUntil([&]{return reconnects==1;},1500),"close notification alone selects Runtime reconnect before idle poll");
+    socket.close();
+    LoopbackSocket replacement(broker.bootstrap());
+    check(waitUntil([&]{return returnWakeAccepted&&recoveredEpisode!=0;},1500),
+        "replacement authentication notification completes Runtime recovery");
+    const auto returned=broker.status();
+    check(returned.at("runId")==initial.at("runId")&&returned.at("connection")!=initial.at("connection")&&
+        returned.at("connectionRevision").get<unsigned long long>()>initial.at("connectionRevision").get<unsigned long long>(),
+        "replacement owns a new authenticated connection in the same broker run");
+    check(reconnectEpisode!=0&&recoveredEpisode==reconnectEpisode&&reconnects==1&&requests==0,
+        "replacement closes the same recovery episode without an extra reconnect or business ingress");
+    runtime.setEnabled(false);runtime.shutdown();broker.stop();
+    std::cout<<Json{{"passed",true},{"closeCode",1001},{"closeNotices",closeNotices.load()},
+        {"reconnectSelections",reconnects.load()},{"reconnectEpisode",reconnectEpisode.load()},
+        {"recoveredEpisode",recoveredEpisode.load()},{"returnWakeAccepted",returnWakeAccepted.load()},{"peerRetiredBeforeWake",retiredAtNotice.load()},
+        {"businessRequests",requests.load()},{"qamOrSharedModeWakes",0},{"realSteam",false}}.dump()<<std::endl;
+    return 0;
+}
 static int peerAdmissionTests(bool stampCost){
     Broker broker;std::mutex queueMutex;std::vector<Json> queued;
     std::atomic<DWORD> requestThread{0};Json cpuSamples=Json::array();
@@ -205,7 +278,20 @@ static int peerAdmissionTests(bool stampCost){
         const auto beforeReply=broker.requestStamp(connection);
         check(beforeReply&&beforeReply->runId==stable.at("runId").get_ref<const std::string&>()&&beforeReply->connectionRevision==stable.at("connectionRevision").get<unsigned long long>()&&beforeReply->revision==stable.at("revision").get<unsigned long long>(),"ingress stamp matches same-state full diagnostic receipt");
         check(!broker.requestStamp(oldPacket.at("connection").get<std::string>())&&!broker.requestStamp(""),"A or no peer cannot borrow B receipt");
-        check(broker.reply(connection,{{"type","snapshot"},{"runId",beforeReply->runId},{"snapshot",{{"revision",42u},{"runId",beforeReply->runId}}}}),"owner snapshot advances original revision");
+        const auto snapshotFrame=[&](const std::string& runId,unsigned revision,const char* sample){
+            return Json{{"type","snapshot"},{"runId",runId},{"snapshot",{{"revision",revision},{"runId",runId},{"sample",sample}}}};
+        };
+        check(!broker.reply(oldPacket.at("connection").get<std::string>(),snapshotFrame(run,99u,"retired")),
+              "late same-run snapshot cannot queue for the retired connection");
+        check(!broker.reply(connection,snapshotFrame(wrongRun,99u,"wrong-run")),
+              "current connection cannot receive a snapshot from another run");
+        const auto currentFrame=snapshotFrame(run,42u,"current");
+        check(broker.reply(connection,currentFrame),"owner snapshot advances original revision");
+        check(Json::parse(second.readFrame())==currentFrame,"current socket reads the exact owner snapshot on the wire");
+        check(!broker.reply(connection,snapshotFrame(run,41u,"stale")),"older snapshot cannot queue on the current connection");
+        auto followingFrame=currentFrame;followingFrame["snapshot"]["sample"]="following";
+        check(broker.reply(connection,followingFrame)&&Json::parse(second.readFrame())==followingFrame,
+              "current socket receives the next equal-revision snapshot without any rejected frame ahead of it");
         const auto nextStamp=broker.requestStamp(connection);
         check(nextStamp&&nextStamp->revision==42&&nextStamp->connectionRevision==beforeReply->connectionRevision&&nextStamp->runId==beforeReply->runId,"snapshot revision updates without changing the ingress owner");
         check(broker.authenticatedPeerTick()==secondTick,"snapshot reply does not renew the authentication tick");
@@ -436,6 +522,9 @@ static int wallpaperPowerReplyTests(){
 }
 
 int main(int argc,char** argv){
+    if(argc==2&&std::string_view(argv[1])=="--close-runtime"){
+        try{return closeRuntimeTest();}catch(const std::exception& error){std::cerr<<"FAIL close-runtime: "<<error.what()<<std::endl;return 1;}
+    }
     if(argc==2&&std::string(argv[1])=="--wallpaper-power-reply")try{return wallpaperPowerReplyTests();}catch(const std::exception& error){std::cerr<<"FAIL wallpaper-power-reply: "<<error.what()<<std::endl;return 1;}
     if(argc>1&&std::string(argv[1])=="--peer-admission"){const bool stampCost=argc==3&&std::string(argv[2])=="--stamp-cost";if(argc!=2&&!stampCost)return 2;try{return peerAdmissionTests(stampCost);}catch(const std::exception& error){std::cerr<<"FAIL peer-admission: "<<error.what()<<std::endl;return 1;}}
     if(argc>1&&std::string(argv[1])=="--write-deadline"){const bool burstOnly=argc==3&&std::string(argv[2])=="--output-burst";if(argc!=2&&!burstOnly)return 2;try{return writeDeadlineTests(burstOnly);}catch(const std::exception& error){std::cerr<<"FAIL write-deadline: "<<error.what()<<std::endl;return 1;}}
@@ -448,8 +537,10 @@ int main(int argc,char** argv){
     const Config relayConfig{[&](const std::string& connection,const Json& message){
         const auto runId=message["runId"].get<std::string>();
         if(relayMode){
+            const auto stamp=broker.requestStamp(connection);
+            if(!stamp||stamp->runId!=runId)return;
             if(message["command"]=="snapshot")++snapshots;else ++mutations;
-            emit({{"type","request"},{"connection",connection},{"runId",runId},{"revision",broker.status()["revision"]},{"request",message}});return;
+            emit({{"type","request"},{"connection",connection},{"runId",stamp->runId},{"revision",stamp->revision},{"connectionRevision",stamp->connectionRevision},{"request",message}});return;
         }
         if(message["command"]=="snapshot"){
             ++snapshots;
@@ -461,7 +552,7 @@ int main(int argc,char** argv){
     },[&](const std::string& connection,const std::string& runId,bool connected) {
         if(relayMode){
             const auto state=broker.status();
-            Json event={{"type","peer"},{"connection",connection},{"runId",runId},{"connected",connected},{"revision",state["revision"]}};
+            Json event={{"type","peer"},{"connection",connection},{"runId",runId},{"connected",connected},{"revision",state["revision"]},{"connectionRevision",state["connectionRevision"]}};
             if(!connected&&state.contains("peerClose"))event["peerClose"]=state["peerClose"];
             emit(event);
         }

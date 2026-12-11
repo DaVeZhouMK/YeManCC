@@ -56,15 +56,23 @@ struct Snapshot {
     std::vector<RejectionHint> rejectionHints;
 };
 
-// Detailed hints have their own receipt and cache. Names here own their bytes;
-// neither working set nor a verified birth hint authorizes a process action.
+// Detailed hints have their own receipt and cache. Each name borrows from
+// its owning immutable DetailSnapshot, not from the Store query scratch.
+// Neither working set nor a verified birth hint authorizes a process action.
 struct DetailEntry {
     DWORD pid = 0;
-    std::wstring name;
+    std::wstring_view name;
     SIZE_T workingSet = 0;
     ULONGLONG processCreated = 0;
 };
 struct DetailSnapshot {
+private:
+    friend class Store;
+    std::unique_ptr<wchar_t[]> names_;
+public:
+    DetailSnapshot() = default;
+    DetailSnapshot(const DetailSnapshot&) = delete;
+    DetailSnapshot& operator=(const DetailSnapshot&) = delete;
     Status status = Status::Failed;
     DWORD error = ERROR_SUCCESS;
     ULONGLONG observedAt = 0;
@@ -104,6 +112,23 @@ public:
     DetailReadScope(const DetailReadScope&) = delete;
     DetailReadScope& operator=(const DetailReadScope&) = delete;
 };
+inline std::unique_ptr<wchar_t[]> packDetailNames(const std::vector<DetailView>& source,
+    std::vector<DetailEntry>& rows) {
+    // On the Store path each name was bounded inside its own nonoverlapping
+    // record in the <=64 MiB query buffer. Include a terminator per row.
+    std::size_t chars = 0;
+    for (const auto& entry : source) chars += entry.name.size() + 1;
+    auto names = std::make_unique_for_overwrite<wchar_t[]>(chars);
+    wchar_t* dest = names.get();
+    for (const auto& entry : source) {
+        const auto len = entry.name.size();
+        if (len) std::memcpy(dest, entry.name.data(), len * sizeof(wchar_t));
+        dest[len] = L'\0';
+        rows.push_back({entry.pid, std::wstring_view(dest, len), entry.workingSet, entry.processCreated});
+        dest += len + 1;
+    }
+    return names;
+}
 inline void failDetails(DetailSnapshot& snapshot, DWORD error) {
     snapshot.status = Status::Failed;
     snapshot.error = error ? error : ERROR_GEN_FAILURE;
@@ -128,19 +153,24 @@ inline bool parseDetailRows(const void* data, std::size_t bytes, std::vector<Det
     std::size_t offset = 0;
     for (;;) {
         if (bytes - offset < sizeof(SYSTEM_PROCESS_INFORMATION)) { rows.clear(); return false; }
-        SYSTEM_PROCESS_INFORMATION record{};
-        std::memcpy(&record, static_cast<const unsigned char*>(data) + offset, sizeof(record));
-        const std::size_t extent = record.NextEntryOffset ? record.NextEntryOffset : bytes - offset;
-        if (extent < sizeof(record) || extent > bytes - offset ||
-            (record.NextEntryOffset && extent % alignof(SYSTEM_PROCESS_INFORMATION)) ||
-            record.NumberOfThreads > (extent - sizeof(record)) / sizeof(SYSTEM_THREAD_INFORMATION)) {
+        using Record = SYSTEM_PROCESS_INFORMATION;
+        const auto* raw = static_cast<const unsigned char*>(data) + offset;
+        const auto field = [raw]<class T>(std::size_t at) noexcept {
+            T value; std::memcpy(&value, raw + at, sizeof(T)); return value;
+        };
+        const auto next = field.template operator()<ULONG>(offsetof(Record, NextEntryOffset));
+        const std::size_t extent = next ? next : bytes - offset;
+        if (extent < sizeof(Record) || extent > bytes - offset ||
+            (next && extent % alignof(SYSTEM_PROCESS_INFORMATION)) ||
+            field.template operator()<ULONG>(offsetof(Record, NumberOfThreads)) > (extent - sizeof(Record)) / sizeof(SYSTEM_THREAD_INFORMATION)) {
             rows.clear(); return false;
         }
-        const auto pid = reinterpret_cast<std::uintptr_t>(record.UniqueProcessId);
-        const auto name = reinterpret_cast<std::uintptr_t>(record.ImageName.Buffer);
-        const auto length = static_cast<std::size_t>(record.ImageName.Length);
-        const auto capacity = static_cast<std::size_t>(record.ImageName.MaximumLength);
-        const auto low = base + offset + sizeof(record), high = base + offset + extent;
+        const auto pid = reinterpret_cast<std::uintptr_t>(field.template operator()<HANDLE>(offsetof(Record, UniqueProcessId)));
+        const auto image = field.template operator()<UNICODE_STRING>(offsetof(Record, ImageName));
+        const auto name = reinterpret_cast<std::uintptr_t>(image.Buffer);
+        const auto length = static_cast<std::size_t>(image.Length);
+        const auto capacity = static_cast<std::size_t>(image.MaximumLength);
+        const auto low = base + offset + sizeof(Record), high = base + offset + extent;
         if (pid > (std::numeric_limits<DWORD>::max)() || length % sizeof(wchar_t) ||
             capacity % sizeof(wchar_t) || length > capacity ||
             (name && (name < low || name > high || capacity > high - name || name % alignof(wchar_t))) ||
@@ -152,12 +182,12 @@ inline bool parseDetailRows(const void* data, std::size_t bytes, std::vector<Det
         // process GetProcessTimes value before retaining any creation times.
         constexpr std::size_t creationOffset = 32;
         static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, ImageName) >= creationOffset + sizeof(LARGE_INTEGER));
-        LARGE_INTEGER created{};
-        std::memcpy(&created, reinterpret_cast<const unsigned char*>(&record) + creationOffset, sizeof(created));
+        const auto created = field.template operator()<LARGE_INTEGER>(creationOffset);
         rows.push_back({static_cast<DWORD>(pid), name ? std::wstring_view(
-            record.ImageName.Buffer, length / sizeof(wchar_t)) : std::wstring_view{}, record.WorkingSetSize,
+            image.Buffer, length / sizeof(wchar_t)) : std::wstring_view{},
+            field.template operator()<SIZE_T>(offsetof(Record, WorkingSetSize)),
             created.QuadPart > 0 ? static_cast<ULONGLONG>(created.QuadPart) : 0});
-        if (!record.NextEntryOffset) return true;
+        if (!next) return true;
         offset += extent;
     }
 }
@@ -406,8 +436,8 @@ class Store {
                 if (!snapshot.creationTimesVerified)
                     for (auto& entry : detailRows_) entry.processCreated = 0;
                 snapshot.rows.reserve(detailRows_.size());
-                for (const auto& entry : detailRows_)
-                    snapshot.rows.push_back({entry.pid, std::wstring(entry.name), entry.workingSet, entry.processCreated});
+                auto names = detail::packDetailNames(detailRows_, snapshot.rows);
+                snapshot.names_ = std::move(names);
                 detailRows_.clear();
                 snapshot.status = Status::Complete;
                 snapshot.error = ERROR_SUCCESS;

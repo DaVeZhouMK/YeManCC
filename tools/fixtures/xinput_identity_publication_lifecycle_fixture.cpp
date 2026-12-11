@@ -2,6 +2,7 @@
 // No Windows, HIDMaestro, Host, service or device libraries are linked.
 #include "json.hpp"
 #include "touch_haptic_dispatch.h"
+#include "sleep_power_state.h"
 #include "xinput_identity_refresh_policy.h"
 #include <atomic>
 #include <memory>
@@ -82,9 +83,20 @@ static auto g_feedbackSetState=fakeFeedbackSetState;
 static int msiDinputFeedbackWrite(BYTE,BYTE,bool,const char*,const HidHideMsiMainSourceRecord*,bool,const ymcc::touchhaptic::SourceToken*){return 0;}
 @@FEEDBACK_METHODS@@
 static ymcc::touchhaptic::Dispatch g_touchHapticDispatch;
+static auto fixtureTouchRequest(unsigned contacts,bool pulse,ULONGLONG tick,ULONGLONG generation,
+        int strength,ymcc::touchhaptic::SourceToken source){
+    auto ticket=g_touchHapticDispatch.request(contacts,pulse,tick,generation,strength,source);
+    if(ticket)ticket->ready=ymcc::touchhaptic::Dispatch::Ticket::ReadyWitness{0,0,0,fixtureTouchPower().flags};
+    return ticket;
+}
 static ymcc::touchhaptic::Summary g_touchHapticSummary;
 static int feedbackStarts=0;
-static ymcc::touchhaptic::Receipt nativeScheduleTouchFeedback(int strength,const ymcc::touchhaptic::SourceToken*){feedbackStarts++;ymcc::touchhaptic::Receipt r;r.ok=true;r.backend=ymcc::touchhaptic::Backend::XInput;r.strength=strength;return r;}
+static auto fixtureTouchPower(){ymcc::sleeppower::SharedPowerV1 p;p.generation=currentPowerGeneration();
+ p.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;return p;}
+[[maybe_unused]] static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& power){
+ return ymcc::sleeppower::samePowerRevocation(power,fixtureTouchPower());}
+static ymcc::touchhaptic::Receipt nativeScheduleTouchFeedback(int strength,const ymcc::touchhaptic::SourceToken*,
+ const ymcc::sleeppower::SharedPowerV1* =nullptr){feedbackStarts++;ymcc::touchhaptic::Receipt r;r.ok=true;r.backend=ymcc::touchhaptic::Backend::XInput;r.strength=strength;return r;}
 @@FEEDBACK_TICKET@@
 
 static bool latestLive=false;static std::string latestSource="none";static XINPUT_GAMEPAD latestPad;
@@ -192,16 +204,16 @@ int main(){
  }
 
  for(const std::string trigger:{"dirty","boundary"}){
-  reset();sample();const auto captured=nativePhysicalFeedbackReady();auto ticket=g_touchHapticDispatch.request(1,true,fakeTick,1,ymcc::touchhaptic::kStrengthPercent,captured);if(!ticket)throw std::runtime_error("Ticket seed failed");
+  reset();sample();const auto captured=nativePhysicalFeedbackReady();auto ticket=fixtureTouchRequest(1,true,fakeTick,1,ymcc::touchhaptic::kStrengthPercent,captured);if(!ticket)throw std::runtime_error("Ticket seed failed");
   const auto before=g_feedbackSlotGeneration[0];discovery(trigger);sample();
   expect("feedback generation event delta",g_feedbackSlotGeneration[0]-before,0u);
   nativeRunTouchHapticTicket(*ticket,false);
   expect("dirty ticket already topology-bound",feedbackStarts,(trigger=="dirty")?0:1);
-  fakeTick+=ymcc::touchhaptic::kMinIntervalMs;auto fresh=g_touchHapticDispatch.request(1,true,fakeTick,1,ymcc::touchhaptic::kStrengthPercent,nativePhysicalFeedbackReady());if(!fresh)throw std::runtime_error("Ticket recovery failed");const int starts=feedbackStarts;nativeRunTouchHapticTicket(*fresh,false);expect("fresh ticket resumes after event",feedbackStarts,starts+1);finish(trigger+"-feedback-ticket-generation-and-recovery");
+  fakeTick+=ymcc::touchhaptic::kMinIntervalMs;auto fresh=fixtureTouchRequest(1,true,fakeTick,1,ymcc::touchhaptic::kStrengthPercent,nativePhysicalFeedbackReady());if(!fresh)throw std::runtime_error("Ticket recovery failed");const int starts=feedbackStarts;nativeRunTouchHapticTicket(*fresh,false);expect("fresh ticket resumes after event",feedbackStarts,starts+1);finish(trigger+"-feedback-ticket-generation-and-recovery");
  }
  {
-  reset();sample();for(int i=0;i<3;i++){auto t=g_touchHapticDispatch.request(1,true,fakeTick,1,ymcc::touchhaptic::kStrengthPercent,nativePhysicalFeedbackReady());if(!t)throw std::runtime_error("Burst ticket seed failed");discovery("dirty");sample();nativeRunTouchHapticTicket(*t,false);fakeTick+=ymcc::touchhaptic::kMinIntervalMs;}
-  expect("finite event burst drops bounded tickets",feedbackStarts,0);auto fresh=g_touchHapticDispatch.request(1,true,fakeTick,1,ymcc::touchhaptic::kStrengthPercent,nativePhysicalFeedbackReady());if(!fresh)throw std::runtime_error("Burst recovery seed failed");nativeRunTouchHapticTicket(*fresh,false);expect("no latched feedback block after burst",feedbackStarts,1);finish("feedback-finite-event-burst-no-persistent-ticket-hold");
+  reset();sample();for(int i=0;i<3;i++){auto t=fixtureTouchRequest(1,true,fakeTick,1,ymcc::touchhaptic::kStrengthPercent,nativePhysicalFeedbackReady());if(!t)throw std::runtime_error("Burst ticket seed failed");discovery("dirty");sample();nativeRunTouchHapticTicket(*t,false);fakeTick+=ymcc::touchhaptic::kMinIntervalMs;}
+  expect("finite event burst drops bounded tickets",feedbackStarts,0);auto fresh=fixtureTouchRequest(1,true,fakeTick,1,ymcc::touchhaptic::kStrengthPercent,nativePhysicalFeedbackReady());if(!fresh)throw std::runtime_error("Burst recovery seed failed");nativeRunTouchHapticTicket(*fresh,false);expect("no latched feedback block after burst",feedbackStarts,1);finish("feedback-finite-event-burst-no-persistent-ticket-hold");
  }
  for(const std::string trigger:{"dirty","boundary","none"}){
   reset();sample();g_feedbackPulseTarget.slot=0;g_feedbackPulseTarget.identityEpoch=g_xinputSlotIdentityEpoch.load();g_feedbackPulseTarget.sourceGeneration=g_feedbackSlotGeneration[0];g_feedbackPulseTarget.powerGeneration=1;

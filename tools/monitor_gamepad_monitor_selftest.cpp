@@ -4,14 +4,29 @@
 #include "monitor_gamepad_status_window_selftest.cpp"
 #undef wmain
 #define YMCC_MONITOR_NOTICE_NATIVE_TEST
+static HWND overtakeMonitorShow=nullptr;
+static bool monitorShowOvertaken=false;
+static BOOL monitorSetWindowPos(HWND window,HWND after,int x,int y,int w,int h,UINT flags){
+    const auto moved=testSetWindowPos(window,after,x,y,w,h,flags);
+    if(moved&&window==overtakeMonitorShow&&after==HWND_TOPMOST&&(flags&SWP_SHOWWINDOW)){
+        overtakeMonitorShow=nullptr;
+        if(simulatedForeground&&SetWindowPos(simulatedForeground,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW))
+            monitorShowOvertaken=GetWindow(window,GW_HWNDPREV)==simulatedForeground;
+    }
+    return moved;
+}
+#define GetForegroundWindow testForeground
+#define SetWindowPos monitorSetWindowPos
 #include "monitor_desktop_hud.h"
+#undef SetWindowPos
+#undef GetForegroundWindow
 
 namespace {
 unsigned committed=0;
 bool monitorPower=true;
-void monitorFrame() noexcept {
+void monitorFrame(HWND monitor) noexcept {
     ++committed;
-    if(active&&active->enabled())active->checkDesktopStack(true);
+    if(active&&active->enabled())active->checkDesktopStack(monitor);
 }
 }
 
@@ -128,7 +143,7 @@ int wmain(){
             check(IsWindow(first)&&!IsWindowVisible(first),"test shell hide must leave a valid but hidden mapping HWND");
             const auto lostPosts=posts;
             const auto lostReceipt=receiptCount;
-            app.overlay.checkDesktopStack(false);pump();
+            app.overlay.checkDesktopStack();pump();
             check(posts==lostPosts&&!IsWindowVisible(first),"hidden mapping must not consume monitor recovery without a visible monitor receipt");
             Access::layout(monitor,seq+3);pump();
             const auto restored=visual();
@@ -157,7 +172,7 @@ int wmain(){
             check(standalone&&!input(),"standalone stack check starts with a locked mapping");
             game.promote(rectangle(standalone));simulatedForeground=game.window;
             rejectStackRaise=standalone;
-            app.overlay.checkDesktopStack(false);pump();
+            app.overlay.checkDesktopStack();pump();
             check(!rejectStackRaise&&visual()==standalone&&IsWindowVisible(standalone)&&
                 !app.overlay.needsDesktopRecovery(),"without a monitor receipt the existing visible mapping must be retained");
             Access::layout(monitor,seq+3);pump();
@@ -165,7 +180,7 @@ int wmain(){
                 "a successful monitor-backed raise should preserve the existing mapping window");
             game.promote(rectangle(standalone));
             overtakeStackRaise=standalone;stackRaiseOvertaken=false;
-            app.overlay.checkDesktopStack(false);pump();
+            app.overlay.checkDesktopStack();pump();
             check(stackRaiseOvertaken&&visual()==standalone&&ymcc::hudstack::foregroundOccludes(standalone,game.window)&&
                 !app.overlay.needsDesktopRecovery(),"standalone overtaken raise must not spend the monitor-backed recovery");
             const auto verifyFailedRaise=[&]{
@@ -176,7 +191,7 @@ int wmain(){
                 rejectStackRaise=mapped;
                 const auto before=posts;
                 const auto beforeReceipt=receiptCount;
-                app.overlay.checkDesktopStack(false);
+                app.overlay.checkDesktopStack();
                 Access::layout(monitor,seq+3);pump();
                 check(!rejectStackRaise&&!visual()&&!input()&&IsWindowVisible(display)&&posts==before+1,
                     "failed foreground raise must retire both mapping HWNDs, not leave a false visible mapping");
@@ -233,6 +248,68 @@ int wmain(){
             Access::layout(monitor,seq+4);pump();
             check(!visual()&&!input()&&posts==noReplay&&IsWindowVisible(display),
                 "an overtaken raise must not spend a second recovery in the same sleep scope");
+            // A successful first ShowWindow placement can lose the same race.
+            // Do not rely on a WinEvent: this is an already-foreground game.
+            ++admitted[1];
+            overtakeFirstShow=true;firstShowOvertaken=false;
+            const auto lateFirst=receiptCount;
+            projectOverlayPower(app.overlay,app.owner,admitted);pump();
+            check(firstShowOvertaken&&!overtakeFirstShow,"real first show was overtaken despite SetWindowPos success");
+            check(!visual()&&!input()&&app.overlay.needsDesktopRecovery()&&IsWindowVisible(display),
+                "overtaken first show must not retain a covered mapping or drag HWND");
+            std::vector<DisplayReceipt> firstScopeReceipts;
+            for(auto i=lateFirst;i<receiptCount;++i)
+                if(receipts[i].scope==admitted)firstScopeReceipts.push_back(receipts[i].stage);
+            if(firstScopeReceipts!=std::vector{DisplayReceipt::Admitted,DisplayReceipt::ShowFailed}&&
+               firstScopeReceipts!=std::vector{DisplayReceipt::Admitted,DisplayReceipt::CompositionFallback,DisplayReceipt::ShowFailed}){
+                for(auto i=lateFirst;i<receiptCount;++i)std::cerr<<"first-show receipt "<<int(receipts[i].stage)
+                    <<" scope "<<receipts[i].scope[0]<<'/'<<receipts[i].scope[1]<<'/'<<receipts[i].scope[2]<<'\n';
+                check(false,"overtaken first show must not advertise a committed FirstFrame");
+            }
+            check(!firstScopeReceipts.empty(),
+                "overtaken first show must not advertise a committed FirstFrame");
+            const auto coveredReceipts=receiptCount;
+            const auto coveredPosts=posts;
+            overtakeMonitorShow=display;
+            Access::layout(monitor,seq+4,false,false,246);pump();
+            check(monitorShowOvertaken&&!overtakeMonitorShow&&IsWindowVisible(display)&&
+                ymcc::hudstack::foregroundOccludes(display,game.window),"monitor was shown but immediately covered by the game");
+            check(!visual()&&!input()&&app.overlay.needsDesktopRecovery()&&receiptCount==coveredReceipts&&posts==coveredPosts,
+                "covered monitor must not consume the mapping recovery");
+            const auto firstRecovery=receiptCount;
+            Access::layout(monitor,seq+4,false,false,246);pump();
+            check(visual()&&input()&&IsWindowVisible(display)&&!ymcc::hudstack::foregroundOccludes(visual(),game.window)&&
+                receiptCount>=firstRecovery+2&&receipts[firstRecovery].stage==DisplayReceipt::DesktopRetry&&
+                receipts[receiptCount-1].stage==DisplayReceipt::FirstFrame&&receipts[receiptCount-1].scope==admitted,
+                "fresh confirmed monitor placement repairs the failed first show without input");
+
+            ++admitted[1];failMapping();
+            const auto beforeWithdrawal=receiptCount;
+            Access::layout(monitor,seq+4,false,false,246);
+            check(IsWindowVisible(display)&&!visual(),"visible monitor queued recovery before the mapping message runs");
+            Access::frame(monitor,seq+5,false);pump();
+            check(!IsWindowVisible(display)&&!visual()&&!input()&&app.overlay.needsDesktopRecovery()&&
+                receiptCount==beforeWithdrawal,"monitor withdrawn before dispatch must not spend the mapping retry");
+            Access::frame(monitor,seq+6);Access::layout(monitor,seq+6);pump();
+            check(IsWindowVisible(display)&&visual()&&input()&&receiptCount==beforeWithdrawal+2&&
+                receipts[beforeWithdrawal].stage==DisplayReceipt::DesktopRetry&&
+                receipts[beforeWithdrawal+1].stage==DisplayReceipt::FirstFrame,
+                "fresh monitor placement still owns the retry after withdrawn placement");
+
+            const auto beforeReorder=receiptCount;
+            const auto mapped=visual();
+            game.promote(rectangle(mapped));
+            check(ymcc::hudstack::foregroundOccludes(mapped,game.window),"game covers mapping before monitor-only repair");
+            Access::layout(monitor,seq+6);
+            check(IsWindowVisible(display)&&!ymcc::hudstack::foregroundOccludes(display,game.window),"monitor is in front at queue time");
+            rejectStackRaise=mapped;
+            Access::frame(monitor,seq+7,false);pump();
+            check(rejectStackRaise==mapped&&!IsWindowVisible(display)&&visual()==mapped&&input()&&receiptCount==beforeReorder,
+                "withdrawn monitor-only stack repair must not raise or retire the mapping");
+            rejectStackRaise=nullptr;
+            Access::frame(monitor,seq+8);Access::layout(monitor,seq+8);pump();
+            check(IsWindowVisible(display)&&visual()==mapped&&!ymcc::hudstack::foregroundOccludes(mapped,game.window),
+                "new monitor placement restores the existing mapping stack after withdrawal");
             simulatedForeground=nullptr;
             monitor.shutdown();
         }

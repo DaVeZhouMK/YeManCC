@@ -50,6 +50,10 @@ for %%I in ("%WORKSPACE_ROOT%") do set "WORKSPACE_ROOT=%%~fI"
 set "OUTDIR=%WORKSPACE_ROOT%\Build\App\Native"
 if not exist "%OUTDIR%" mkdir "%OUTDIR%"
 
+REM Required for every native build, including exports that skip the full fixture suite.
+"%YEMAN_NODE_EXE%" "%~dp0..\tools\default_background_selftest.mjs" --export-gate "%OUTDIR%"
+if not "%errorlevel%"=="0" goto :fail
+
 REM Identity belongs to the actual compiled main, not a version/PID/disk JSON.
 REM Same-binary reinstall keeps it; a failed native compile cannot seal old EXE.
 "%YEMAN_NODE_EXE%" "%~dp0..\tools\native_build_identity.mjs" prepare "%OUTDIR%"

@@ -137,7 +137,8 @@ static void barrier(const char* stage){
     if(!latchCv.wait_for(lock,std::chrono::seconds(2),[]{return eventPublished;}))throw std::runtime_error("publisher did not complete");
 }
 static void traceLog(const char* format,...){if(std::string(format).find("power gate opened")!=std::string::npos){++gateOpenCalls;barrier("gate-open-log");}else barrier("trace-log");}
-static void sgRecordFact(const char* kind,const json& detail){if(std::string(kind)=="sleep-game-recovery-attempt")existingBatchAttemptFacts.push_back(detail);if(std::string(kind)=="sleep-game-recovery-progress")existingBatchProgressFacts.push_back(detail);if(workerReplaceMarker&&std::string(kind)=="sleep-game-resume"&&ownedTarget.markerOwned){std::ofstream f{std::filesystem::path(SG_SLEEP_LEASE_DIR)/(std::to_wstring(ownedTarget.pid)+L".txt")};f<<"created="<<ownedTarget.processCreated<<"|state=suspended|generation=11|replacement=true\n";++workerMarkerReplacements;}}
+static ULONGLONG fixtureDeferredDisplayReadSequence=0;
+static void sgRecordFact(const char* kind,const json& detail){if(std::string_view(kind)=="kernel-power-wake-readback")fixtureDeferredDisplayReadSequence=detail.value("deferredDisplaySuspendSequence",0ULL);if(std::string(kind)=="sleep-game-recovery-attempt")existingBatchAttemptFacts.push_back(detail);if(std::string(kind)=="sleep-game-recovery-progress")existingBatchProgressFacts.push_back(detail);if(workerReplaceMarker&&std::string(kind)=="sleep-game-resume"&&ownedTarget.markerOwned){std::ofstream f{std::filesystem::path(SG_SLEEP_LEASE_DIR)/(std::to_wstring(ownedTarget.pid)+L".txt")};f<<"created="<<ownedTarget.processCreated<<"|state=suspended|generation=11|replacement=true\n";++workerMarkerReplacements;}}
 static ULONGLONG sgNowFileTime(){return 1000;}
 static std::string sgFormatFactFileTime(ULONGLONG){return "original-time";}
 #include "currentPowerGeneration.inc"
@@ -398,7 +399,7 @@ static void sleepRecoveryAutoGameReleased(unsigned long long){
 [[noreturn]] static void workerRejectUnselected(){++workerUnexpectedActions;throw std::runtime_error("unselected original worker action");}
 static SgSuspendResult sgPauseSleepTarget(unsigned long long,const SgWorkItem* =nullptr){workerRejectUnselected();}
 static void sgRealWake(const char*,unsigned long long,const SgWorkItem* =nullptr){workerRejectUnselected();}
-static void publishPowerResumeReady(unsigned long long,PowerResumeBoundary){workerRejectUnselected();}
+static void publishPowerResumeReady(unsigned long long,PowerResumeBoundary,PowerResumeReadyReceipt::Origin){workerRejectUnselected();}
 static void sgApplyLongSleepResumeGrace(unsigned long long){workerRejectUnselected();}
 static bool sgResumeClassificationHeld(unsigned long long){workerRejectUnselected();}
 static bool sgResumeClassificationObserved(unsigned long long){workerRejectUnselected();}
@@ -670,6 +671,25 @@ int main(int argc,char** argv){try{
         }
 #endif
         const auto emit=[](EventInput value){incoming=value;sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(1));};
+        if(selectedEvent.starts_with("handoff-")||selectedEvent=="ordinary-equal-failed"){
+            const bool posted=selectedEvent=="handoff-equal-posted";
+            const bool older=selectedEvent=="handoff-older-failed";
+            const bool superseded=selectedEvent=="handoff-equal-superseded";
+            const bool ordinary=selectedEvent=="ordinary-equal-failed";
+            const bool replay=!posted&&!older&&!ordinary&&!superseded;
+            failKernelWakePost=!posted;
+            emit({506,1,0,400});
+            emit({507,ordinary?1:20,0,older?399ULL:400ULL});
+            const bool signaled=WaitForSingleObject(g_sleepPowerDispatch.receiptWakeHandle(),0)==WAIT_OBJECT_0;
+            if(superseded)emit({506,1,0,450});
+            sgRedeliverS4Wake(g_hwnd);sgRedeliverS4Wake(g_hwnd);
+            const bool ok=kernelWakePosts==(older?0U:1U)&&signaled==(replay||superseded)&&
+                kernelWakeReplays==(replay?1U:0U)&&(!replay||(replayMessage==WM_SG_S0_WAKE&&replayArgument==20&&replayOriginal==400));
+            std::cout<<json({{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",kernelWakePosts>0},
+                {"callbackExpected",!older},{"safe",ok},{"normal",ok},{"posts",kernelWakePosts},{"replays",kernelWakeReplays},
+                {"ownerWakeSignaled",signaled},{"original",replayOriginal},{"physicalCalls",0}}).dump()<<'\n';
+            return ok?0:2;
+        }
         if(selectedEvent.ends_with("506")||selectedEvent.starts_with("cross")){
             failKernelIntentPost=selectedEvent!="success506";
             failKernelWakePost=selectedEvent=="cross107failed"||selectedEvent=="cross507failed";

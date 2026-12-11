@@ -19,7 +19,7 @@ export function extractGpdFirstOnBusAdmission(source){
 
 // Optional leaf of the existing controller.native-foreground-latency entry.
 // Every control decision is extracted from the selected production source.
-export function runGpdIdleWake({repo,args,output,extract,calibrationToolchainPreamble,runnerPath}) {
+export function runGpdIdleWake({repo,args,output,extract,calibrationToolchainPreamble,childEnvironment,runnerPath}) {
  const started=Date.now(),values=new Map();let prepareOnly=false;
  const allowed=new Set(['--case','--output','--runtime-source','--baseline-runtime','--variant']);
  for(let i=0;i<args.length;i++){
@@ -97,7 +97,7 @@ export function runGpdIdleWake({repo,args,output,extract,calibrationToolchainPre
     'for %%i in (cl.exe) do @echo YMCC_CL=%%~$PATH:i\r\nfor %%i in (link.exe) do @echo YMCC_LINK=%%~$PATH:i\r\n'+
     'cl /nologo /std:c++20 /utf-8 /EHsc /W4 /WX /wd4505 /O2 /MD /sourceDependencies dependencies.json /I"include" Actual.cpp /FoFixture.obj /FeFixture.exe\r\nexit /b %errorlevel%\r\n';
    const build=path.join(directory,'build.cmd');fs.writeFileSync(build,command,{flag:'wx'});
-   const run=(exe,argv,cap,stem)=>{const began=Date.now();const r=spawnSync(exe,argv,{cwd:directory,encoding:'utf8',windowsHide:true,timeout:remaining(cap),maxBuffer:8*1024*1024});
+   const run=(exe,argv,cap,stem)=>{const began=Date.now();const r=spawnSync(exe,argv,{cwd:directory,env:childEnvironment,encoding:'utf8',windowsHide:true,timeout:remaining(cap),maxBuffer:8*1024*1024});
     const receipt={exe,argv,status:r.status,signal:r.signal,error:r.error?String(r.error):null,elapsedMs:Date.now()-began};
     fs.writeFileSync(path.join(directory,stem+'.stdout.log'),r.stdout??'',{flag:'wx'});fs.writeFileSync(path.join(directory,stem+'.stderr.log'),r.stderr??'',{flag:'wx'});
     fs.writeFileSync(path.join(directory,stem+'.PROCESS.json'),JSON.stringify(receipt,null,2),{flag:'wx'});return receipt;};

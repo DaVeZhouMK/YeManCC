@@ -35,5 +35,11 @@ for(const file of taskFiles){
 const yeman=read('src/bridge/yeman.ts');
 assert.match(yeman,/const allowed = new Set\(TASKS\.map\(\(t\) => t\.xml\)/);
 const frames=read('src/bridge/frameRateLimits.ts');
-assert.match(frames,/await setRtssLimit\(value\.fps,current,retiredRead,powerScope,mustDispatch,confirmed\.publicationRevision/);
+assert.match(frames,/const powerScope\s*=\s*sharedPowerWriteScope\(confirmed\)/,
+  'Resident writer must derive the scope from the confirmed power snapshot');
+assert.match(frames,/confirmedPublication\s*=\s*confirmed\.publicationRevision/);
+assert.match(frames,/await reconcileRtssFrameLimit\(value\.fps,\s*current,\s*retiredRead,\s*powerScope,\s*confirmedPublication,\s*!!submittedEdit\s*\|\|\s*reloadAfterWake\)/,
+  'Resident writer must forward the original scope and publication, forcing dispatch for edits and wake');
+assert.match(yeman,/export function reconcileRtssFrameLimit\([\s\S]*?\)\s*:\s*Promise<RtssLimitResult>\s*\{\s*return queueRtssFrameLimit\(fps,\s*current,\s*retired,\s*scope,\s*true,\s*publication,\s*true,\s*\{\s*forceDispatch\s*\}\)/,
+  'Reconciliation must pass the captured permit to the running-host write queue');
 console.log(`RTSS_LEGACY_SCHEDULED_FPS_PASS: ${taskFiles.length} shipped XML checked; resident writer keeps original power permit`);

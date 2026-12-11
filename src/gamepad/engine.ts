@@ -6,7 +6,7 @@ import { EDIT_REPEAT_BASE_MS, editRepeatInterval, editRepeatRate, heldEditSteps 
 import { emitNativeEvent, isNativeRuntime } from '@/bridge/ipc';
 import { acceptKeyFeedbackConfirm, captureKeyFeedbackInputPresentation, captureKeyFeedbackPower, feedbackOnGamepadFocusMove, sendKeyFeedback, withKeyFeedbackInputPower } from '@/bridge/keyFeedback';
 import { watchMouseModeState } from '@/bridge/mouseModeState';
-import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle,
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, gyroTelemetryReceiptCurrent, isSharedPowerLifecycleAdmitted, isUiPowerReady, onSharedPowerLifecycle,
   requestSharedPowerLifecycleReconcile, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 // gamepad/engine.ts — 手柄全量导航引擎（对齐 PLAN §五）
 //
@@ -181,7 +181,13 @@ let nativeChildInputOwned = false;
 // while WebView2/ROG compositor focus is settling. Treat blur as a terminal
 // owner boundary only after the canonical InputHost has actually admitted a
 // virtual target; ordinary XInput UI navigation must remain usable.
-let inputHostTargetActive = false;
+let inputHostTargetActiveScope: string | undefined;
+function inputHostTargetActiveCurrent(): boolean {
+  if (!inputHostTargetActiveScope) return false;
+  if (isNativeRuntime !== true) return inputHostTargetActiveScope === 'browser';
+  const power = getSharedPowerLifecycle();
+  return isUiPowerReady(power) && inputHostTargetActiveScope === sharedPowerOperationKey(power);
+}
 const inputOwnerRuntime = new InputOwnerRuntime();
 function publishOwnerTrace(): void {
   if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('input:owner-trace', { detail: inputOwnerRuntime.snapshot() }));
@@ -404,16 +410,21 @@ if (typeof window !== 'undefined') {
   }) as EventListener);
   const onInputHostCrash = () => {
     traceGamepadAdmission('owner-stop', '', { ownerTransitionSchema: 1, phase: 'before-call', transition: 'stop', trigger: 'input-host-crash' });
-    inputHostTargetActive = false;
+    inputHostTargetActiveScope = undefined;
     inputOwnerRuntime.stop('crash');
     traceGamepadOwnerResult('stop', 'input-host-crash', 'crash');
     publishOwnerTrace();
   };
   window.addEventListener('ipc:input-host.crash', onInputHostCrash);
   window.addEventListener('input-host:crash', onInputHostCrash);
-  window.addEventListener('input:motion-telemetry', ((e: CustomEvent<{ hostFrame?: { hostActive?: boolean; firstFrame?: boolean } }>) => {
+  window.addEventListener('input:motion-telemetry', ((e: CustomEvent<{ hostFrame?: { hostActive?: boolean; firstFrame?: boolean }; inputReceiptPowerScope?: unknown }>) => {
     const hostFrame = e.detail?.hostFrame;
-    inputHostTargetActive = hostFrame?.hostActive === true && hostFrame?.firstFrame === true;
+    const active = hostFrame?.hostActive === true && hostFrame?.firstFrame === true;
+    if (isNativeRuntime === true) {
+      const power = getSharedPowerLifecycle();
+      if (!gyroTelemetryReceiptCurrent(e.detail, power)) return;
+      inputHostTargetActiveScope = active ? sharedPowerOperationKey(power) : undefined;
+    } else inputHostTargetActiveScope = active ? 'browser' : undefined;
   }) as EventListener);
   onUiVisibilityChange(({ visible }, visibilitySource) => {
     // 取证：uiVisible 是执行门 browserLoopAllowed() 的一半；翻转必须留痕。
@@ -495,7 +506,7 @@ if (typeof window !== 'undefined') {
     // WM_KILLFOCUS is transient during a physical-only summon on ROG. Keep
     // the YMCC session alive until the native window is actually hidden or a
     // virtual target has been admitted and therefore requires strict release.
-    if (!summonActive || inputHostTargetActive || document.visibilityState === 'hidden') {
+    if (!summonActive || inputHostTargetActiveCurrent() || document.visibilityState === 'hidden') {
       clearSummonState('blur');
     }
   });
@@ -2017,6 +2028,6 @@ export function stopGamepad() {
   overlayPresentationSession = '';
   nativeUiInputActive = false;
   nativeChildInputOwned = false;
-  inputHostTargetActive = false;
+  inputHostTargetActiveScope = undefined;
   engineOpts = null;
 }

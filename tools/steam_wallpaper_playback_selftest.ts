@@ -147,8 +147,12 @@ checkScreensaverForegroundHint();
   focused=false;gate.recheckFromNativeHint(veto=>receipts.push(veto));
   const stale=[...timers.values()][0];
   check(receipts[0]==='document-unfocused'&&timers.size===1&&!gate.allowed(),'late focusin starts with a single waiting foreground hint');
+  gate.confirmNative(true);
+  check(timers.size===1&&!gate.nativeAdmitted,'an early host confirmation cannot consume the pending hint or admit an unfocused document');
   focused=true;gate.revalidateFocus(new Event('focusin'));
   check(timers.size===1&&forced===0,'synthetic focus cannot consume the foreground hint');
+  gate.confirmNative(true);
+  check(timers.size===1&&!gate.nativeAdmitted,'a queued host confirmation cannot consume a return hint even if focus has just settled');
   gate.revalidateFocus({isTrusted:true} as Event);
   check(timers.size===0&&forced===1&&receipts.at(-1)===null&&gate.localAllowed()&&!gate.allowed(),'trusted focusin consumes the waiting hint without granting native admission');
   stale?.();for(let i=0;i<50;i++)gate.revalidateFocus({isTrusted:true} as Event);
@@ -249,11 +253,15 @@ const doc:any={visibilityState:'visible',hasFocus:()=>focused,defaultView:null,c
 }};
 const target:any={setAttribute(){},removeAttribute(){},getAttribute(){return null;}},container:any={parentElement:target,appendChild:(node:any)=>node.parentNode=container};
 const frame:any={contextSeq:1,appId:'570',entry:{assetId:'fixture',revision:'1',bindingRevision:1,kind:'video',url:'http://fixture/video.mp4'}};
-const pool=new WallpaperPlayers(doc,()=>{throw Error('background interruption is not an asset failure');},{allowed:()=>allowed});
+const prepared:Array<{seq:number;src:string}>=[];
+const pool=new WallpaperPlayers(doc,()=>{throw Error('background interruption is not an asset failure');},{allowed:()=>allowed,
+  preparing:shown=>prepared.push({seq:shown.contextSeq,src:nodes.at(-1).src})});
 focused=false;pool.show(container,frame);check(created===0&&plays===0,'unfocused page creates no video or source');
 focused=true;doc.visibilityState='hidden';pool.show(container,frame);check(created===0,'hidden page creates no source');
 doc.visibilityState='visible';allowed=false;pool.show(container,frame);check(created===0,'blur latch vetoes stale positive document focus');
+check(prepared.length===0,'blocked attempts emit no preparing receipts');
 allowed=true;pool.show(container,frame);check(created===1&&plays===0,'foreground selects one source without starting decoder before intro/random seek');const old=nodes.at(-1);
+pool.show(container,frame);assert.deepEqual(prepared,[{seq:1,src:frame.entry.url}],'preparing receipt follows source assignment and is not repeated for the same decoder');
 allowed=false;old.fire('loadedmetadata');check(old.paused&&!old.src&&old.parentNode===null,'late metadata releases source in background');
 const count=plays;for(const event of ['loadeddata','canplay','seeked','timeupdate'])old.fire(event);check(plays===count,'late readiness cannot restart background video');
 allowed=true;pool.show(container,{...frame,contextSeq:2});check(created===2&&plays===count,'foreground recovery creates one source and waits for metadata');const current=nodes.at(-1);current.fire('loadedmetadata');check(plays===count,'metadata/random seek does not start a discarded intro decoder');current.fire('canplay');check(plays===count+1,'ready selected seek starts playback exactly once');
@@ -875,6 +883,9 @@ for(const mode of ['exhausted','hidden','frozen','off','stopped','new-blur'] as 
    }
    check(timers.size===0&&forced===0&&!gate.allowed(),'unfocused expiry leaves no poll, request, or native admission');
    check(notifications===0,'60 duplicate blur events do not publish unchanged foreground state');
+   gate.confirmNative(true);
+   check(timers.size===0&&!gate.nativeAdmitted&&!gate.allowed(),'early proof after expiry cannot replace the parked hint or restart its timer');
+   gate.cancelForegroundRecheck();
    gate.confirmNative(true);
    check(gate.nativeAdmitted&&!gate.allowed(),'fresh native proof does not bypass the local blur veto');
    const previous=notifications;

@@ -61,7 +61,7 @@ template<class Ops> Result transaction(Ops& ops,const Request& request){
             checkpoint();
             if(proof){sawProof=true;if(previous&&proof->continues(*previous)){result.dataReady=true;result.code=result.sensorPolicy.rfind("unconfirmed",0)==0?16:0;result.detail=result.code==16?"producer-ready-configuration-unconfirmed":"continuing-producer-confirmed";return result;}previous=proof;}
             else previous.reset();
-            if(!ops.wait(1000))throw Error(15,"Recovery observation interrupted; producer was not terminated");
+            if(!ops.wait(1000))throw Error(15,"Recovery observation interrupted after producer launch; observation did not stop the producer");
         }
         if(sawProof)throw Error(14,"Continuing HWiNFO producer updates were not confirmed within 30 seconds");
         if(request.period)throw Error(13,"Shared memory and requested HWiNFO polling period were not confirmed within 30 seconds");

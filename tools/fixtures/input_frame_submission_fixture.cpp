@@ -7,6 +7,7 @@
 #include <cmath>
 #include <limits>
 #include <type_traits>
+static ULONGLONG fixtureGetTickCount64();
 #define GetTickCount64 fixtureGetTickCount64
 #include "json.hpp"
 #include "controller_persona.h"
@@ -171,7 +172,14 @@ struct Result{bool accepted=false,neutral=false,rejected=false,fault=false;json 
 static unsigned long long nativeSignalWireSample=0,nativeSignalWireTick=0;
 static const char* inputCaptureMotionProofId(bool){return "pair-unproven-safe-zero";}
 static Result submit(const InputCaptureGamepadSnapshot* sample,bool semanticNeutral=false,bool fast=true,const std::function<void()>& afterTicket={},bool sampleControls=false,bool physicalSourceAdmitted=true){
+#ifdef FRAME_HAS_STAMPED_READ_BINDING
+ // Synthetic source facts model a canonical publication before the actual Host gate.
+ InputCaptureGamepadSnapshot published;
+ if(sample){published=*sample;published.readBindingOrdinal=inputCaptureReadBindingOrdinal(inputCaptureBindStandardInput(&published));}
+ CommonFrameSourceScope commonScope(sample?&published:nullptr);
+#else
  CommonFrameSourceScope commonScope(sample);
+#endif
 @@SETUP@@
 @@POWER@@
  if(!powerAdmitted){t_commonFrameSource=nullptr;return {};}

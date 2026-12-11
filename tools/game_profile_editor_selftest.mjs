@@ -73,18 +73,23 @@ const autofloat={
   setFloatRtssLinked(){},cancelPendingRtssSync(){},notifyTdpMaxChanged:async()=>{},applyFloatSettings:async()=>{},enableFloat:async()=>{},setFloatTarget:async()=>{},
 };
 const snapshots=evaluate('src/bridge/settingsSnapshot.ts',{vue:require('vue')});
+const profileReady=(generation=1,publicationRevision=10)=>({phase:'ready',known:true,hardwareWritesAllowed:true,
+  generation,publicationRevision,suspendSerial:generation+4,observedNotificationSequence:generation+6,notificationPending:false});
+let profilePowerFact=profileReady(), profilePowerRead, profileWrites=[];
+const profilePower=evaluate('src/bridge/powerLifecycleState.ts',{'./ipc':{invoke:async()=>profilePowerFact,on:()=>()=>{}}});
 const schedule=evaluate('src/bridge/performanceSchedule.ts',{
   './settingsSnapshot':snapshots,
-  './powerLifecycleState':evaluate('src/bridge/powerLifecycleState.ts',{'./ipc':{invoke:async()=>({phase:'ready',known:true,hardwareWritesAllowed:true,generation:1}),on:()=>()=>{}}}),
+  './powerLifecycleState':profilePower,
+  './tdpStaticDiagnostics':{observePerformanceReceipt(){}},
   './bootModeGlobalPreferences':evaluate('src/bridge/bootModeGlobalPreferences.ts',{'./inputConfigHash':evaluate('src/bridge/inputConfigHash.ts'),'./settingsBaseline':evaluate('src/bridge/settingsBaseline.ts',{'../../PowerControl/settings-baseline.json':JSON.parse(fs.readFileSync('PowerControl/settings-baseline.json','utf8'))})}),
   './controllerPersona':personas,
   './performanceControls':models,'./powerSource':{powerSourceMode:source},'./gameCorePolicy':{detectGameCorePolicy:async()=>({detected:true,heterogeneous:true,smtAvailable:true}),applyGameCorePolicy:async(t,m,h)=>{writes.push({kind:'smt',pid:t.pid,h});return {ok:true,applied:true}}},
-  './gamePolicyTarget':target,'./api':{powerLifecycle:{get:async()=>({phase:'ready',hardwareWritesAllowed:true})},fs:{
+  './gamePolicyTarget':target,'./api':{powerLifecycle:{get:async()=>profilePowerRead?profilePowerRead():profilePowerFact},fs:{
     gameCustomWriteTicket:async()=>{writeState='reserved';return ++writeTicket;},
     gameCustomWriteStatus:async ticket=>({ticket,state:ticket===writeTicket?writeState:'unknown'}),
     gameCustomWriteCurrent:async()=>({ticket:writeTicket,state:writeState,remainingMs:0}),
     exists:async p=>files.has(p),readTextFile:async p=>files.get(p),
-    writeTextFileAtomic:async(p,v)=>{if(failFileWrites&&p===sourcePath){writeState='failed';throw Error('disk full');}files.set(p,v);writeState='committed';},
+    writeTextFileAtomic:async(p,v,_limit,options)=>{profileWrites.push({p,options});if(failFileWrites&&p===sourcePath){writeState='failed';throw Error('disk full');}files.set(p,v);writeState='committed';},
     writeTextFile:async(p,v)=>{files.set(p,v)},
   }},
   './frameRateLimits':frames,'./settingsRepository':repository,'./gamedetect':{detectGame:async()=>game,isGameStatusCurrent:()=>gameStatusCurrent,isCurrentGameTarget:t=>!!game&&game.pid===t.pid&&String(game.processCreated)===String(t.processCreated)&&(!t.path||t.path.toLowerCase()===game.path.toLowerCase())&&(t.identityGeneration===undefined||t.identityGeneration===game.identityGeneration),validateGameTarget:async()=>game},'./yeman':yeman,'./cpuProfiles':{loadCpuProfiles:async()=>({profiles:{}})},
@@ -125,6 +130,178 @@ const editor=evaluate('src/bridge/gameInputEditor.ts',{'./gyroPresetModel':gyroM
 const makeGame=(pid,name='a.exe')=>({pid,processCreated:String(1000+pid),name,path:'C:/Games/'+name,title:name,ts:0});
 const profileTarget=()=>({exe:target.gamePolicyKey(game),pid:game.pid,processCreated:game.processCreated,path:game.path,identityGeneration:game.identityGeneration,generation});
 const a=makeGame(9);setGame(a);
+if(process.argv.includes('--removal-power')){
+ files.set(sourcePath,JSON.stringify({version:1,entries:{'a.exe':{enabled:true,displayName:'Game A'}},rtss:{}}));
+await check('睡前的专属删除确认不能使用新 Ready，也不预约写入',async()=>{
+ const stop=profilePower.onSharedPowerLifecycle(()=>{});
+ const publish=next=>{profilePowerFact=next;profilePower.beginSharedPowerLifecycleReadback()(next);};
+ try{
+  publish(profileReady());const permit=profilePower.captureSharedPowerPublicationPermit();assert(permit);
+  const current=profileTarget(),custom=await schedule.loadGameCustomConfig('read-only');
+  const revision=JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]);
+  const before=files.get(sourcePath), ticket=writeTicket,count=profileWrites.length;
+  publish(profileReady(2,11));
+  await assert.rejects(schedule.removeGameCustomProfile(current,revision,permit));
+  assert.equal(files.get(sourcePath),before);assert.equal(writeTicket,ticket);assert.equal(profileWrites.length,count);
+ }finally{stop();profilePowerFact=profileReady();}
+});
+await check('Native 读回比页面通知早，写前撤销且保留原配置',async()=>{
+ const stop=profilePower.onSharedPowerLifecycle(()=>{});
+ try{
+  profilePower.beginSharedPowerLifecycleReadback()(profilePowerFact);
+  const permit=profilePower.captureSharedPowerPublicationPermit();assert(permit);
+  const custom=await schedule.loadGameCustomConfig('read-only'),before=files.get(sourcePath),ticket=writeTicket,count=profileWrites.length;
+  const revision=JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]);
+  profilePowerRead=()=>profileReady(1,11);
+  await assert.rejects(schedule.removeGameCustomProfile(profileTarget(),revision,permit));
+  assert.equal(files.get(sourcePath),before);assert.equal(writeTicket,ticket);assert.equal(profileWrites.length,count);
+ }finally{profilePowerRead=undefined;stop();}
+});
+await check('同许可确认成功，所有写入携带原三元组和 publication',async()=>{
+ const stop=profilePower.onSharedPowerLifecycle(()=>{});
+ try{
+  profilePower.beginSharedPowerLifecycleReadback()(profilePowerFact);
+  const permit=profilePower.captureSharedPowerPublicationPermit();assert(permit);
+  const custom=await schedule.loadGameCustomConfig('read-only'),count=profileWrites.length;
+  const revision=JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]);
+  await schedule.removeGameCustomProfile(profileTarget(),revision,permit);
+  assert.equal((await schedule.loadGameCustomConfig('read-only')).entries['a.exe'],undefined);
+  const observed=profileWrites.slice(count);assert(observed.some(row=>row.p===sourcePath));
+  for(const {options} of observed){assert.deepEqual(Array.from(options.powerScope),[1,5,7]);assert.equal(options.powerPublicationRevision,10);assert.equal(options.requireExactPowerPublication,true);}
+ }finally{stop();}
+});
+await check('Decky 删除动作保留进入时许可，跨 publication 不交给写入，重发新动作可成功',async()=>{
+ const stop=profilePower.onSharedPowerLifecycle(()=>{});
+ const publish=next=>{profilePowerFact=next;profilePower.beginSharedPowerLifecycleReadback()(next);};
+ const profile={version:1,entries:{'a.exe':{enabled:true,displayName:'Game A'}},rtss:{}};
+ files.set(sourcePath,JSON.stringify(profile));
+ try{
+  publish(profileReady());
+  const keyed=evaluate('src/bridge/gamePolicyHysteresis.ts');
+  const targetModule=evaluate('src/bridge/gameCustomProfileTarget.ts',{'./gamePolicyHysteresis':keyed});
+  const mirror=evaluate('src/bridge/deckyProfileActions.ts',{'./gamePolicyHysteresis':keyed,'./gameCustomProfileTarget':targetModule,
+    './deckyGameActions':{gameMirrorIdentity:g=>g?'fixture-game':'',makeGameMirrorEntry(){assert.fail('wrong branch');}}});
+  const normalized=await schedule.loadGameCustomConfig('read-only');
+  const seq={generation:1,revision:1,gameIdentity:'fixture-game',gameAdmission:{profile:mirror.gameProfileRevision(normalized,'a.exe')},checkpoint(){}};
+  const command={field:'profile',value:'global'};
+  let rotate=true, removes=0, restores=0;
+  const actions=mirror.createProfileMirrorActions({allowed:()=>true,game:()=>game,label:()=>game.name,settingsGeneration:()=>generation,
+    power:async()=>profilePowerFact,acquire:()=>()=>{},captureProfilePower:profilePower.captureSharedPowerPublicationPermit,
+    load:async access=>{assert.equal(access,'read-only');if(rotate)publish(profileReady(1,11));return normalized;},
+    remove:async(...args)=>{++removes;await schedule.removeGameCustomProfile(...args);},restore:async current=>{assert(current());++restores;return 'global';}});
+  await assert.rejects(actions.execute(command,seq),/GAME_PROFILE_POWER_NOT_READY/);
+  assert.equal(removes,0);assert.equal(restores,0);
+  rotate=false;
+  const fresh=await actions.execute(command,seq);assert.equal(fresh.saved,true);assert.equal(fresh.applied,true);
+  assert.equal(removes,1);assert.equal(restores,1);assert.equal(profileWrites.at(-1).options.powerPublicationRevision,11);
+ }finally{stop();profilePowerFact=profileReady();}
+});
+await check('专属导入不接受退役 publication，手工创建同样不得越界读取',async()=>{
+ const stop=profilePower.onSharedPowerLifecycle(()=>{});
+ const publish=next=>{profilePowerFact=next;profilePower.beginSharedPowerLifecycleReadback()(next);};
+ try{
+  files.set(sourcePath,JSON.stringify({version:1,entries:{},rtss:{}}));
+  publish(profileReady());const permit=profilePower.captureSharedPowerPublicationPermit();assert(permit);
+  const before=files.get(sourcePath),ticket=writeTicket,count=profileWrites.length;
+  const entry={enabled:true,displayName:'Game A',controls:models.normalizeContinuousControls({})};
+  const revision=JSON.stringify([null,null]);
+  publish(profileReady(1,11));
+  await assert.rejects(schedule.importGameCustomProfile(profileTarget(),revision,entry,frames.frameRatePair({}),()=>{},permit),/电源状态/);
+  await assert.rejects(schedule.createGameCustomProfile(profileTarget(),'Game A',{power:permit}),/电源状态/);
+  assert.equal(files.get(sourcePath),before);assert.equal(writeTicket,ticket);assert.equal(profileWrites.length,count);
+  const fresh=profilePower.captureSharedPowerPublicationPermit();assert(fresh);
+  await schedule.importGameCustomProfile(profileTarget(),revision,entry,frames.frameRatePair({}),()=>{},fresh);
+  assert.equal((await schedule.loadGameCustomConfig('read-only')).entries['a.exe'].displayName,'Game A');
+  assert.equal(profileWrites.at(-1).options.powerPublicationRevision,11);
+  assert.equal(profileWrites.at(-1).options.requireExactPowerPublication,true);
+ }finally{stop();profilePowerFact=profileReady();}
+});
+await check('手工创建的配置读在睡眠后返回时不准入；新操作可以创建',async()=>{
+ const stop=profilePower.onSharedPowerLifecycle(()=>{});
+ const publish=next=>{profilePowerFact=next;profilePower.beginSharedPowerLifecycleReadback()(next);};
+ const settingsRead=()=>({performanceSchedule:clone(settings.performanceSchedule)});
+ frames.loadGlobalFrameRates=async()=>clone(settings.rtss.frameRates);
+ let entered,release;
+ const started=new Promise(resolve=>{entered=resolve;});
+ const held=new Promise(resolve=>{release=resolve;});
+ repository.readPerformanceScheduleSettings=async()=>{entered();await held;return settingsRead();};
+ try{
+  files.set(sourcePath,JSON.stringify({version:1,entries:{},rtss:{}}));
+  publish(profileReady());const original=profilePower.captureSharedPowerPublicationPermit();assert(original);
+  const count=profileWrites.length,ticket=writeTicket;
+  const adding=schedule.createGameCustomProfile(profileTarget(),'Game A',{power:original});
+  await Promise.race([started,adding.then(()=>assert.fail('expected settings read'))]);
+  publish(profileReady(2,11));release();await assert.rejects(adding,/电源状态/);
+  assert.equal(profileWrites.length,count);assert.equal(writeTicket,ticket);
+  const fresh=profilePower.captureSharedPowerPublicationPermit();assert(fresh);
+  assert.equal(await schedule.createGameCustomProfile(profileTarget(),'Manual A',{power:fresh}),true);
+  assert.equal((await schedule.loadGameCustomConfig('read-only')).entries['a.exe'].displayName,'Manual A');
+  assert.equal(profileWrites.at(-1).options.powerPublicationRevision,11);
+ }finally{release();stop();profilePowerFact=profileReady();}
+});
+await check('Decky 导入的最后快照不能把旧动作换成新许可',async()=>{
+ const stop=profilePower.onSharedPowerLifecycle(()=>{});
+ const publish=next=>{profilePowerFact=next;profilePower.beginSharedPowerLifecycleReadback()(next);};
+ try{
+  files.set(sourcePath,JSON.stringify({version:1,entries:{},rtss:{}}));publish(profileReady());
+  const keyed=evaluate('src/bridge/gamePolicyHysteresis.ts');
+  const targetModule=evaluate('src/bridge/gameCustomProfileTarget.ts',{'./gamePolicyHysteresis':keyed});
+  const mirror=evaluate('src/bridge/deckyProfileActions.ts',{'./gamePolicyHysteresis':keyed,'./gameCustomProfileTarget':targetModule,
+    './deckyGameActions':{gameMirrorIdentity:g=>g?'fixture-game':'',makeGameMirrorEntry:()=>({displayName:'Decky A'})}});
+  const knobs=models.normalizeContinuousControls({});
+  const state={identity:{scope:'global'},controls:knobs,frameRates:frames.frameRatePair({}),hyperThreadMode:'default'};
+  const baseline=await schedule.loadGameCustomConfig('read-only'), scheme={};
+  const command={field:'profile',value:'dedicated'};
+  const context={generation:1,revision:1,gameIdentity:'fixture-game',checkpoint(){},gameAdmission:{
+    profile:mirror.gameProfileRevision(baseline,'a.exe'),schedule:JSON.stringify(scheme),profileSource:mirror.gameProfileImportSource(state)}};
+  let count=0,snapshots=0,rotate=true;
+  const actions=mirror.createProfileMirrorActions({allowed:()=>true,game:()=>game,label:()=>game.name,settingsGeneration:()=>generation,
+    captureProfilePower:profilePower.captureSharedPowerPublicationPermit,power:async()=>profilePowerFact,acquire:()=>()=>{},
+    load:async access=>{assert.equal(access,'read-only');return baseline;},schedule:async()=>scheme,currentSchedule:()=>scheme,
+    snapshot:async()=>{if(++snapshots===2&&rotate)publish(profileReady(1,11));return state;},
+    import:async(...args)=>{++count;await schedule.importGameCustomProfile(...args);},restore:async current=>{assert(current());return 'global';}});
+  await assert.rejects(actions.execute(command,context),/GAME_PROFILE_POWER_NOT_READY/);
+  assert.equal(count,0);assert.equal((await schedule.loadGameCustomConfig('read-only')).entries['a.exe'],undefined);
+  rotate=false;
+  assert.equal((await actions.execute(command,context)).saved,true);assert.equal(count,1);
+  assert.equal(profileWrites.at(-1).options.powerPublicationRevision,11);
+ }finally{stop();profilePowerFact=profileReady();}
+});
+await check('自动记忆开关不能借用新 Ready，变更只触及原 opt-in',async()=>{
+ const stop=profilePower.onSharedPowerLifecycle(()=>{});
+ const publish=next=>{profilePowerFact=next;profilePower.beginSharedPowerLifecycleReadback()(next);};
+ try{
+  files.set(sourcePath,JSON.stringify({version:1,autoMemory:false,autoMemoryExcluded:['other.exe'],entries:{},rtss:{}}));
+  publish(profileReady());const original=profilePower.captureSharedPowerPublicationPermit();assert(original);
+  const before=files.get(sourcePath),count=profileWrites.length,ticket=writeTicket;
+  publish(profileReady(2,11));
+  await assert.rejects(schedule.setGameCustomAutoMemory(true,generation,original),/电源状态/);
+  assert.equal(files.get(sourcePath),before);assert.equal(profileWrites.length,count);assert.equal(writeTicket,ticket);
+  const fresh=profilePower.captureSharedPowerPublicationPermit();assert(fresh);
+  await schedule.setGameCustomAutoMemory(true,generation,fresh);
+  const current=await schedule.loadGameCustomConfig('read-only');
+  assert.equal(current.autoMemory,true);assert.deepEqual(Array.from(current.autoMemoryExcluded),['other.exe']);
+  assert.equal(Object.keys(current.entries).length,0);assert.equal(Object.keys(current.rtss).length,0);
+  assert.equal(profileWrites.at(-1).options.powerPublicationRevision,11);
+  assert.equal(profileWrites.at(-1).options.requireExactPowerPublication,true);
+ }finally{stop();profilePowerFact=profileReady();}
+});
+await check('自动记忆开关第二次电源读回拒绝晚到的撤销，不预约文件写入',async()=>{
+ const stop=profilePower.onSharedPowerLifecycle(()=>{});
+ try{
+  files.set(sourcePath,JSON.stringify({version:1,autoMemory:true,entries:{},rtss:{}}));
+  profilePower.beginSharedPowerLifecycleReadback()(profilePowerFact);
+  const permit=profilePower.captureSharedPowerPublicationPermit();assert(permit);
+  const before=files.get(sourcePath),count=profileWrites.length,ticket=writeTicket;
+  let reads=0;
+  profilePowerRead=()=>++reads===1?profilePowerFact:{...profileReady(1,11),phase:'suspended',hardwareWritesAllowed:false};
+  await assert.rejects(schedule.setGameCustomAutoMemory(false,generation,permit),/电源状态/);
+  assert.equal(reads,2);assert.equal(writeTicket,ticket);assert.equal(profileWrites.length,count);
+  assert.equal(files.get(sourcePath),before);
+ }finally{profilePowerRead=undefined;stop();profilePowerFact=profileReady();}
+});
+ console.log(JSON.stringify({ok:true,cases}));process.exit(0);
+}
 const config=await schedule.loadPerformanceSchedule();const controls=schedule.continuousControlsFromSchedule(config);
 await schedule.saveGameCustomConfig({version:1,entries:{'a.exe':{enabled:true,displayName:'Game A',ac:config.profiles.ac.performance,dc:config.profiles.dc.performance,controls,padPersona:'elite',gyroOverride:'racing',gyroPreset:'racing',inputOverrides:{gyroMotion:{gyroWeight:9.9}}}},rtss:{}});
 await check('性能页仍跟随专属，TDP编辑保留全局和DC',async()=>{
@@ -154,17 +331,17 @@ await check('并发全局输入由CAS拒绝旧修订，性能编辑不影响全�
  const fresh=await editor.readGameInputEditor(),s=await schedule.getContinuousPerformanceSnapshot('effective');await schedule.updateContinuousPerformanceControls(s.identity,{tdp:27});assert.equal((await editor.saveGameInputEditor(fresh,{outputTarget:{persona:'steamdeck',buttonMappingEnabled:true}})).ok,true);assert.equal((await schedule.getContinuousPerformanceSnapshot('effective')).bank.tdp,27);
 });
 await check('确认期间配置变更、换游戏与配置重置仍不删除错误条目',async()=>{
- const current=profileTarget();let custom=await schedule.loadGameCustomConfig(),revision=JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]);custom.entries['a.exe'].displayName='Changed after confirmation';await schedule.saveGameCustomConfig(custom);await assert.rejects(schedule.removeGameCustomProfile(current,revision));
- custom=await schedule.loadGameCustomConfig();revision=JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]);setGame(makeGame(22,'b.exe'));await assert.rejects(schedule.removeGameCustomProfile(current,revision));setGame(a);assert.ok((await schedule.loadGameCustomConfig()).entries['a.exe']);generation++;await assert.rejects(schedule.removeGameCustomProfile(current,revision));generation--;
+ const current=profileTarget();let custom=await schedule.loadGameCustomConfig(),revision=JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]);custom.entries['a.exe'].displayName='Changed after confirmation';await schedule.saveGameCustomConfig(custom);await assert.rejects(schedule.removeGameCustomProfile(current,revision,null));
+ custom=await schedule.loadGameCustomConfig();revision=JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]);setGame(makeGame(22,'b.exe'));await assert.rejects(schedule.removeGameCustomProfile(current,revision,null));setGame(a);assert.ok((await schedule.loadGameCustomConfig()).entries['a.exe']);generation++;await assert.rejects(schedule.removeGameCustomProfile(current,revision,null));generation--;
 });
 await check('停用和启用专属不使全局输入快照失效',async()=>{
  const current=await editor.readGameInputEditor(),captured=profileTarget();await schedule.patchGameCustomProfile(captured,{enabled:false});await schedule.patchGameCustomProfile(captured,{enabled:true});assert.equal((await editor.saveGameInputEditor(current,{gyroMotion:{enabled:true}})).ok,true);assert.equal((await editor.readGameInputEditor()).profile,undefined);
 });
 await check('解除专属写盘失败保留原配置，队列恢复后仍可重试',async()=>{
- const current=profileTarget(),custom=await schedule.loadGameCustomConfig(),before=files.get(sourcePath);failFileWrites=true;try{await assert.rejects(schedule.removeGameCustomProfile(current,JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']])))}finally{failFileWrites=false}assert.equal(files.get(sourcePath),before);assert.ok((await schedule.loadGameCustomConfig()).entries['a.exe']);
+ const current=profileTarget(),custom=await schedule.loadGameCustomConfig(),before=files.get(sourcePath);failFileWrites=true;try{await assert.rejects(schedule.removeGameCustomProfile(current,JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]),null))}finally{failFileWrites=false}assert.equal(files.get(sourcePath),before);assert.ok((await schedule.loadGameCustomConfig()).entries['a.exe']);
 });
 await check('解除专属删除性能和RTSS，既有全局输入编辑不能重建游戏条目',async()=>{
- const current=await editor.readGameInputEditor(),custom=await schedule.loadGameCustomConfig();await schedule.removeGameCustomProfile(profileTarget(),JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]));const saved=await schedule.loadGameCustomConfig();assert.equal(saved.entries['a.exe'],undefined);assert.equal(saved.rtss['a.exe'],undefined);assert.equal((await schedule.getContinuousPerformanceSnapshot('effective')).identity.scope,'global');
+ const current=await editor.readGameInputEditor(),custom=await schedule.loadGameCustomConfig();await schedule.removeGameCustomProfile(profileTarget(),JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]),null);const saved=await schedule.loadGameCustomConfig();assert.equal(saved.entries['a.exe'],undefined);assert.equal(saved.rtss['a.exe'],undefined);assert.equal((await schedule.getContinuousPerformanceSnapshot('effective')).identity.scope,'global');
  assert.equal((await editor.saveGameInputEditor(current,{outputTarget:{persona:'elite'}})).ok,true);assert.equal((await schedule.loadGameCustomConfig()).entries['a.exe'],undefined);assert.equal((await editor.readGameInputEditor()).input.gyroMotion.gyroWeight,2.4);
 });
 await check('普通页只订阅全局输入且取消后无残留，游戏识别未知也可读取',async()=>{

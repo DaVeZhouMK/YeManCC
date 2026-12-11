@@ -403,8 +403,13 @@ export async function saveBootModes(document: BootModeDocument, expectedRevision
             retainBootModeDocumentMetadata(saved, current);
             if (saved.global.input.mouse !== current.global.input.mouse) {
                 const intent = bootMouseIntent(saved.global.input);
-                if (intent) settings.gamepad = { ...settings.gamepad, mouseMode: intent.policy,
-                    ...(intent.policy === 'on' && intent.backend ? { mouseBackend: intent.backend } : {}) };
+                if (intent) {
+                    // The retired Steam backend is treated as OFF even when the policy is AUTO.
+                    const backend = intent.policy === 'on' ? intent.backend :
+                        intent.policy === 'auto' && settings.gamepad.mouseBackend === 'steam' ? 'ymcc' : null;
+                    settings.gamepad = { ...settings.gamepad, mouseMode: intent.policy,
+                        ...(backend ? { mouseBackend: backend } : {}) };
+                }
             }
             Object.assign(saved.global.input, savedMousePreference(settings.gamepad));
             saved.revision = nextBootRevision(current.revision);
@@ -750,21 +755,23 @@ function deferBootMouse(input: BootModeSnapshot['input'], receipt: BootModeRecei
     const powerAttempt = () => {
         const permit = captureSharedPowerPublicationPermit();
         if (!permit) return undefined;
-        const key = `${sharedPowerOperationKey(getSharedPowerLifecycle())}:${permit.wire.powerPublicationRevision}`;
+        const key = `${permit.operationKey}:${permit.wire.powerPublicationRevision}`;
         return { key, permit };
     };
     let attempt: { key: string; controller: AbortController } | undefined;
     let lastPowerKey: string | undefined;
     // Ready may arrive while an old write is still settling in the shared queue.
     let resumePending = false;
-    const wake = () => {
+    const wake = (observedPower?: ReturnType<typeof powerAttempt>) => {
         if (!current()) {
-            if (deferredMouse === request && !current())
+            if (deferredMouse === request)
                 cancelBootModeDeferredMouse();
             return;
         }
-        const power = powerAttempt();
-        if (!power || attempt) return;
+        // Compatibility events can arrive while the same retry is in flight.
+        if (attempt) return;
+        const power = observedPower ?? powerAttempt();
+        if (!power) return;
         const { key, permit } = power;
         const controller = new AbortController();
         attempt = { key, controller };
@@ -846,15 +853,17 @@ function deferBootMouse(input: BootModeSnapshot['input'], receipt: BootModeRecei
             }
         });
     };
-    request.stop.push(on('mouseMode.changed', wake), on('gamepad.mouse-toggle', wake), () => attempt?.controller.abort());
+    const wakeFromMouse = () => wake();
+    request.stop.push(on('mouseMode.changed', wakeFromMouse), on('gamepad.mouse-toggle', wakeFromMouse), () => attempt?.controller.abort());
     request.stop.push(onSharedPowerLifecycle(() => {
-        const key = powerAttempt()?.key;
+        const power = powerAttempt();
+        const key = power?.key;
         if (attempt && attempt.key !== key) attempt.controller.abort();
         if (key === lastPowerKey) return;
         lastPowerKey = key;
-        if (!key) return;
+        if (!power) return;
         if (attempt) resumePending = true;
-        else wake();
+        else wake(power);
     }, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true }));
     // Close the gap between the failed apply and subscription without a timer or poller.
     wake();

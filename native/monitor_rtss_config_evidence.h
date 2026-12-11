@@ -15,19 +15,34 @@
 // Binary configuration is evidence, never a JSON text or control input.
 namespace ymcc::rtssconfigevidence {
 using Json = nlohmann::json;
-// One latest native reply per stage, retained only in memory until a manual
-// export. These are independent observations, not an atomic switch receipt.
+// Latest native replies per stage plus one frame-limit reply, kept in memory
+// for manual export. These are not an atomic switch receipt.
 enum class Stage : std::size_t { Prepare, Load, ProfileReload, OsdOn, OsdOff, Start, Exclusions, Count };
 class ReplyEvidence {
     mutable std::mutex lock_;
     std::array<Json,static_cast<std::size_t>(Stage::Count)> latest_{};
+    Json latestFrameLimit_;
 public:
-    void note(Stage stage,const Json& reply,std::uint64_t tick,std::string_view layout={}) noexcept {
+    void note(Stage stage,const Json& reply,std::uint64_t tick,std::string_view layout={},
+              std::string_view profileReloadRequest={},const Json* requestedFps=nullptr) noexcept {
         try {
             const auto index=static_cast<std::size_t>(stage);
             if(index>=latest_.size()||!reply.is_object()||!reply.contains("ok")||!reply["ok"].is_boolean())return;
             static constexpr const char* names[]={"prepare","load","profile-reload","osd-on","osd-off","start","exclusions"};
             Json row={{"stage",names[index]},{"observedAtMonotonicMs",tick},{"ok",reply["ok"]}};
+            if(stage==Stage::ProfileReload){
+                if(profileReloadRequest=="profile-only"||profileReloadRequest=="frame-limit"||profileReloadRequest=="frame-limit-explicit")
+                    row["profileReloadRequest"]=profileReloadRequest;
+                // Request metadata only: neither a live cap readback nor measured FPS.
+                if((profileReloadRequest=="frame-limit"||profileReloadRequest=="frame-limit-explicit")&&
+                   requestedFps&&requestedFps->is_number_integer()&&
+                   (requestedFps->is_number_unsigned()||requestedFps->get<std::int64_t>()>=0)&&
+                   requestedFps->get<std::uint64_t>()<=2147483647)
+                    row["requestedFrameLimitFps"]=*requestedFps;
+                for(const auto* key:{"profileDispatchCompleted","frameLimitUiRefreshed","frameLimitUiNotificationCompleted"}){
+                    const auto value=reply.find(key);if(value!=reply.end()&&value->is_boolean())row[key]=*value;
+                }
+            }
             if(stage==Stage::Load&&(layout=="YeManOBS-W-1.ovl"||layout=="YeManOBS-L-1.ovl"||layout=="YeManOBS-JJ-1.ovl"||layout=="Empty.ovl"))row["layout"]=layout;
             for(const auto* key:{"alreadyRunning","launchDispatched","startupCleanupPending","exclusionDirectoryCreated"}){
                 const auto value=reply.find(key);if(value!=reply.end()&&value->is_boolean())row[key]=*value;
@@ -43,14 +58,18 @@ public:
                 if(!text.empty()&&text.size()<=64&&text.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")==text.npos)row[key]=text;
             }
             std::lock_guard<std::mutex> guard(lock_);
+            if(stage==Stage::ProfileReload&&(profileReloadRequest=="frame-limit"||profileReloadRequest=="frame-limit-explicit")&&
+               (latestFrameLimit_.is_null()||latestFrameLimit_.value("observedAtMonotonicMs",std::uint64_t(0))<=tick))
+                latestFrameLimit_=row;
             auto& prior=latest_[index];
             if(prior.is_null()||prior.value("observedAtMonotonicMs",std::uint64_t(0))<=tick)prior=std::move(row);
         }catch(...){}
     }
-    Json snapshot() const {
+    Json snapshot(Json* latestFrameLimit=nullptr) const {
         auto rows=Json::array();
         std::lock_guard<std::mutex> guard(lock_);
         for(const auto& row:latest_)if(!row.is_null())rows.push_back(row);
+        if(latestFrameLimit)*latestFrameLimit=latestFrameLimit_;
         return rows;
     }
 };
@@ -135,24 +154,28 @@ inline const char* sharedVisibility(std::string_view text) {
         return true;
     };
     bool shared=false;
+    const char* visibility=nullptr;
     while(!text.empty()){
         const auto end=text.find('\n');
         const auto line=trim(text.substr(0,end));
         text=end==text.npos?std::string_view{}:text.substr(end+1);
-        if(line.size()>2&&line.front()=='['&&line.back()==']'){
-            shared=equals(line.substr(1,line.size()-2),"shared");continue;
+        if(!line.empty()&&line.front()=='['){
+            const auto close=line.find(']');
+            if(close==line.npos||close!=line.size()-1||trim(line.substr(1,close-1)).empty())return "invalid";
+            shared=equals(line.substr(1,close-1),"shared");continue;
         }
         if(!shared)continue;
         const auto keyEnd=line.find('=');
         if(keyEnd==line.npos||!equals(trim(line.substr(0,keyEnd)),"flags"))continue;
+        if(visibility)return "invalid";
         const auto hex=trim(line.substr(keyEnd+1));
         if(hex.empty()||hex.size()>8)return "invalid";
         std::uint32_t flags=0;
         const auto parsed=std::from_chars(hex.data(),hex.data()+hex.size(),flags,16);
         if(parsed.ec!=std::errc{}||parsed.ptr!=hex.data()+hex.size())return "invalid";
-        return (flags&1u)?"enabled":"disabled";
+        visibility=(flags&1u)?"enabled":"disabled";
     }
-    return "missing";
+    return visibility?visibility:"missing";
 }
 template<class Decode>
 inline Json capture(const std::wstring& registeredGlobalPath,std::uint64_t observedAtMs,Decode decode) noexcept {
@@ -162,8 +185,10 @@ inline Json capture(const std::wstring& registeredGlobalPath,std::uint64_t obser
             {"pathSource","existing-validated-directory-cache"},{"discoveryPerformed",false},
             {"configurationWrites",false},{"sdkCalls",false},{"activeProcessMatchChecked",false},
             {"maxBytesPerFile",maxFileBytes},{"maxTotalInputBytes",3*maxFileBytes},{"files",Json::array()},
-            {"nativeReplyScope","last-reply-per-stage-this-ymcc-process;not-one-switch"},
-            {"nativeReplies",replies().snapshot()}};
+            {"nativeReplyScope","last-reply-per-stage-this-ymcc-process;not-one-switch"}};
+        Json latestFrameLimit;
+        result["nativeReplies"]=replies().snapshot(&latestFrameLimit);
+        if(!latestFrameLimit.is_null())result["latestFrameLimitReply"]=std::move(latestFrameLimit);
         if(registeredGlobalPath.empty()){result["status"]="directory-unregistered";return result;}
         const std::filesystem::path global(registeredGlobalPath);
         if(!global.is_absolute()||global.filename()!=L"Global"||global.parent_path().filename()!=L"Profiles"){

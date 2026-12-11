@@ -13,21 +13,29 @@ const vue = require('vue');
 const { transformSync } = require('esbuild');
 const source = fs.readFileSync(path.join(root, 'src/bridge/music.ts'), 'utf8');
 const code = transformSync(source, { loader: 'ts', format: 'cjs' }).code;
+const lifecycle = fs.readFileSync(path.join(root, 'src/bridge/powerLifecycleState.ts'), 'utf8');
+const readyStart = lifecycle.indexOf('export function isUiPowerReady');
+const readyEnd = lifecycle.indexOf('// Public admission', readyStart);
+assert(readyStart >= 0 && readyEnd > readyStart);
+const readyModule = { exports: {} };
+vm.runInNewContext(transformSync(lifecycle.slice(readyStart, readyEnd), { loader: 'ts', format: 'cjs' }).code, { module: readyModule });
+const { isUiPowerReady } = readyModule.exports;
 const cases = [];
 async function check(name, test) {
   await test();
   cases.push(name);
 }
 
-function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2.mp3'], enabled = true, openFolder, setFolder, getState, readDir, setMode, setVolume } = {}) {
+function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2.mp3'], enabled = true, openFolder, setFolder, getState, readDir, setMode, setVolume, native = true } = {}) {
   const calls = { random: 0, get: 0, folder: 0, reload: 0, modes: [], writes: [], permits: [], reads: [], directories: [] };
   let sequence = 0;
-  const snapshot = key => ({ key, known: true, publicationRevision: sequence + 10, scope: [1, 0, sequence] });
-  let power = snapshot('ready-1');
+  const snapshot = key => ({ key, known: true, phase: key ? 'ready' : 'suspending', generation: 1,
+    suspendSerial: 0, observedNotificationSequence: sequence, publicationRevision: sequence + 10, scope: [1, 0, sequence] });
+  let power = native ? snapshot('ready-1') : null;
   const powerListeners = new Map();
   let randomValue = 0.8;
   let audio;
-  let rejectPlay = false;
+  let rejectPlay = false, pendingPlay = false, resolvePlay;
   class FakeAudio {
     preload = '';
     volume = 1;
@@ -35,11 +43,13 @@ function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2
     paused = true;
     currentTime = 0;
     playCalls = 0;
+    ended = false;
+    error = null;
     source = null;
     listeners = new Map();
     constructor() { audio = this; }
     get src() { return this.source ?? ''; }
-    set src(value) { this.source = value; this.currentTime = 0; }
+    set src(value) { this.source = value; this.currentTime = 0; this.ended = false; this.error = null; }
     getAttribute(name) { return name === 'src' ? this.source : null; }
     removeAttribute(name) { if (name === 'src') this.source = null; }
     addEventListener(event, listener) { this.listeners.set(event, listener); }
@@ -47,8 +57,11 @@ function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2
     play() {
       this.playCalls++;
       if (rejectPlay) return Promise.reject(new Error('simulated media failure'));
-      this.paused = false;
-      this.emit('play');
+      this.ended = false;
+      this.error = null;
+      const begin = () => { this.paused = false; this.emit('play'); };
+      if (pendingPlay) return new Promise(resolve => { resolvePlay = () => { begin(); resolve(); }; });
+      begin();
       return Promise.resolve();
     }
     pause() {
@@ -78,9 +91,10 @@ function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2
     require(name) {
       if (name === 'vue') return vue;
       if (name === './api') return api;
-      if (name === './ipc') return { isNativeRuntime: true };
+      if (name === './ipc') return { isNativeRuntime: native };
       if (name === './powerLifecycleState') return {
         getSharedPowerLifecycle: () => power,
+        isUiPowerReady,
         sharedPowerOperationKey: state => state?.key,
         sharedPowerWriteScope: state => state?.key ? state.scope : null,
         onSharedPowerLifecycle(listener, options) { powerListeners.set(listener, options); return () => powerListeners.delete(listener); },
@@ -91,6 +105,11 @@ function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2
   return {
     music: module.exports, get audio() { return audio; }, calls,
     power(key) { if (power.key !== key) ++sequence; power = snapshot(key); for (const listener of [...powerListeners.keys()]) listener(power); },
+    revise(fields, deliver = true) { power = { ...power, ...fields }; if (deliver) for (const listener of [...powerListeners.keys()]) listener(power); },
+    get subscribers() { return powerListeners.size; },
+    holdPlay() { pendingPlay = true; },
+    allowNewPlay() { pendingPlay = false; },
+    finishPlay() { pendingPlay = false; assert.ok(resolvePlay); resolvePlay(); resolvePlay = undefined; },
     recheck() { for (const options of [...powerListeners.values()]) options?.onReadyRecheck?.(power); },
     random(value) { randomValue = value; },
     rejectPlay(value) { rejectPlay = value; },
@@ -405,7 +424,7 @@ await check('Random previous/next and automatic song end still choose a differen
   f.music.playPrev();
   assert.equal(f.music.index.value, 0);
   f.random(0.8);
-  f.audio.emit('ended');
+  f.audio.ended = true; f.audio.emit('ended');
   assert.equal(f.music.index.value, 2);
 });
 
@@ -501,4 +520,69 @@ await check('Every player icon has SVG markup and agrees with the canonical gene
   }
 });
 
-console.log(JSON.stringify({ ok: true, count: cases.length, cases }, null, 2));
+const playbackScopeCases = [
+  ['Denied playback cannot allocate audio or change track', async () => {
+    const f = fixture(); await f.music.initMusic(); f.power(undefined);
+    f.music.togglePlay(); f.music.playNext();
+    assert.equal(f.audio, undefined); assert.equal(f.music.index.value, 0);
+  }],
+  ['Suspend pauses actual playback; new Ready needs a new gesture and retains position', async () => {
+    const f = fixture(); await f.music.initMusic(); f.music.togglePlay();
+    const old = f.audio.src; f.audio.currentTime = 17;
+    f.power(undefined); assert.equal(f.audio.paused, true); assert.equal(f.music.playing.value, false);
+    f.power('ready-2'); assert.equal(f.audio.playCalls, 1);
+    f.music.togglePlay(); assert.equal(f.audio.src, old); assert.equal(f.audio.currentTime, 17);
+    assert.equal(f.audio.playCalls, 2); assert.equal(f.subscribers, 1);
+    f.music.pause(); assert.equal(f.subscribers, 0);
+  }],
+  ['Play resolving after revocation cannot play or acknowledge the retired gesture', async () => {
+    const f = fixture(); await f.music.initMusic(); f.holdPlay(); let accepted = 0;
+    f.music.togglePlay(() => ++accepted); f.revise({ scopeReadbackPending: true }, false);
+    f.finishPlay(); await Promise.resolve();
+    assert.equal(accepted, 0); assert.equal(f.audio.paused, true); assert.equal(f.music.playing.value, false);
+  }],
+  ['Late ended and error cannot advance in a newer scope even before fanout', async () => {
+    const f = fixture(); await f.music.initMusic(); f.music.togglePlay();
+    const picked = f.music.index.value;
+    f.revise({ observedNotificationSequence: 1, suspendSerial: 1 }, false);
+    f.audio.ended = true; f.audio.emit('ended');
+    f.audio.error = new Error('old decode error'); f.audio.emit('error');
+    assert.equal(f.music.index.value, picked); assert.equal(f.audio.playCalls, 1); assert.equal(f.audio.paused, true);
+  }],
+  ['Same-scope diagnostic revision preserves playback and true media end advances once', async () => {
+    const f = fixture({ mode: 'sequential' }); await f.music.initMusic(); f.music.togglePlay();
+    f.revise({ publicationRevision: 24, hardwareWritesAllowed: false });
+    assert.equal(f.audio.paused, false);
+    f.audio.emit('ended'); assert.equal(f.audio.playCalls, 1);
+    f.audio.ended = true; f.audio.emit('ended'); assert.equal(f.audio.playCalls, 2); assert.equal(f.subscribers, 1);
+  }],
+  ['Old play acknowledgment after a newer Ready cannot pause or confirm the newer act', async () => {
+    const f = fixture({ mode: 'sequential' }); await f.music.initMusic(); f.holdPlay(); let old = 0, current = 0;
+    f.music.togglePlay(() => ++old);
+    f.revise({ admissionRevision: 1 });
+    f.allowNewPlay(); f.music.playNext(() => ++current); await Promise.resolve();
+    const next = f.audio.src;
+    f.finishPlay(); await Promise.resolve();
+    assert.equal(old, 0); assert.equal(current, 1); assert.equal(f.audio.src, next);
+    assert.equal(f.audio.paused, false); assert.equal(f.subscribers, 1);
+  }],
+  ['Current decoder errors still skip a broken track but a stale event alone does not', async () => {
+    const f = fixture({ mode: 'sequential' }); await f.music.initMusic(); f.music.togglePlay();
+    f.audio.emit('error'); assert.equal(f.audio.playCalls, 1);
+    f.audio.error = new Error('current decode failure'); f.audio.emit('error');
+    assert.equal(f.audio.playCalls, 2); assert.equal(f.music.index.value, 1);
+  }],
+  ['Browser playback without Native does not create a power subscription', async () => {
+    const f = fixture({native:false});
+    f.music.baseUrl.value = 'https://music-assets.invalid/'; f.music.tracks.value = ['Only.mp3']; f.music.index.value = 0;
+    f.music.playCurrent(); assert.equal(f.music.playing.value, true); assert.equal(f.subscribers, 0);
+  }],
+];
+const playbackResults = [];
+for (const [name, run] of playbackScopeCases) {
+  try { await check(name, run); playbackResults.push({ name, ok: true }); }
+  catch (e) { playbackResults.push({ name, ok: false, error: e.message }); }
+}
+const ok = playbackResults.every(row => row.ok);
+console.log(JSON.stringify({ ok, count: cases.length, playbackResults, cases }, null, 2));
+process.exitCode = ok ? 0 : 1;

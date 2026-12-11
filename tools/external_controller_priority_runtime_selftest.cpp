@@ -77,7 +77,7 @@ struct Device {
 };
 struct HubOpen { std::string root; DWORD desiredAccess = 0, error = ERROR_SUCCESS; };
 struct HubQuery { std::string root; ULONG port = 0; DWORD desiredAccess = 0, capacity = 0; };
-struct Child { bool completed = false; DWORD code = 0; };
+struct Child { bool completed = false; DWORD code = 0; bool exitCodeReadable = true; };
 struct World {
     ULONGLONG now = 1000; std::uint64_t power = 1;
     json settings = json::object(); std::vector<Device> devices;
@@ -136,7 +136,11 @@ DWORD wait(HANDLE h, DWORD) {
     const auto it = w.children.find(reinterpret_cast<std::uintptr_t>(h)); CHECK(it != w.children.end());
     return it->second.completed ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
 }
-BOOL exitCode(HANDLE h, LPDWORD code) { *code = w.children.at(reinterpret_cast<std::uintptr_t>(h)).code; return TRUE; }
+BOOL exitCode(HANDLE h, LPDWORD code) {
+    const auto& child = w.children.at(reinterpret_cast<std::uintptr_t>(h));
+    *code = child.code;
+    return child.exitCodeReadable ? TRUE : FALSE;
+}
 BOOL process(LPCWSTR exe, LPWSTR command, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES, BOOL, DWORD flags,
              LPVOID, LPCWSTR, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi) {
     ++w.launches; w.events.push_back("cycle:" + W2U(command));
@@ -405,9 +409,9 @@ std::wstring realLedgerFixture(const ep::VisibilityDebt& debt) {
     std::string bytes, error; CHECK(ep::detail::encode(debt, bytes, error)); return realLedgerFixture(bytes);
 }
 void step(ULONGLONG time) { w.now = time; externalControllerPriorityMaintenance(); }
-void complete(DWORD code = 0) {
+void complete(DWORD code = 0, bool exitCodeReadable = true) {
     CHECK(g_externalPriority.cycleProcess != nullptr);
-    auto& child = w.children.at(reinterpret_cast<std::uintptr_t>(g_externalPriority.cycleProcess)); child.completed = true; child.code = code;
+    auto& child = w.children.at(reinterpret_cast<std::uintptr_t>(g_externalPriority.cycleProcess)); child.completed = true; child.code = code; child.exitCodeReadable = exitCodeReadable;
 }
 void takeover() {
     step(1000); step(1500); step(2000); CHECK(g_externalPriority.cycleProcess != nullptr);
@@ -822,6 +826,36 @@ int main() {
         w.visibility.hidden.clear(); w.visibility.applications.clear(); w.visibility.cloaking = false;
         step(1000); CHECK(g_externalPriority.returning); CHECK(g_externalPriorityVirtualSuspended.load()); CHECK(w.launches == 1);
         complete(); step(1500); CHECK(w.durable.refreshPending); step(4000);
+        CHECK(!externalPriorityHasDebt(w.durable)); CHECK(!g_externalPriorityVirtualSuspended.load());
+    });
+    run("startup refresh-only debt keeps suppression after two helper exit code 4 receipts", [] {
+        reset(false); ownDebt();
+        w.durable.hiddenPaths.clear(); w.durable.applications.clear(); w.durable.cloakChanged = false;
+        w.visibility.hidden.clear(); w.visibility.applications.clear(); w.visibility.cloaking = false;
+        step(1000); CHECK(w.launches == 1);
+        complete(4); step(1500); CHECK(g_externalPriority.reason == "return-port-refresh-failed:4");
+        step(4000); CHECK(w.launches == 2);
+        complete(4); step(4500); CHECK(g_externalPriority.reason == "return-port-refresh-failed:4");
+        step(7000); step(10000); CHECK(w.launches == 2);
+        CHECK(g_externalPriority.returning); CHECK(!g_externalPriority.cycleReturnVerified);
+        CHECK(w.durable.refreshPending); CHECK(g_externalPriorityVirtualSuspended.load());
+        CHECK(w.reprobes == 0);
+    });
+    run("unreadable cycle exit code cannot verify takeover or return", [] {
+        reset(); step(1000); step(1500); step(2000);
+        complete(0, false); step(2500);
+        CHECK(!g_externalPriority.active); CHECK(g_externalPriority.returning);
+        CHECK(std::any_of(w.logs.begin(), w.logs.end(), [](const auto& entry) {
+            return entry.value("reason", "") == std::string("builtin-port-refresh-exit-code-unavailable");
+        }));
+        CHECK(w.durable.refreshPending); CHECK(g_externalPriorityVirtualSuspended.load());
+
+        reset(); takeover(); beginReturn(); step(3500);
+        complete(0, false); step(4000);
+        CHECK(!g_externalPriority.cycleReturnVerified);
+        CHECK(g_externalPriority.reason == "return-port-refresh-exit-code-unavailable");
+        step(6500); CHECK(w.launches == 3);
+        complete(); step(7000); step(9500);
         CHECK(!externalPriorityHasDebt(w.durable)); CHECK(!g_externalPriorityVirtualSuspended.load());
     });
     run("clean WAL failure after verified cycle retains suppression", [] {

@@ -1,11 +1,17 @@
 // Included by main.cpp after the STA entry points. Native sensor resources in
 // this file are created, polled and destroyed solely on that apartment.
+#include "sleep_power_state.h"
 static bool inputHostLifecycleBusy();
 struct WindowsSelectionRequest {
     ymcc::sensors::selection::Proposal proposal;
     bool returnDefault=false;
+    ymcc::sleeppower::SharedPowerV1 power;
+    std::shared_ptr<const WindowsSelectionWorkerContext> context;
     std::shared_ptr<std::atomic<bool>> cancelled=std::make_shared<std::atomic<bool>>(false);
 };
+static bool inputCaptureWindowsSelectionPowerCurrent(const WindowsSelectionRequest& request) noexcept {
+    return ymcc::sleeppower::powerPublicationCurrent(&readSharedSystemPower,request.power);
+}
 static std::mutex g_windowsSelectionMx;
 static bool g_windowsSelectionStaOpen=false,g_windowsSelectionRunning=false;
 static std::uint64_t g_windowsSelectionNextId=0;
@@ -44,6 +50,15 @@ static json inputCaptureWindowsSourceSelectionRequest(const json& args,bool retu
         const auto context=g_windowsSelectionWorkerContext.load(std::memory_order_acquire);
         if(!inputCaptureWindowsSelectionContextCurrent(context))return {{"ok",false},{"reason","processing-context-not-current"}};
         WindowsSelectionRequest request;request.returnDefault=returnDefault;
+        if(!ymcc::sleeppower::capturePower(&readSharedSystemPower,request.power)||request.power.generation!=context->capture.power)
+            return {{"ok",false},{"reason","power-transition"}};
+        request.context=context;
+        const auto scope=args.find("powerScope"),revision=args.find("powerPublicationRevision");
+        if((scope!=args.end()||revision!=args.end())&&
+           (scope==args.end()||revision==args.end()||!revision->is_number_unsigned()||
+            *revision!=request.power.publicationRevision||*scope!=json::array({request.power.generation,
+                request.power.suspendSerial,request.power.observedNotificationSequence})))
+            return {{"ok",false},{"reason","power-transition"}};
         if(!returnDefault){
             if(args.value("transformPolicy",std::string{})!="explicit-current-model")return {{"ok",false},{"reason","explicit-transform-policy-required"}};
             request.proposal.pair={args.value("gyroDeviceId",std::string{}),args.value("accelDeviceId",std::string{})};
@@ -58,6 +73,8 @@ static json inputCaptureWindowsSourceSelectionRequest(const json& args,bool retu
         if(g_windowsSelectionNextId==(std::numeric_limits<std::uint64_t>::max)())return {{"ok",false},{"reason","request-id-exhausted"}};
         request.proposal.requestId=g_windowsSelectionNextId+1;
         if(!returnDefault)if(const auto* reason=selection::authorizeIntent(context->model,request.proposal))return {{"ok",false},{"reason",reason}};
+        if(!inputCaptureWindowsSelectionPowerCurrent(request)||context!=g_windowsSelectionWorkerContext.load(std::memory_order_acquire))
+            return {{"ok",false},{"reason","power-transition"}};
         g_windowsSelectionNextId=request.proposal.requestId;g_windowsSelectionPending=request;
         g_windowsSelectionStatus["phase"]="queued";g_windowsSelectionStatus["requestId"]=request.proposal.requestId;
         g_windowsSelectionStatus["operation"]=returnDefault?"return-default":"select-explicit-pair";
@@ -93,11 +110,15 @@ class WindowsSelectionStaOwner final {
     std::optional<std::int64_t> hresult_;
     void phase(const char* name){phase_=name;std::lock_guard<std::mutex> lock(g_windowsSelectionMx);
         g_windowsSelectionStatus["phase"]=name;}
+    static bool requestCurrent(const WindowsSelectionRequest& request) noexcept {
+        return !request.cancelled->load(std::memory_order_acquire)&&!inputCaptureSensorStopRequested()&&
+            !g_sensorThreadMailbox.hasQueuedWork()&&g_powerLifecycle.load(std::memory_order_acquire)==PowerLifecycle::Ready&&
+            inputCaptureWindowsSelectionContextCurrent(request.context)&&
+            g_windowsSelectionWorkerContext.load(std::memory_order_acquire)==request.context&&
+            inputCaptureWindowsSelectionPowerCurrent(request);
+    }
     bool cancelled()const noexcept {
-        return !request_||request_->cancelled->load(std::memory_order_acquire)||inputCaptureSensorStopRequested()||
-            g_sensorThreadMailbox.hasQueuedWork()||g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Ready||
-            !inputCaptureWindowsSelectionContextCurrent(context_)||
-            g_windowsSelectionWorkerContext.load(std::memory_order_acquire)!=context_;
+        return !request_||request_->context!=context_||!requestCurrent(*request_);
     }
     ymcc::sensors::stream::CaptureParent parent()const {
         const auto now=g_windowsSelectionWorkerContext.load(std::memory_order_acquire);
@@ -160,6 +181,7 @@ class WindowsSelectionStaOwner final {
         const auto safety=ymcc::windows_motion::PublicationFence::pending(ymcc::windows_motion::guarded(context_->capture.binding,
             ymcc::windows_motion::retain(g_windowsChoiceCounter,g_windowsChoiceCounter->activeBindingGeneration.load())));
         if(!safety){failure_="default-publication-safety-fence-not-created";return false;}
+        if(cancelled())return false;
         revokePublication();g_windowsDefaultPublicationFence.store(safety,std::memory_order_release);managed_=true;
         if(!reserve(floor,generation)){failure_="choice-generation-not-reserved";return false;}
         auto next=target;next.scope.binding=ymcc::windows_motion::retain(g_windowsChoiceCounter,generation);next.scope.power=context_->capture.power;
@@ -250,6 +272,7 @@ class WindowsSelectionStaOwner final {
                     if(!fence||cancelled())return false;
                     if(route_.resource){const auto prior=g_windowsPrivateConsumerProjection.load(std::memory_order_acquire);
                         if(!prior||prior->publication!=pending)return false;auto next=std::make_shared<WindowsPrivateConsumerProjection>(*prior);next->publication=fence;
+                        if(cancelled())return false;
                         g_windowsPrivateConsumerProjection.store(std::shared_ptr<const WindowsPrivateConsumerProjection>(next),std::memory_order_release);
                     }else g_windowsDefaultPublicationFence.store(fence,std::memory_order_release);
                     if(cancelled()){fence->revoke();return false;}processingConfirmed_=true;committedProof_=receipt;return true;
@@ -336,11 +359,21 @@ public:
     }
     void run(const WindowsSelectionRequest& request) {
         using namespace ymcc::sensors::selection;
-        request_=request;failure_.clear();hresult_.reset();readinessWaitUsedMs_=0;
+        const auto retireBeforeExecution=[&] {
+            std::lock_guard<std::mutex> lock(g_windowsSelectionMx);
+            g_windowsSelectionStatus["requestId"]=request.proposal.requestId;
+            g_windowsSelectionStatus["phase"]=outcomeName(Outcome::Retired);
+            g_windowsSelectionStatus["reason"]="selection-scope-retired-before-execution";
+            g_windowsSelectionStatus["inputProcessingCommitted"]=false;
+        };
+        if(!requestCurrent(request)){retireBeforeExecution();return;}
+        failure_.clear();hresult_.reset();readinessWaitUsedMs_=0;
         {std::lock_guard<std::mutex> lock(g_windowsSelectionMx);g_windowsSelectionStatus["processingOwnerWaitMs"]=0;g_windowsSelectionStatus["processingOwnerWaitBudgetMs"]=readinessWaitBudgetMs_;}
         {std::lock_guard<std::mutex> lock(g_windowsSelectionMx);g_windowsSelectionStatus["preparationEvidence"]=nullptr;}
-        const auto context=g_windowsSelectionWorkerContext.load(std::memory_order_acquire);
-        if(managed_&&context&&context!=context_&&inputCaptureWindowsSelectionContextCurrent(context)){
+        const auto& context=request.context;
+        if(!requestCurrent(request)){retireBeforeExecution();return;}
+        request_=request;
+        if(managed_&&context!=context_){
             // A new capture/model lifetime cannot inherit the old authority.
             // Start from a closed default projection; this explicit request
             // still has to obtain a fresh transaction and processing proof.

@@ -472,7 +472,7 @@ if(shortcutOnly){
     await h.holdFrameBeforeCommit;
     if(admit&&!admit())throw Error('outdated');
     h.frameApplied.push(patch.frameRate.fps);await h.holdFrameAfterCommit;
-    return {...frames,frameRates:{ac:patch.frameRate}};
+    return {...frames,frameRates:{ac:patch.frameRate},...h.frameReceipt};
    },
    createFanMirrorActions:fan.exports.createFanMirrorActions,
    fanHostLifecycle:{hasControlIntent:true,controlReady:true,state:'ready',recoveryActive:false,
@@ -485,7 +485,7 @@ if(shortcutOnly){
   h.submit=(id='one',appPath=path,powerScope)=>submit(id,'app.launchQuickApp',{appPath},powerScope);
   h.submitFan=(id,preset)=>submit(id,'fan.switchPreset',{preset});
   h.submitSwitch=(id,powerScope)=>submit(id,'os.switchProgram',{},powerScope);
-  h.submitFrame=(id,fps='60')=>submit(id,'display.frameRateControl',{operation:'set',fps});
+ h.submitFrame=(id,fps='60',operation='set')=>submit(id,'display.frameRateControl',{operation,fps});
   h.invalidate=()=>h.publishPower({notificationPending:true});h.stop=()=>{h.runtime.stop();offEarlier?.();};return h;
  }
  await check('shortcut app: actual request routes selected Steam through the common owner and deduplicates',async()=>{
@@ -637,6 +637,25 @@ if(shortcutOnly){
     assert.equal(h.complete.length,1);assert.equal(h.complete[0].state,'applied');assert.equal(h.releases,2);
     assert.deepEqual(h.frameReads,[['effective','read-only'],['global','read-only'],['effective','read-only'],['global','read-only']]);
    }finally{release();h.stop();await h.runtime.idle();}
+  }
+ });
+ await check('shortcut app: FPS feedback distinguishes changed readback, saved, unchanged and dispatched',async()=>{
+  for(const row of [
+   {fps:90,saved:true,applied:false,state:'failed',value:undefined,message:/设置已变化/},
+   {fps:90,saved:true,applied:true,state:'failed',value:undefined,message:/设置已变化/},
+   {fps:60,saved:true,applied:false,state:'saved',value:60,message:/已保存.*尚未确认/},
+   {fps:45,target:'45',saved:false,applied:false,state:'pending',value:45,message:/未变.*尚未确认/},
+   {fps:0,operation:'toggle',saved:true,applied:true,state:'applied',value:0,message:/已关闭锁帧/},
+  ]){
+   const h=shortcutFixture(fixture());
+   h.frameReceipt={frameRateSaved:row.saved,frameRateApplied:row.applied,frameRates:{ac:{fps:row.fps}}};
+   try{
+    assert(h.submitFrame('rate',row.target,row.operation));await h.runtime.idle();
+    assert.deepEqual(h.frameWrites,[row.operation==='toggle'?0:Number(row.target??60)]);
+    assert.equal(h.complete.length,1);assert.equal(h.releases,1);
+    const outcome=h.complete[0];
+    assert.equal(outcome.state,row.state);assert.equal(outcome.value?.number,row.value);assert.match(outcome.message,row.message);
+   }finally{h.stop();await h.runtime.idle();}
   }
  });
  await check('shortcut app: a committed launch keeps the queue across a merged suspend',async()=>{

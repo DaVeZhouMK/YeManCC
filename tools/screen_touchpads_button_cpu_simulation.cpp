@@ -44,6 +44,31 @@ static void reset(){
  standalonePending=0;standaloneStatus=StandaloneStatus::Idle;autoHide={};sentKeys=0;sentClick=false;inputError=0;
  setTouchHapticPulseSink(sink);sinkCalls=pulses=lastContacts=injectedCalls=postedMessages=scanCalls=0;lastStrength=0;
 }
+using VisualPower=ymcc::sleeppower::SharedPowerV1;
+static VisualPower visualPower;
+static unsigned visualDown=0,visualUp=0,visualClear=0;
+static std::uint64_t visualDownRevision=0;
+static bool visualReaderKnown=true;
+static int __cdecl readVisualPower(VisualPower* out,std::uint32_t bytes){
+ if(!visualReaderKnown||!out||bytes!=sizeof(*out))return 0;*out=visualPower;return 1;
+}
+// The old port reads fresh admission on every positive edge. Both ports are
+// attached to the real pointer path so this suite can exercise the old source.
+template<typename Edge> static Edge visualProbe(){
+ if constexpr(std::is_same_v<Edge,void(*)(int,int,bool,const VisualPower*) noexcept>){
+  return +[](int,int,bool down,const VisualPower* original) noexcept {
+   if(!original){++visualClear;return;}
+   if(!ymcc::sleeppower::powerCurrent(readVisualPower,*original))return;
+   if(down){++visualDown;visualDownRevision=original->publicationRevision;}else ++visualUp;
+  };
+ }else{
+  return +[](int,int index,bool down) noexcept {
+   if(!index){++visualClear;return;}
+   if(!down){++visualUp;return;}
+   VisualPower now;if(ymcc::sleeppower::capturePower(readVisualPower,now)){++visualDown;visualDownRevision=now.publicationRevision;}
+  };
+ }
+}
 #ifdef YMCC_SCREEN_SNAPSHOT_CPU_FIXTURE
 static bool snapshotPowerAllowed=true;
 static unsigned snapshotPowerReads=0;
@@ -146,6 +171,35 @@ int wmain(int argc,wchar_t** argv){
  check("repeated-key-state-emits-only-press-and-release",injectedCalls==2&&scanCalls==2&&sentKeys==0);
  reset();Action mouse;mouse.dx=4;mouse.dy=-2;output(mouse);Action click;click.tap=true;output(click);
  check("mouse-movement-and-tap-still-reach-input-adapter",injectedCalls==2&&scanCalls==0&&!sentClick);
+ reset();activeProfile=appliedProfile=2;controlEdgeEnabled=true;
+ visualPower.generation=10;visualPower.suspendSerial=3;visualPower.observedNotificationSequence=4;visualPower.publicationRevision=100;
+ visualPower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+ ownerPowerCapture=[](VisualPower& out){return ymcc::sleeppower::capturePower(readVisualPower,out);};
+ ownerPowerCurrent=[](const VisualPower& old){return ymcc::sleeppower::powerCurrent(readVisualPower,old);};
+ specialVisualEdge=visualProbe<decltype(specialVisualEdge)>();
+ const auto touch=[&](UINT msg,UINT32 id,bool inside){handleButtonPointer(button,1,msg,id,inside?30.f:101.f,20);};
+ touch(WM_POINTERDOWN,101,true);touch(WM_POINTERUPDATE,101,false);
+ check("screen-special-fresh-down-projects-and-leave-releases",visualDown==1&&visualUp==1&&visualDownRevision==100);
+ ++visualPower.publicationRevision;touch(WM_POINTERUPDATE,101,true);
+ check("screen-special-diagnostic-revision-keeps-original-down",visualDown==2&&visualDownRevision==100);
+ touch(WM_POINTERUPDATE,101,false);
+ // Same generation and suspend serial: the shared reader moved ahead of the
+ // HWND projection. Own-UI keeps feedback contacts even after mapped release.
+ ++visualPower.observedNotificationSequence;++visualPower.publicationRevision;
+ touch(WM_POINTERUPDATE,101,true);
+ check("screen-special-old-touch-reentry-cannot-borrow-new-ready",visualDown==2&&buttonFeedbackContacts[1]==101&&lastContacts==(1u<<3));
+ touch(WM_POINTERUP,101,true);
+ check("screen-special-retired-up-only-releases-local-feedback",visualUp==2&&lastContacts==0&&!buttonFeedbackContacts[1]);
+ visualReaderKnown=false;touch(WM_POINTERDOWN,102,true);touch(WM_POINTERUPDATE,102,false);
+ visualReaderKnown=true;touch(WM_POINTERUPDATE,102,true);
+ check("screen-special-unknown-down-cannot-upgrade-on-move",visualDown==2&&buttonFeedbackContacts[1]==102);
+ touch(WM_POINTERUP,102,true);touch(WM_POINTERDOWN,103,true);
+ check("screen-special-new-touch-uses-new-ready",visualDown==3&&visualDownRevision==102);
+ touch(WM_POINTERUPDATE,103,false);const auto clears=visualClear;buttonsRelease();
+ check("screen-special-full-release-clears-even-after-leave",visualClear==clears+1);
+ touch(WM_POINTERUPDATE,103,true);
+ check("screen-special-released-touch-cannot-reacquire",visualDown==3&&!buttonFeedbackContacts[1]);
+ specialVisualEdge=nullptr;ownerPowerCurrent=nullptr;ownerPowerCapture=nullptr;
  const Json result={{"ok",ok},{"baseline",baseline},{"cases",cases},{"heldMoveCount",10000},{"mappingCancellationsDuringHeldMoves",cancellations},{"realInputInjected",0},{"realWindowsCreated",0},{"cpuPercentMeasured",false}};
  std::ofstream out(std::filesystem::path(argv[1]),std::ios::binary);out<<result.dump(2);std::cout<<"BUTTON_CPU_SIMULATION ok="<<ok<<" cases="<<cases.size()<<" cancellations="<<cancellations<<"\n";return ok&&out.good()?0:3;
 }

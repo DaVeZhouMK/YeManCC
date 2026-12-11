@@ -1,6 +1,10 @@
 // Real two-row widget AND actual dedicated-profile component, all native IO mocked.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {createServer} from 'node:http';import {createHash} from 'node:crypto';
 const root=process.cwd(),req=createRequire(path.join(root,'package.json')),{build}=req('esbuild'),{parse,compileScript,compileStyle}=req('vue/compiler-sfc');
+const profileSource=fs.readFileSync(path.join(root,'src/components/GameCustomProfilePanel.vue'),'utf8');
+if(!profileSource.includes('dedicated-frame-limits')){
+ throw new Error('Legacy frame-rate browser fixture: the dedicated controls moved. Use tools/continuous_performance_browser_selftest.mjs for current UI coverage.');
+}
 const {chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_frame-ui.cjs')('playwright');
 const out=path.resolve(process.env.YEMAN_FRAME_RATE_TEST_OUT || '../../Build/Validation/independent-frame-rates-20261009','browser');fs.mkdirSync(out,{recursive:true});
 const styles=[],cases=[],images=[],errors=[];

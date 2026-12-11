@@ -32,6 +32,10 @@ static json nativeRtssReloadProfiles(const std::wstring& dllPath, const std::fun
     if (refreshFrameLimitUi) arguments += requireFrameLimitUi ? L" --require-frame-limit-ui" : L" --refresh-frame-limit-ui";
     DWORD code = ERROR_SUCCESS;
     if (!sgRunExeSync(helper, arguments, 4000, current, &code, original)) {
+        if (refreshFrameLimitUi && code==ymcc::rtss::kProfileDispatchedUiNotAttempted)
+            return json{{"ok",true},{"profileDispatchCompleted",true},{"frameLimitUiRefreshed",false}};
+        if (refreshFrameLimitUi && code==ymcc::rtss::kProfileDispatchedUiSendIncomplete)
+            return json{{"ok",true},{"profileDispatchCompleted",true},{"frameLimitUiNotificationCompleted",false}};
         if (code==ymcc::rtss::kProfileDispatchedUiRetired) {
             if (!requireFrameLimitUi) return json{{"ok",true},{"profileDispatchCompleted",true},{"frameLimitUiRefreshed",false}};
             return json{{"ok",false},{"profileDispatchCompleted",true},{"frameLimitUiRefreshed",false},

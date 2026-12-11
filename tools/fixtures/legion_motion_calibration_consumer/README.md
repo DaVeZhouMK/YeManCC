@@ -1,11 +1,14 @@
 # Controller calibration actual-main composition
 
-Run node tools/legion_motion_calibration_consumer_selftest.mjs. Evidence is a fresh
-child of ControllerMotion/LegionCalibration/Consumer. No product is launched.
+Run `node tools/legion_motion_calibration_consumer_selftest.mjs`. The default run
+uses workspace `Temp`, prints a summary, and reclaims scratch on exit. To retain
+full evidence, pass `--out` with a fresh direct child of
+`ControllerMotion/LegionCalibration/Consumer` under the approved validation root.
+No product is launched.
 
 The new harness reuses the existing consumer topology/globals/native effect
-boundaries through a read-only include. Its 31 scenarios are not executed here;
-the independently run old consumer entry point retains that regression. Both
+boundaries through a read-only include. This runner executes 25 calibration
+scenarios; the base runner has its own independent regression. Both
 entries compile the real current Advance path, not a handwritten replacement.
 Evidence artifact folders and per-scenario JSON filenames are intentionally short
 to stay within the native fixture process path limits; full scenario/mutant names

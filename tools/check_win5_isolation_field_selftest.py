@@ -701,6 +701,40 @@ class OperatorCycleTests(unittest.TestCase):
         low = dict(event='ipc-response-gamepad-main-target-unavailable', pid=37, writerProcessCreation100ns='10',
                    time='2026-12-08T12:20:26.000', childId=0, command='', messageKind='event', requestId=None,
                    requestIdPresent=False, eventNamePresent=True, eventNameOmitted=False, eventName='gamepad.ui-input')
+        writer = dict(attemptId='refresh-37-1', jobName=r'Local\YMCC.Native.Refresh.refresh-37-1',
+                      parentPid=37, childPid=38, phase='created-in-exact-job', reserved=True,
+                      settled=False, writerFence='inherited-exclusive-owner-file-v1')
+        config = dict(event='native-foreground-isolation', pid=37, writerProcessCreation100ns='10',
+                      time='2026-12-08T12:19:00.000', powerGeneration=4, edge=35, sourceRoot='source',
+                      configurationReturned=True, phase='config-returned')
+        isolation_writer = dict(writer,attemptId='refresh-37-0',jobName=r'Local\YMCC.Native.Refresh.refresh-37-0',childPid=36)
+        config.update(cycleForRestore=False,helperPending=True,helperExitCode=259,
+                      refreshAttemptEdge=35,nativeRefreshWriter=isolation_writer)
+        isolation_end = dict(config,phase='refresh-failed',reason='same-helper-terminal-receipt',helperExitCode=6,
+                             helperPending=False,helperFailure='helper-terminal-nonzero-exit',
+                             nativeRefreshWriter=dict(isolation_writer,phase='durably-settled',settled=True),
+                             helperExitQuery=dict(schema=1,api='GetExitCodeProcess',attempted=True,succeeded=True,
+                                                  errorDomain=None,error=None))
+        cache = dict(captured=True,inputSource='xinput',connectedMask=1,primarySlot=0,sampleSequence=1,
+                     powerGeneration=4,topologyGeneration=7,identityGeneration=2,currentIdentityGeneration=2,
+                     captureBeginTick=100,readStartedTick=100,clockCopiesV1=15,cacheReadDefaultsV1=1)
+        wait = dict(config,phase='restore-wait',reason='port-refresh-pending',cycleForRestore=True,
+                    refreshSeriesActive=True,refreshTargetIndex=1,refreshTargetCount=1,refreshAttemptEdge=39,
+                    nativeRefreshWriter=writer,inputBoundary=cache)
+        terminal = dict(wait,phase='refresh-failed',reason='same-helper-terminal-receipt',helperExitCode=6,
+                        helperPending=False, helperFailure='helper-terminal-nonzero-exit',
+                        nativeRefreshWriter=dict(writer,phase='durably-settled',settled=True),
+                        helperTerminalObservedTick=199,helperExitQuery=dict(schema=1,api='GetExitCodeProcess',
+                            attempted=True,succeeded=True,errorDomain=None,error=None),
+                        inputBoundary=dict(cache,sampleSequence=2,captureBeginTick=200,readStartedTick=200))
+        guide = dict(event='win5-menu-guide-read', schema=1, pid=37, writerProcessCreation100ns='10',
+                     readStartedTick=200, observedTick=200, canonicalReadAttemptSequence=2, sequence=1,
+                     readEpochsStable=True, readPower=4, readTopology=7, readIdentity=2, xinputSelectedSlot=0,
+                     effectiveInputSource='xinput', configuredPersona='disabled',
+                     selectedPhysicalCache=dict(root='SOURCE',xusbPath='XUSB-PATH'),
+                     slots=[dict(slot=0,admitted=True,classifiedVirtual=False,identityUnknown=False,
+                                 canonicalRc=0,canonicalPacket=400,slotEpisode=61,slotIdentityResolvedEpoch=2,
+                                 slotPhysicalPath='xusb-path'), *({'slot':i} for i in range(1,4))])
         for reported, keep_valid, disk_matches in ((marker, True, True), (marker, False, True),
                 (NATIVE_BUILD_MARKER + 'e' * 64, True, True), (marker, True, False)):
             with self.subTest(reported=reported), zipfile.ZipFile(archive, 'w') as z:
@@ -715,9 +749,11 @@ class OperatorCycleTests(unittest.TestCase):
                             dict(low, writerProcessCreation100ns='11', childId=1),
                             dict(low, eventNamePresent=False)]
                 z.writestr('native-lifecycle.log', ''.join(json.dumps(row) + '\n' for row in
-                           ([low] if keep_valid else []) + rejected))
+                           ([low] if keep_valid else []) + rejected + [config, isolation_end, wait, terminal]))
+                z.writestr('nested/native-lifecycle.log', ''.join(json.dumps(row) + '\n' for row in (config, isolation_end, wait)))
                 z.writestr('native-detail.log', ''.join(json.dumps(row) + '\n' for row in (
-                    dict(low, event='ipc-response-delivery-failed', hresult=-1), dict(low, childId=1))))
+                    dict(low, event='ipc-response-delivery-failed', hresult=-1), dict(low, childId=1),
+                    guide if keep_valid else {k:v for k,v in guide.items() if k!='canonicalReadAttemptSequence'})))
             extra = dict(state='retained', text='Synthetic observation only')
             note = dict(self.note, fieldZipSha256=digest(archive.read_bytes()), game='SYNTHETIC ONLY',
                         otherObservationV1=extra)
@@ -752,7 +788,55 @@ class OperatorCycleTests(unittest.TestCase):
             if reported != marker:
                 self.assertEqual(report['state'], 'field-build-unqualified')
                 self.assertNotIn('gamepadIpcFailureContextV1', report)
+                self.assertNotIn('win5ReturnSlotArchiveContextV1', report)
+                self.assertNotIn('win5IsolationReturnHandoffArchiveContextV1', report)
                 continue
+            context=report['win5IsolationReturnHandoffArchiveContextV1']
+            self.assertEqual(context['archiveSha256'],digest(archive.read_bytes()))
+            self.assertTrue(context['memberReadCoverageComplete'])
+            self.assertFalse(context['operatorWindowApplied'] or context['physicalReturnProven'] or context['gameConsumptionProven'])
+            handoff,=context['observations']
+            self.assertEqual((handoff['member'],handoff['archiveEntryOccurrence']),('native-lifecycle.log',0))
+            self.assertEqual((handoff['leaseEdge'],handoff['isolationRefreshAttemptEdge'],handoff['returnRefreshAttemptEdge']),(35,35,39))
+            with zipfile.ZipFile(archive) as z:
+                native_rows=z.read('native-lifecycle.log')
+            for key,expected in [('configurationReturnedWhileIsolationPending',config),
+                                 ('isolationTerminal',isolation_end),('firstReturnWait',wait)]:
+                loc=handoff[key]
+                segment=native_rows[loc['byteOffset']:loc['byteOffset']+loc['byteLength']]
+                self.assertEqual(segment,(json.dumps(expected)+'\n').encode())
+                self.assertEqual(loc['rawLineSha256'],digest(segment))
+            self.assertEqual(context['listedHandoffsOmitted'],0)
+            evidence=report['win5ReturnSlotArchiveContextV1']
+            self.assertEqual(evidence['archiveSha256'], digest(archive.read_bytes()))
+            self.assertTrue(evidence['memberReadCoverageComplete'])
+            self.assertFalse(evidence['operatorWindowApplied'])
+            self.assertFalse(evidence['gameConsumptionProven'])
+            self.assertFalse(evidence['terminalFrameIdentityProven'])
+            item, = evidence['observations']
+            self.assertEqual(item['terminal']['refreshAttemptEdge'], 39)
+            self.assertEqual(item['terminal']['rawLineSha256'], digest((json.dumps(terminal)+'\n').encode()))
+            observation=item['terminal']['terminalObservationClockV1']
+            self.assertEqual((observation['observedTick'],observation['state']),
+                             (199,'cache-read-started-after-native-terminal-observation'))
+            self.assertFalse(observation['exactProcessExitTimeProven'] or observation['gameConsumptionProven'])
+            match=item['sameReadAttempt']
+            self.assertEqual(match['state'], 'same-read-attempt-cached-root-match' if keep_valid else 'not-observed')
+            if keep_valid:
+                self.assertEqual((match['line'],match['sampleSequence']), (3,2))
+                loc=match['rawLineLocationV1']
+                with zipfile.ZipFile(archive) as z:
+                    raw=z.read('native-detail.log')
+                self.assertEqual(loc['member'], 'native-detail.log')
+                self.assertEqual(loc['archiveEntryOccurrence'], 0)
+                self.assertEqual(loc['archiveSha256'], evidence['archiveSha256'])
+                self.assertEqual(loc['byteOffset'], raw.rindex(b'\n', 0, len(raw)-1)+1)
+                self.assertTrue(loc['spanIncludesLf'])
+                segment=raw[loc['byteOffset']:loc['byteOffset']+loc['byteLength']]
+                self.assertEqual(segment, (json.dumps(guide)+'\n').encode())
+                self.assertEqual(loc['rawLineSha256'], digest(segment))
+            self.assertFalse(next_evidence['physicalOutcomeProven'])
+            self.assertEqual(next_evidence['highFrequency'], 'keep-off')
             ipc = report['gamepadIpcFailureContextV1']
             self.assertEqual(ipc['retainedRowsByLane'], {'low': {'in-window': 1} if keep_valid else {},
                                                          'detail': {'in-window': 1}})
@@ -783,6 +867,25 @@ class OperatorCycleTests(unittest.TestCase):
             self.assertEqual(witness['rawLineLocationV1']['rawLineSha256'], digest((json.dumps(low) + '\n').encode()))
             self.assertEqual(review['lowMainTargetUnavailableWitnessesV1'], [witness])
             self.assertFalse(review['provesOperatorPressOrTargetFailure'])
+
+    def test_isolation_handoff_archive_listing_is_bounded_and_writer_scoped(self):
+        from check_win5_isolation_field import isolation_return_handoff_archive_context
+        op=dict(writerPid=37,writerProcessCreation100ns='10',id='export-1')
+        writer=dict(writerPid=37,writerProcessCreation100ns='10')
+        handoff=dict(state='reported-isolation-terminal-before-distinct-return-wait')
+        def entry(member,occurrence,w=writer):
+            progress=dict(reportedExportWriter=w,rows=[dict(edge=35,powerGeneration=4,isolationToReturnHandoffV1=handoff)])
+            return dict(file=member,archiveEntryOccurrence=occurrence,nativeForegroundConfigurationReturnProgress={
+                        'native-foreground-isolation':progress})
+        audit=dict(files=[entry('nested/native-lifecycle.log',0),entry('native-lifecycle.log',0,dict(writer,writerProcessCreation100ns='11')),
+                          *[entry('native-lifecycle.log',i) for i in range(1,11)]],zipSha256='b'*64,
+                   memberReadCoverageComplete=False,crcFirstBadEntry=None)
+        projected=isolation_return_handoff_archive_context(audit,op)
+        self.assertEqual([x['archiveEntryOccurrence'] for x in projected['observations']],list(range(1,9)))
+        self.assertEqual(projected['listedHandoffsOmitted'],2)
+        self.assertFalse(projected['memberReadCoverageComplete'])
+        self.assertIsNone(isolation_return_handoff_archive_context(dict(audit,crcFirstBadEntry='native-lifecycle.log'),op))
+        self.assertIsNone(isolation_return_handoff_archive_context(audit,dict(op,writerProcessCreation100ns='12')))
 
     def test_overlay_ipc_review_uses_targeted_low_lane_without_attributing_a_press(self):
         from check_win5_isolation_field import next_isolation_evidence

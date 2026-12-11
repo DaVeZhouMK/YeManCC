@@ -63,7 +63,7 @@ function S0-Fact([string]$At,[long]$Duration,[int]$Tick=2000,[int]$Power=7,[stri
 function New-Log([string]$Name,[string]$Build,[switch]$Overlap,[switch]$NoSamples,[hashtable]$Route,$Lease=@(),
                  $MoreContexts=@(),$InputReads=@(),
                  [switch]$SampleLane,[switch]$MixedLanes,[switch]$CrossLaneOverlap,[switch]$CompactCounters,[switch]$MissingAcquisitionPower,$S0=@(),[switch]$BrokenS0,
-                 $OlderFse=@(),$CurrentFse=@()) {
+                 $OlderFse=@(),$CurrentFse=@(),$OlderSummon=@(),$CurrentSummon=@()) {
     $cost=@((Cost-Window 1000 2000 100000),(Cost-Window 2000 3500 300000),(Cost-Window 3500 4000 100000 '123'),(Cost-Window 4500 5500 999999))
     if($Overlap){$cost+=Cost-Window 3499 4499 100000}
     if($NoSamples){$cost=@()}
@@ -91,6 +91,8 @@ function New-Log([string]$Name,[string]$Build,[switch]$Overlap,[switch]$NoSample
         (Mouse-Context 5 5 0 8),(Mouse-Context 7 7 2 8),(Mouse-Context 8 8 0 8))+@($Lease | Select-Object -Skip 1)+$MoreContexts
     $older+=$OlderFse
     $current+=$CurrentFse
+    $older+=$OlderSummon
+    $current+=$CurrentSummon
     if($MissingAcquisitionPower){$older[0].Remove('powerGeneration');$current[0].Remove('powerGeneration')}
     $members=@{
         'YeManCC-export-manifest.txt'=$manifest;'log-export-availability.json'=($availability | ConvertTo-Json -Depth 7 -Compress);
@@ -129,6 +131,60 @@ $compact=& $reader -LogZip (New-Log 'compact-counters.zip' $build -SampleLane -C
 Check ($compact.cpu.samples -eq 2 -and $compact.cpu.coveredMs -eq 2500 -and $compact.cpu.msPerSec -eq 16 -and
     $compact.cpu.excluded -eq ($r.cpu.excluded+6)) 'validate compact counters; reject bad version, conflicting fields, and invalid types'
 Check ($r.status -ceq 'MATCHED_BUILD_LOG' -and $r.nativeBuildId -ceq $build) 'package bytes, marker and writer matched'
+Check (!$r.PSObject.Properties['summonRecovery']) 'summon recovery projection is opt-in'
+$noSummon=(& $reader -LogZip $good -PackageZip $package -IncludeSummonRecovery | ConvertFrom-Json).summonRecovery
+Check ($noSummon.status -ceq 'NO_MATCHED_MARKERS' -and !$noSummon.episodes.Count) 'old archives do not establish a summon recovery failure'
+function Summon-Marker([string]$Stage,$Request,$Power=7,$Suspend=0,[bool]$Marked=$true) {
+    $row=@{event='desktop-mouse-summon-recovery';stage=$Stage;requestStartedTick=$Request;
+        powerGeneration=$Power;suspendSerial=$Suspend;pid=800;writerProcessCreation100ns=$birth;time='2026-12-06T01:04:03.000'}
+    if($Stage -ceq 'config-handoff'){
+        $row.reason='retired-hid-disable-veto';$row.isolationEdge=41
+        $row.returnMarked=$Marked;$row.coldTimeoutAlreadyPublished=$false
+    }
+    $row
+}
+$foreignSummon=Summon-Marker 'same-pad-cold-retry-submitted' 301
+$foreignSummon.writerProcessCreation100ns='123'
+$oldHandoff=Summon-Marker 'config-handoff' 300
+$oldHandoff.coldTimeoutAlreadyPublished=$true
+$badBool=Summon-Marker 'config-handoff' 308
+$badBool.returnMarked='true'
+$badEdge=Summon-Marker 'config-handoff' 309
+$badEdge.isolationEdge=0
+$badReason=Summon-Marker 'config-handoff' 310
+$badReason.reason='other-return'
+$impossibleTimeout=Summon-Marker 'config-handoff' 311 -Marked $false
+$impossibleTimeout.coldTimeoutAlreadyPublished=$true
+$duplicate=Summon-Marker 'config-handoff' 303
+$oldSummon=@($oldHandoff,(Summon-Marker 'config-handoff' 301),(Summon-Marker 'same-pad-cold-retry-submitted' 302),$duplicate,
+    (Summon-Marker 'config-handoff' 304 -Marked $false),(Summon-Marker 'config-handoff' 305 7 2),
+    (Summon-Marker 'config-handoff' 306 7 0),(Summon-Marker 'config-handoff' 307 -Marked $false))
+$newSummon=@((Summon-Marker 'same-pad-cold-retry-submitted' 300),$foreignSummon,(Summon-Marker 'config-handoff' 302),$duplicate,
+    (Summon-Marker 'same-pad-cold-retry-submitted' 303),(Summon-Marker 'same-pad-cold-retry-submitted' 305 7 3),
+    (Summon-Marker 'same-pad-cold-retry-submitted' 306 8 0),(Summon-Marker 'same-pad-cold-retry-submitted' 307),
+    $badBool,$badEdge,$badReason,$impossibleTimeout,(Summon-Marker 'same-pad-cold-retry-submitted' '312'),
+    (Summon-Marker 'same-pad-cold-retry-submitted' 313 7 $true),(Summon-Marker 'future-stage' 314),
+    (Summon-Marker 'same-pad-cold-retry-submitted' 7000))
+$summonZip=New-Log 'summon-recovery.zip' $build -OlderSummon $oldSummon -CurrentSummon $newSummon
+$summon=(& $reader -LogZip $summonZip -PackageZip $package -IncludeSummonRecovery | ConvertFrom-Json).summonRecovery
+Check ($summon.status -ceq 'MARKERS_RETAINED' -and $summon.episodes.Count -eq 11 -and $summon.unqualifiedRows -eq 7 -and $summon.foreignWriterRows -eq 1) 'summon retains qualified marker groups only'
+$paired=$summon.episodes | Where-Object requestStartedTick -eq 300
+Check ($paired.status -ceq 'HANDOFF_AND_RETRY_SUBMISSION_RETAINED' -and $paired.rows[0].member -ceq 'native-lifecycle.log.1' -and
+    $paired.rows[1].member -ceq 'native-lifecycle.log' -and $paired.rows[0].isolationEdge -eq 41 -and
+    $paired.rows[0].returnMarked -eq $true -and $paired.rows[0].coldTimeoutAlreadyPublished -eq $true -and
+    $paired.rows[0].line -gt 0 -and $paired.rows[1].line -gt 0) 'pair rotated same-writer markers on retired request and retain terminal evidence'
+Check (($summon.episodes | Where-Object requestStartedTick -eq 301).status -ceq 'HANDOFF_MARKER_ONLY') 'foreign writer birth does not furnish a retry'
+$backwards=$summon.episodes | Where-Object requestStartedTick -eq 302
+Check ($backwards.status -ceq 'HANDOFF_AND_RETRY_SUBMISSION_RETAINED' -and $backwards.rows[0].stage -ceq 'same-pad-cold-retry-submitted') 'archive append order does not prevent the exact match'
+Check (($summon.episodes | Where-Object requestStartedTick -eq 303).status -ceq 'AMBIGUOUS_DUPLICATE_MARKERS') 'duplicate handoff cannot prove a unique link'
+Check (($summon.episodes | Where-Object requestStartedTick -eq 304).status -ceq 'UNMARKED_HANDOFF_ONLY') 'handoff without request flag is not a qualified mouse retry'
+foreach($oldRequest in @(305,306)){
+    $split=@($summon.episodes | Where-Object requestStartedTick -eq $oldRequest)
+    Check ($split.Count -eq 2 -and 'HANDOFF_MARKER_ONLY' -cin $split.status -and 'RETRY_MARKER_ONLY' -cin $split.status) "separate explicit power/suspend boundaries for request $oldRequest"
+}
+Check (($summon.episodes | Where-Object requestStartedTick -eq 307).status -ceq 'RETRY_WITH_UNMARKED_HANDOFF') 'do not associate retry causally with an unmarked handoff'
+Check (($summon.episodes | Where-Object requestStartedTick -eq 7000).requestStartedAfterExport -eq $true -and
+    $paired.requestStartedAfterExport -eq $false) 'old request tick after export start is recognized without claiming earlier marker action timing'
 Check (!$r.PSObject.Properties['fseRecovery']) 'FSE recovery projection is opt-in'
 $none=& $reader -LogZip $good -PackageZip $package -IncludeFseRecovery | ConvertFrom-Json
 Check ($none.fseRecovery.status -ceq 'NO_MATCHED_MARKERS' -and !$none.fseRecovery.episodes.Count) 'old or incomplete archive is not evidence that the observer missed an exit'
@@ -454,4 +510,35 @@ foreach($scenario in @(
     try { & $reader -LogZip $scenario.log -PackageZip $package | Out-Null } catch { $evidence=$_.Exception.Message }
     Check ($evidence -ceq $scenario.reason) $scenario.reason
 }
+# Exact request reports include Manual On without changing legacy Auto aggregation.
+function Request-Context($Seq,[int]$State,[long]$Start,[int]$Power=7,[string]$BirthValue=$birth) {
+    $row=Mouse-Context $Seq ($Seq-10) $State $Power $BirthValue
+    $row.mode='on';$row.policyReason='manual_on';$row.desktopIsolationRequestStartedTick=$Start
+    $row.desktopIsolationRequestPower=$Power;$row.desktopIsolationRefreshTick=if($State -eq 2){$Start+150}else{0}
+    $row.desktopIsolationVisibilityStarted=$State -eq 2
+    if($State -eq -1){$row.policyReason='desktop_exclusive_input_lost';$row.desktopIsolationReconnectFlags=4}
+    $row
+}
+$crossGeneration=Request-Context 14 2 3100 8
+$newRequest=Request-Context 16 2 5200
+$malformedRequest=Request-Context 17 2 3100
+$malformedRequest.desktopIsolationRequestPower=9
+$falseClaim=Request-Context 18 2 6100
+$falseClaim.stateKnown=$false
+$foreignManual=Request-Context 19 2 7100 7 '123'
+$exactLog=New-Log 'exact-requests.zip' $build -MoreContexts @(
+    (Request-Context 11 0 3100),(Request-Context 13 -1 3100),$crossGeneration,$newRequest,$malformedRequest,$falseClaim,$foreignManual)
+$ordinary=& $reader -LogZip $exactLog -PackageZip $package | ConvertFrom-Json
+$diag=& $reader -LogZip $exactLog -PackageZip $package -IncludeExactRequests | ConvertFrom-Json
+$requests=@($diag.exactRequests.requests)
+$loss=@($requests | Where-Object {$_.powerGeneration -eq 7 -and $_.requestStartedTick -eq 3100})
+Check (!$ordinary.PSObject.Properties['exactRequests'] -and $ordinary.acquisition.completed -eq $diag.acquisition.completed) 'exact-request diagnostic is opt-in and does not change Auto acquisition'
+Check ($diag.exactRequests.status -ceq 'EXACT_REQUEST_ROWS_RETAINED' -and $requests.Count -eq 3) 'exact-request aggregation retains only qualified Manual request IDs'
+Check ($loss.Count -eq 1 -and ($loss[0].rows.stage -join ',') -ceq 'WAITING_FOR_FRESH_INPUT,RETIRED' -and
+       !$loss[0].claimMarkerRetained -and $loss[0].rows[1].reconnectFlags -eq 4 -and !$loss[0].rows[1].visibilityStarted) 'exact Manual cold loss not turned into a later claim'
+$otherPower=@($requests | Where-Object powerGeneration -EQ 8)
+Check ($otherPower.Count -eq 1 -and $otherPower[0].claimMarkerRetained -and $otherPower[0].requestStartedTick -eq 3100) 'same tick in another power stays separate'
+$later=@($requests | Where-Object requestStartedTick -EQ 5200)
+Check ($later.Count -eq 1 -and $later[0].requestStartedAfterExport -and $later[0].claimMarkerRetained) 'future request lower bound does not attach to preceding trial'
+Check ($diag.exactRequests.unqualifiedRows -ge 2 -and 7100 -notin $requests.requestStartedTick) 'mismatched power, false claim and foreign writer excluded'
 [ordered]@{status='PASS';checks=$checks;hardwareAccess=$false;productionStarted=$false} | ConvertTo-Json

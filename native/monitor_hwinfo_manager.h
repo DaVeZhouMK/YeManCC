@@ -67,7 +67,7 @@ inline std::string sha256(const std::wstring&p,std::uint64_t expectedBytes=0){
     unsigned char buffer[65536];DWORD got=0;for(;;){if(!ReadFile(f.h,buffer,sizeof(buffer),&got,nullptr))winFail(8,"HWiNFO image hash read failed");if(!got)break;if(!CryptHashData(hash,buffer,got,0))winFail(8,"HWiNFO image hash failed");}unsigned char digest[32]{};DWORD length=32;if(!CryptGetHashParam(hash,HP_HASHVAL,digest,&length,0)||length!=32)winFail(8,"HWiNFO hash result unavailable");constexpr char hex[]="0123456789abcdef";std::string out;out.reserve(64);for(auto c:digest){out+=hex[c>>4];out+=hex[c&15];}return out;
 }
 inline void requireMutationPower(const std::function<bool()>& cancelled){
-    if(cancelled&&cancelled())throw Error(15,"Original HWiNFO power permit retired before mutation",false,ERROR_CANCELLED);
+    if(cancelled&&cancelled())throw Error(15,"HWiNFO operation authorization retired before mutation",false,ERROR_CANCELLED);
 }
 inline void writeAtomic(const std::wstring&path,const std::string&bytes,bool keepExisting=false,
                         const std::function<void()>& beforeCommit={}){

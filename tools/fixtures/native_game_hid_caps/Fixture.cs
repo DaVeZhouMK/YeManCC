@@ -14,6 +14,10 @@ internal static class Boundary
     internal static int Factories,Conversions,Cycles;
     internal static readonly List<Guid> InterfaceTypes=[];
     internal static readonly List<string> InterfaceInstances=[];
+#if YMCC_DIRECT_GPD
+    internal const string HubId="inert-hub-id", HubPath="inert-hub-path";
+    internal static readonly Guid HubClass=new("F18A0E88-C30C-11D0-8815-00A0C906BED8");
+#endif
     internal static bool Prepared=>Case.GpdRoot && Conversions>0;
     internal static bool RootFault(string name)=>Case.GpdRoot && Case.Fault==name;
     internal static bool Timing;
@@ -248,6 +252,14 @@ internal static class Fixture
                     label+" actual SDK exception retained");
             }
         }
+#if YMCC_DIRECT_GPD
+        if(cycles>0)Check(Boundary.Calls.IndexOf("hub-interface-size")<Boundary.Calls.IndexOf("hub-interface-list") &&
+            Boundary.Calls.IndexOf("hub-interface-list")<Boundary.Calls.IndexOf("hub-open") &&
+            Boundary.Calls.IndexOf("hub-open")<Boundary.Calls.IndexOf("cycle:"+Boundary.Root),label+" exact inert hub query/open/cycle order");
+        if(scenario.Fault is "hub-transport-failure" or "hub-status-failure")
+            Check(diagnostic is JsonElement failure && failure.GetProperty("Stage").GetString()=="root-cycle" &&
+                failure.GetProperty("Result").GetInt32()==6,label+" direct rejection retains root-cycle failure");
+#endif
         if(scenario.Fault=="old-disable-result23"){
             // Old Run9 enters Disable, advances 65370 virtual ms, returns 23,
             // and reports result6/factory0/cycle0: candidate assertions must fail.
@@ -292,6 +304,10 @@ internal static class Fixture
             ("location-mismatch",5,0,0,0)})
             RunGpdRoot(new("gpd-root-cycle-"+item.Fault,"gpd",item.Fault,0,Xusb:true,GpdRoot:true),
                 item.Result,item.Factory,item.Conversion,item.Cycle);
+#if YMCC_DIRECT_GPD
+        RunGpdRoot(new("gpd-root-cycle-hub-transport-failure","gpd","hub-transport-failure",0,Xusb:true,GpdRoot:true),6,1,1,1);
+        RunGpdRoot(new("gpd-root-cycle-hub-status-failure","gpd","hub-status-failure",0,Xusb:true,GpdRoot:true),6,1,1,1);
+#endif
         RunGpdRootControl(new("gpd-root-cycle-control-msi-mi00","msi",Xusb:true));
         RunGpdRootControl(new("gpd-root-cycle-control-gpd-hid","gpd"));
         RunGpdRootControl(new("gpd-root-cycle-control-rog-mi00","rog",Xusb:true));
@@ -410,6 +426,9 @@ namespace InertRegistry
 namespace Nefarius.Utilities.DeviceManagement.PnP
 {
     internal enum DeviceLocationFlags{Normal}
+#if YMCC_DIRECT_GPD
+    internal enum DevicePropertyKey{ Device_Parent, Device_Service }
+#endif
     internal sealed class PnPDevice
     {
         internal string Instance {get;}
@@ -417,17 +436,29 @@ namespace Nefarius.Utilities.DeviceManagement.PnP
         internal static PnPDevice? GetDeviceByInstanceId(string instance,DeviceLocationFlags flags)
         {
             if(!Boundary.Case.GpdRoot)throw new InvalidOperationException("root cycling is outside this fixture");
+#if YMCC_DIRECT_GPD
+            if(instance==Boundary.HubId && flags==DeviceLocationFlags.Normal)return new(instance);
+#endif
             Boundary.Factories++;Boundary.Calls.Add("factory:"+instance);
             if(instance!=Boundary.Root || flags!=DeviceLocationFlags.Normal)
                 throw new InvalidOperationException("inert factory received a nonselected root");
             if(Boundary.RootFault("factory-throw"))throw new ApplicationException("inert SDK factory failure");
             return Boundary.RootFault("factory-null")?null:new(instance);
         }
+#if YMCC_DIRECT_GPD
+        internal T? GetProperty<T>(DevicePropertyKey key) where T:class =>
+            (Instance==Boundary.HubId && key==DevicePropertyKey.Device_Service?"USBHUB3":null) as T;
+#endif
     }
     internal sealed class UsbPnPDevice
     {
         private readonly string instance;
         internal UsbPnPDevice(string value){instance=value;}
+#if YMCC_DIRECT_GPD
+        internal uint Port=>4;
+        internal T? GetProperty<T>(DevicePropertyKey key) where T:class =>
+            (instance==Boundary.Root && key==DevicePropertyKey.Device_Parent?Boundary.HubId:null) as T;
+#endif
         internal void CyclePort()
         {
             if(!Boundary.Case.GpdRoot)throw new InvalidOperationException("root cycling is outside this fixture");
@@ -519,10 +550,38 @@ internal static partial class MsiNativePortCycle
         if(Boundary.Fault("enable-throw") || Boundary.Fault("enable-compensation-throws"))throw new ApplicationException("inert compensation enable exception");
         return Boundary.Fault("enable-result") || Boundary.Fault("enable-compensation-result")?uint.MaxValue:0;
     }
-    private static uint InterfaceSize(out uint characters,ref Guid type,string instance,uint flags){Boundary.InterfaceQueries++;Boundary.InterfaceTypes.Add(type);Boundary.InterfaceInstances.Add(instance);characters=Boundary.Fault("interface-too-many")?400u:64u;return Boundary.Fault("interface-size-error")?13u:0;}
-    private static uint Interfaces(ref Guid type,string instance,char[] buffer,uint characters,uint flags){if(Boundary.Fault("interface-list-error"))return 26;var rootAuthorityLost=Boundary.RootFault("authority-lost") || Boundary.Prepared && Boundary.RootFault("after-prepare-authority-lost");var value=rootAuthorityLost || Boundary.Fault("interface-empty") || Boundary.Fault("interface-disappeared")?"\0\0":Boundary.Fault("interface-too-many")?string.Concat(Enumerable.Repeat("inert-hid\0",17))+"\0":Boundary.Fault("path-replaced")?"inert-hid-replaced\0\0":"inert-hid\0\0";value.CopyTo(0,buffer,0,value.Length);return 0;}
+    private static uint InterfaceSize(out uint characters,ref Guid type,string instance,uint flags){
+#if YMCC_DIRECT_GPD
+        if(type==Boundary.HubClass && instance==Boundary.HubId && Boundary.Prepared && flags==0){Boundary.Calls.Add("hub-interface-size");characters=64;return 0;}
+#endif
+        Boundary.InterfaceQueries++;Boundary.InterfaceTypes.Add(type);Boundary.InterfaceInstances.Add(instance);characters=Boundary.Fault("interface-too-many")?400u:64u;return Boundary.Fault("interface-size-error")?13u:0;}
+    private static uint Interfaces(ref Guid type,string instance,char[] buffer,uint characters,uint flags){
+#if YMCC_DIRECT_GPD
+        if(type==Boundary.HubClass && instance==Boundary.HubId && Boundary.Prepared && flags==0 && characters==64 && buffer.Length==64){
+            Boundary.Calls.Add("hub-interface-list");(Boundary.HubPath+"\0\0").CopyTo(0,buffer,0,Boundary.HubPath.Length+2);return 0;
+        }
+#endif
+        if(Boundary.Fault("interface-list-error"))return 26;var rootAuthorityLost=Boundary.RootFault("authority-lost") || Boundary.Prepared && Boundary.RootFault("after-prepare-authority-lost");var value=rootAuthorityLost || Boundary.Fault("interface-empty") || Boundary.Fault("interface-disappeared")?"\0\0":Boundary.Fault("interface-too-many")?string.Concat(Enumerable.Repeat("inert-hid\0",17))+"\0":Boundary.Fault("path-replaced")?"inert-hid-replaced\0\0":"inert-hid\0\0";value.CopyTo(0,buffer,0,value.Length);return 0;}
     private static uint InterfaceProperty(string path,ref PropertyKey key,out uint type,byte[] buffer,ref uint bytes,uint flags){type=Boundary.Fault("wrong-binding-type")?0x2012u:0x12u;var text=Boundary.Fault("wrong-binding") || Boundary.Fault("binding-retired") && Boundary.Opened>0?Boundary.Target+"OTHER":Boundary.Target;var value=Encoding.Unicode.GetBytes(text+(Boundary.Fault("wrong-binding-terminator")?"":"\0"));value.CopyTo(buffer,0);bytes=(uint)value.Length;return 0;}
     private static SafeFileHandle OpenHid(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template){Boundary.Opened++;return new(Boundary.Fault("open-failed")?new IntPtr(-1):new IntPtr(42),false);}
+#if YMCC_DIRECT_GPD
+    private static SafeFileHandle OpenDevice(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template){
+        if(access==0)return OpenHid(path,access,share,security,creation,flags,template);
+        if(!Boundary.Prepared || path!=Boundary.HubPath || access!=0xC0000000 || share!=3 || security!=IntPtr.Zero ||
+            creation!=3 || flags!=0x80 || template!=IntPtr.Zero)throw new InvalidOperationException("unexpected inert hub open");
+        Boundary.Calls.Add("hub-open");return new(new IntPtr(43),false);
+    }
+    private static bool CycleUsbHubPort(SafeFileHandle handle,uint code,ref UsbCyclePortParams input,uint inputBytes,
+        ref UsbCyclePortParams output,uint outputBytes,out uint returned,IntPtr overlapped){
+        if(!Boundary.Prepared || handle.DangerousGetHandle()!=new IntPtr(43) || code!=0x00220444 ||
+            input.ConnectionIndex!=4 || input.StatusReturned!=0 || inputBytes!=8 || outputBytes!=8 || overlapped!=IntPtr.Zero)
+            throw new InvalidOperationException("unexpected inert hub cycle arguments");
+        Boundary.Cycles++;Boundary.Calls.Add("cycle:"+Boundary.Root);returned=8;
+        if(Boundary.RootFault("cycle-throw"))throw new ApplicationException("inert direct cycle failure");
+        output.StatusReturned=Boundary.RootFault("hub-status-failure")?1u:0;
+        return !Boundary.RootFault("hub-transport-failure");
+    }
+#endif
     private static bool HidAttributesRead(SafeFileHandle handle,ref HidAttributes attributes){attributes.VendorId=Convert.ToUInt16(Boundary.Root.Substring(8,4),16);attributes.ProductId=Boundary.Fault("wrong-attributes")?(ushort)1:Convert.ToUInt16(Boundary.Root.Substring(17,4),16);return !Boundary.Fault("attributes-failed");}
     private static bool HidPreparsedRead(SafeFileHandle handle,out IntPtr preparsed){preparsed=Boundary.Fault("preparsed-null") || Boundary.Fault("preparsed-failed")?IntPtr.Zero:new IntPtr(123);if(preparsed!=IntPtr.Zero)Boundary.Preparsed++;return !Boundary.Fault("preparsed-failed");}
     private static int HidCapabilitiesRead(IntPtr preparsed,out HidCaps caps){caps=new(){UsagePage=Boundary.Case.UsagePage,Usage=Boundary.Case.Usage,InputReportByteLength=Boundary.Fault("zero-report")?(ushort)0:(ushort)64,Reserved=new ushort[17]};return Boundary.Fault("caps-failed")?0:0x00110000;}

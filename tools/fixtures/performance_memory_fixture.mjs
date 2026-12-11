@@ -9,7 +9,7 @@ const {transformSync}=require('esbuild');
 export function evaluatePerformanceModule(text, imports={}, globals={}, loader='ts') {
   const module={exports:{}};
   vm.runInNewContext(transformSync(text,{loader,format:'cjs',jsxFactory:'SP_REACT.createElement',jsxFragment:'SP_REACT.Fragment'}).code,{module,exports:module.exports,
-    require:name=>{ if(name in imports)return imports[name];throw Error('Unexpected import '+name); },
+    require:name=>{ if(name in imports)return imports[name];if(name==='vue')return require('vue');throw Error('Unexpected import '+name); },
     console,structuredClone,TextEncoder,TextDecoder,queueMicrotask,performance,Date,setTimeout,clearTimeout,...globals});
   return module.exports;
 }
@@ -28,7 +28,7 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
   const writeSettledListeners=new Set();
   const publishWriteSettled=ticket=>{for(const listener of writeSettledListeners)listener(ticket);};
   const sameScope=(left,right)=>JSON.stringify(left)===JSON.stringify(right);
-  const assertScope=scope=>{if(scope)assert(sameScope(scope,sharedPower.sharedPowerWriteScope(sharedPower.getSharedPowerLifecycle())),'fixture-stale-power-scope');};
+  const assertScope=scope=>{if(scope)assert(sameScope(scope,sharedPower.sharedPowerWriteScope(getSchedulePower())),'fixture-stale-power-scope');};
   const inspectWrite=scope=>{
     assertScope(scope);
     if(writeState==='reserved'&&(Date.now()>=writeDeadline||scope&&writeScope&&!sameScope(scope,writeScope)))writeState='retired';
@@ -91,9 +91,10 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
     updateSettings:async mutate=>{const next=clone(settings);mutate(next);await ports.beforeSettingsCommit?.(clone(next));effects.push('settings-save');settings=next}};
   const currentGame=t=>!!game&&game.pid===t.pid&&game.processCreated===t.processCreated&&game.path.toLowerCase()===String(t.path||'').toLowerCase()&&game.identityGeneration===t.identityGeneration;
   const readinessListeners=new Set(),monitorListeners=new Set(),monitorControlListeners=new Set();
-  const gameDetection={detectGame:async()=>game,isGameStatusCurrent:()=>ports.gameReady!==false,isCurrentGameTarget:currentGame,validateGameTarget:async t=>currentGame(t),subscribeGameTargetReadiness:callback=>{readinessListeners.add(callback);return()=>readinessListeners.delete(callback)}};
+  const notifyGameReadiness=value=>{for(const callback of [...readinessListeners])try{callback(value)}catch{/* Keep readiness observers isolated. */}};
+  const gameDetection={detectGame:async()=>game,isGameStatusCurrent:()=>ports.gameReady!==false,isCurrentGameTarget:currentGame,validateGameTarget:async t=>currentGame(t),subscribeGameTargetReadiness:callback=>{readinessListeners.add(callback);try{callback(ports.gameReady!==false)}catch{/* Match the production initial notification boundary. */}return()=>readinessListeners.delete(callback)}};
   const targets={getPolicyGame:()=>game,detectPolicyGame:async()=>{await ports.beforePolicyGameRead?.();return game},gamePolicyKey:g=>g.name.toLowerCase(),isPolicyTargetCurrent:t=>!!game&&game.pid===t.pid&&game.processCreated===t.processCreated};
-  const yeman={detectPerformanceTemplate:async()=>ports.template??'portable',detectPowerMode:async()=>sourceMode.value,detectPowerModeReliable:async()=>{await ports.beforeReliablePowerModeRead?.();return sourceMode.value},
+  const yeman={onRtssHostReady:()=>()=>{},detectPerformanceTemplate:async()=>ports.template??'portable',detectPowerMode:async()=>sourceMode.value,detectPowerModeReliable:async()=>{await ports.beforeReliablePowerModeRead?.();return sourceMode.value},
     sliderAggrToWindowsValue:slider=>Math.max(0,Math.min(100,100-Math.round(slider))),
     getTdpHardwareMinimum:()=>ports.tdpMinimum??2,getTdpHardwareMaximum:()=>150,getTdpExecutionCapability:async()=>({selected:'offline-fixture'}),
     getActiveScheme:async reader=>{const read=async signal=>{await ports.beforeActiveSchemeRead?.(signal);return activeScheme};return reader?reader.read(read):read()},ensureSelectedPowerScheme:async(key,current)=>{
@@ -114,10 +115,13 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
     applyManualPowerParams:async(p,admission)=>{await ports.beforeCpuWrite?.(clone(p));if(admission?.isCurrent?.()===false)return false;effects.push('cpu-'+p.sides[0]);hardwareWrites.push({kind:'cpu',params:clone(p)});await ports.afterCpuWrite?.(clone(p),clone(admission?.power));return admission?.isCurrent?.()!==false},setRtssLimit:async()=>effects.push('rtss'),readRtssLimit:async()=>120,rebuildYemanScheme:async()=>effects.push('rebuild')};
   // Optional actual frame owner; default fixture behavior remains unchanged.
   const frameRateService=ports.frameRateService?.({repository:repo,targets,gameDetection,yeman,powerSource:sourceMode,
-    loadGameCustomConfig:()=>schedule.loadGameCustomConfig()})??{...frames,ensureGlobalFrameRates:async()=>clone(settings.rtss.frameRates),applyIndependentFrameRates:async()=>{effects.push('fps');return true},publishFrameRatesChanged(){}};
+    loadGameCustomConfig:()=>schedule.loadGameCustomConfig()})??{...frames,
+    loadGlobalFrameRates:async(readRtss)=>frames.frameRatePair((readRtss?await readRtss():settings.rtss)?.frameRates),
+    ensureGlobalFrameRates:async()=>clone(settings.rtss.frameRates),applyIndependentFrameRates:async()=>{effects.push('fps');return true},publishFrameRatesChanged(){}};
   const runtimePowerEvents=new Map();
   const defaultPower={phase:'ready',known:true,hardwareWritesAllowed:true,generation:1,suspendSerial:0,observedNotificationSequence:0,publicationRevision:0};
   const sharedPower=evaluatePerformanceModule(source('src/bridge/powerLifecycleState.ts'),{'./ipc':{invoke:async()=>ports.lifecycle??defaultPower,on:(name,callback)=>{runtimePowerEvents.set(name,callback);return()=>runtimePowerEvents.delete(name)}}},{window:{},AbortController});
+  const getSchedulePower=()=>sharedPower.getSharedPowerLifecycle()??(ports.lifecycle?null:defaultPower);
   const coreWrite=async call=>{corePolicyCalls.push(call);return (await ports.onCorePolicyCall?.(call))??true};
   const corePolicy=evaluatePerformanceModule(source('src/bridge/gameCorePolicy.ts'),{'./powerLifecycleState':sharedPower,'./ipc':{invoke:async(command,body,options)=>{
     ports.onCorePolicyTransport?.(options);
@@ -133,7 +137,7 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
     './bootModeGlobalPreferences':bootPreferences,'./controllerPersona':persona,'./performanceControls':models,'./powerSource':{powerSourceMode:sourceMode},
     // Static fixtures model an already-mounted app; explicit lifecycle ports
     // must obtain their authority through the actual subscription/readback.
-    './powerLifecycleState':{...sharedPower,getSharedPowerLifecycle:()=>sharedPower.getSharedPowerLifecycle()??(ports.lifecycle?null:defaultPower)},
+    './powerLifecycleState':{...sharedPower,getSharedPowerLifecycle:getSchedulePower},
     './gameCorePolicy':{...corePolicy,detectGameCorePolicy:async signal=>{await ports.beforeRestoreCoreRead?.(signal);return {detected:ports.topologyDetected??true,heterogeneous:ports.heterogeneous??true,smtAvailable:ports.smtAvailable??true}}},
     './gamePolicyTarget':targets,'./gamedetect':gameDetection,'./settingsSnapshot':snapshots,'./settingsRepository':repo,'./yeman':yeman,'./cpuProfiles':ports.actualCpuProfiles?evaluatePerformanceModule(source('src/bridge/cpuProfiles.ts'),{'./settingsRepository':repo}):{loadCpuProfiles:async()=>({profiles:{}})},
     './api':{powerLifecycle:{get:async(_timeout,signal)=>{const power=ports.lifecycle??defaultPower;await ports.beforeSchedulePowerRead?.(signal);return power}},fs:customFs},
@@ -149,11 +153,13 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
   const powerListeners=new Set(),tasks=new Map();
   const runtimeFrameReader=ports.runtimeFrameReads ? evaluatePerformanceModule(source('src/bridge/frameRateLimits.ts'),{
     './frameRateModel':frames,'./settingsRepository':repo,'./yeman':{...yeman,detectPerformanceTemplate:ports.runtimeFrameTemplate},
+    'vue':{watch:()=>()=>{}},
     './api':{},'./powerLifecycleState':sharedPower,'./gamedetect':gameDetection,'./powerSource':{powerSourceMode:sourceMode},
     './gamePolicyTarget':targets,'./performanceSchedule':schedule,'./autofloat':{},
   }).loadGlobalFrameRates : null;
   const runtime=evaluatePerformanceModule(source('src/bridge/gamePolicyRuntime.ts'),{
     './powerResume':evaluatePerformanceModule(source('src/bridge/powerResume.ts')),
+    './settingsRepository':repo,
     './powerLifecycleState':sharedPower,
     'vue':{watch:(_ref,callback)=>{const listeners=_ref===batteryPresent?batteryListeners:powerListeners;listeners.add(callback);return()=>listeners.delete(callback)}},
     './performanceControls':models,'./powerSource':{powerSourceMode:sourceMode,powerSourceBatteryPresent:batteryPresent},'./yeman':runtimeFrameReader?{...yeman,detectPerformanceTemplate:ports.runtimeFrameTemplate}:yeman,'./performanceSchedule':schedule,'./gamedetect':gameDetection,
@@ -181,7 +187,7 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
     publishRuntimePower:value=>{ports.lifecycle={...(ports.lifecycle??defaultPower),...value};runtimePowerEvents.get('power.lifecycleChanged')?.(ports.lifecycle)},
     runtimePowerListenerCount:()=>runtimePowerEvents.size,
     setTemplate:value=>{ports.template=value;batteryPresent.value=value==='desktop'?false:true;for(const callback of batteryListeners)callback()},
-    setSwitchFailure:value=>{switchFailure=value},setGame:next=>{game=next;for(const callback of gameListeners)callback(game)},setGameReady:value=>{ports.gameReady=value;for(const callback of readinessListeners)callback(value)},publishMonitor:view=>{for(const callback of [...monitorListeners,...monitorControlListeners])callback(view)},publishDisplayMonitor:view=>{for(const callback of monitorListeners)callback(view)},monitorControlListenerCount:()=>monitorControlListeners.size,
+    setSwitchFailure:value=>{switchFailure=value},setGame:next=>{game=next;for(const callback of gameListeners)callback(game)},setGameReady:value=>{ports.gameReady=value;notifyGameReadiness(value)},publishMonitor:view=>{for(const callback of [...monitorListeners,...monitorControlListeners])callback(view)},publishDisplayMonitor:view=>{for(const callback of monitorListeners)callback(view)},monitorControlListenerCount:()=>monitorControlListeners.size,
     setEntry:async entry=>{const value=await schedule.loadGameCustomConfig();if(entry)value.entries['game.exe']=entry;else delete value.entries['game.exe'];await schedule.saveGameCustomConfig(value)}
   };
 }

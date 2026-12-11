@@ -14,6 +14,7 @@
 #include <shlwapi.h>
 #include <windowsx.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -25,7 +26,6 @@
 namespace ymcc::monitorgamepad {
 inline constexpr UINT kPaintMessage=WM_APP+983;
 inline constexpr int kMinScale=50,kMaxScale=200,kDefaultScale=100;
-using PowerScope=std::array<std::uint64_t,3>;
 
 enum class Appearance { Follow, Xbox, SteamDeck, Ps5, LegionGoS };
 enum class DisplayPath { Layered, DesktopComposition };
@@ -87,9 +87,15 @@ class Overlay {
         std::uint16_t buttons=0;
         bool guide=false;
         std::uint8_t slots=0;
+        std::uint8_t padClicks=0;
         bool operator==(const DigitalKey&) const noexcept = default;
     } digitalKey_{};
     bool digitalValid_=false,neutralTried_=false,frameSharesDigital_=false;
+    Accessories accessories_{},shownAccessories_{};
+    std::atomic<std::uint64_t> accessoryDemand_{0}; // Low two bits are the profile.
+    struct DotPixel {size_t offset;DWORD previous;};
+    std::array<DotPixel,2*9*9> dotPixels_{};
+    size_t dotCount_=0;
     int stickSplit_=0;
     std::unique_ptr<DWORD[]> neutralPixels_;
     HWND window_=nullptr,inputWindow_=nullptr;
@@ -100,7 +106,8 @@ class Overlay {
     const Report report_;
     bool layeredFallback_=false,compositionAttached_=false;
     bool desktopRetryUsed_=false;
-    bool useDesktopStack_=false,stackQueued_=false,stackRaise_=false,stackMonitorPlaced_=false,watchTried_=false;
+    bool useDesktopStack_=false,stackQueued_=false,stackRaise_=false,watchTried_=false;
+    HWND stackMonitor_=nullptr,retryMonitor_=nullptr;
     hudinput::PanelInput input_;
     huddrag::Gesture drag_;
     RECT area_{};
@@ -120,6 +127,7 @@ class Overlay {
     std::uint8_t oemSlots_=0;
     int scalePercent_=kDefaultScale;
     Appearance appearance_=Appearance::Follow,drawnAppearance_=Appearance::Xbox;
+    Appearance accessoryAppearance_=Appearance::Follow;
     Artwork art_=artworkFor(drawnAppearance_);
 
     static LRESULT CALLBACK displayProc(HWND h,UINT msg,WPARAM w,LPARAM l){
@@ -211,23 +219,30 @@ class Overlay {
         self.stackRaise_=self.stackRaise_||hudstack::raiseEvent(event);
         self.request(self.owner_);
     }
-    void repairStack(bool raise,bool monitorPlaced) noexcept {
+    static bool monitorInFront(HWND monitor,HWND focused) noexcept {
+        return IsWindowVisible(monitor)&&!hudstack::foregroundOccludes(monitor,focused);
+    }
+    bool confirmDesktopPlacement(HWND display) noexcept {
+        if(IsWindowVisible(display)&&!hudstack::foregroundOccludes(display,GetForegroundWindow()))return true;
+        if(!IsWindow(display))window_=nullptr;
+        failPaint(DisplayReceipt::ShowFailed);
+        return false;
+    }
+    void repairStack(bool independentlyQueued,bool raise,HWND monitor) noexcept {
         const auto scope=shownPower_;
         const HWND display=window_,input=inputWindow_;
         if(!display||!scope[0]||scope!=power_||!current_||!current_(scope)||!IsWindowVisible(display))return;
         const HWND focused=GetForegroundWindow();
         if(!hudplacement::needsRaise(true,raise&&hudstack::overlappingForeground(display,focused),
             !raise&&hudstack::foregroundOccludes(display,focused)))return;
+        const bool monitorPlaced=monitor&&monitorInFront(monitor,focused);
+        if(!independentlyQueued&&!monitorPlaced)return;
         const bool raised=hudstack::raise(display,false);
         if(display!=window_||scope!=shownPower_||scope!=power_)return;
         if(!current_(scope)){revoke();return;}
         // A successful raise can be overtaken before it returns. The next
         // monitor placement may recover once if this display is still covered.
-        if(monitorPlaced&&(!IsWindowVisible(display)||hudstack::foregroundOccludes(display,GetForegroundWindow()))){
-            if(!IsWindow(display))window_=nullptr;
-            failPaint(DisplayReceipt::ShowFailed);
-            return;
-        }
+        if(monitorPlaced&&!confirmDesktopPlacement(display))return;
         if(!input||input!=inputWindow_)return;
         const bool inputRaised=raised&&input_.ensureMousePass()&&input==inputWindow_&&display==window_&&
             scope==shownPower_&&scope==power_&&current_(scope)&&hudstack::raise(input,false);
@@ -374,6 +389,31 @@ class Overlay {
     bool artworkGuide(bool guide) const noexcept {
         return guide&&drawnAppearance_!=Appearance::LegionGoS;
     }
+    static bool accessoryArtwork(Appearance a) noexcept {return a==Appearance::SteamDeck||a==Appearance::Ps5;}
+    void drawTouchDots() noexcept {
+        if(!accessoryArtwork(drawnAppearance_))return;
+        const bool deck=drawnAppearance_==Appearance::SteamDeck;
+        for(int i=0;i<2;++i){
+            const auto& mark=accessories_.pads[i];if(!mark.down)continue;
+            const auto& box=deck?artwork::steamdeck::touch[i]:artwork::ps5::touch[0];
+            const int radius=std::clamp(frame_.width/95,1,4), inset=radius+1;
+            const auto pixel=[&](int start,int size,int dot,int extent,int artExtent){
+                const int lo=start*extent/artExtent+inset,hi=(start+size)*extent/artExtent-inset;
+                return hi>lo?lo+(hi-lo)*dot/63:(lo+hi)/2;
+            };
+            const int x=pixel(box[1]+(deck?3:12),box[3]-(deck?6:24),mark.x,frame_.width,art_.width);
+            const int y=pixel(box[2]+2,box[4]-4,mark.y,frame_.height,art_.height);
+            // A small premultiplied stamp; no GDI object or animation per dot.
+            for(int dy=-radius;dy<=radius;++dy)for(int dx=-radius;dx<=radius;++dx){
+                const int distance=dx*dx+dy*dy;
+                if(distance<=radius*radius&&x+dx>=0&&x+dx<frame_.width&&y+dy>=0&&y+dy<frame_.height){
+                    const size_t offset=size_t(y+dy)*frame_.width+x+dx;
+                    dotPixels_[dotCount_++]={offset,frame_.pixels[offset]};
+                    frame_.pixels[offset]=distance>(radius-1)*(radius-1)?0xff164967:0xffe8faff;
+                }
+            }
+        }
+    }
     bool changesPaint(const Frame& frame) const noexcept {
         // Compare with the last presentation, not the last offer: a failed
         // post must retry, and an appearance switch reprojects the raw frame.
@@ -390,12 +430,17 @@ class Overlay {
         g.DrawImage(atlas_.get(),Gdiplus::Rect(0,0,art_.width,art_.height),0,0,art_.width,art_.height,Gdiplus::UnitPixel);
         for(int i=0;i<4;++i)if(key.slots&(1u<<i))sprite(g,artwork::rear+i);
         for(int i=0;i<4;++i)if(art_.extra[i]>=0&&(key.slots&(1u<<(4+i))))sprite(g,art_.extra[i]);
+        if(drawnAppearance_==Appearance::SteamDeck){
+            for(int i=0;i<2;++i)if(key.padClicks&(1u<<i))sprite(g,artwork::steamdeck::touch[i][0]);
+        }else if(drawnAppearance_==Appearance::Ps5&&key.padClicks&&!(key.slots&(1u<<6)))sprite(g,artwork::ps5::touch[0][0]);
         return bitmap.GetLastStatus()==Gdiplus::Ok&&g.GetLastStatus()==Gdiplus::Ok;
     }
     void resetPaintCache() noexcept {
-        digitalValid_=false;neutralTried_=false;frameSharesDigital_=false;neutralPixels_.reset();
+        digitalValid_=false;neutralTried_=false;frameSharesDigital_=false;dotCount_=0;neutralPixels_.reset();
     }
     void compose(const Frame& frame,const DigitalKey& key,bool neutral){
+        // Restore in reverse order in case the two PS touch markers overlap.
+        while(dotCount_){const auto& pixel=dotPixels_[--dotCount_];frame_.pixels[pixel.offset]=pixel.previous;}
         const size_t pixels=size_t(frame_.width)*frame_.height,bytes=pixels*sizeof(DWORD);
         if(neutral&&neutralPixels_){
             // Only the output frame changes; keep the actual digital key so a
@@ -412,7 +457,7 @@ class Overlay {
                    frame.sticks[i*2]==shown_.sticks[i*2]&&frame.sticks[i*2+1]==shown_.sticks[i*2+1])redraw&=~(1u<<i);
             }
         }
-        if(!redraw)return;
+        if(!redraw){drawTouchDots();return;}
         if(redraw==3)std::memcpy(frame_.pixels,digital_.pixels,bytes);
         else {
             const int first=redraw==1?0:stickSplit_;
@@ -434,6 +479,7 @@ class Overlay {
             rendered=bitmap.GetLastStatus()==Gdiplus::Ok&&g.GetLastStatus()==Gdiplus::Ok;
         }
         frameSharesDigital_=rendered&&digitalValid_;
+        drawTouchDots();
         if(neutral&&!neutralTried_&&frameSharesDigital_){
             neutralTried_=true;
             neutralPixels_.reset(new(std::nothrow) DWORD[pixels]);
@@ -441,7 +487,8 @@ class Overlay {
         }
     }
     void closeSurface() noexcept {
-        displayWatch_.reset();stackQueued_=false;stackRaise_=false;stackMonitorPlaced_=false;watchTried_=false;
+        displayWatch_.reset();stackQueued_=false;stackRaise_=false;watchTried_=false;
+        stackMonitor_=retryMonitor_=nullptr;
         closeInput();
         composition_.reset();
         compositionAttached_=false;
@@ -474,30 +521,50 @@ public:
     void useDesktopStack() noexcept {useDesktopStack_=true;}
     bool ownsPresentationWindow(HWND window) const noexcept {return window&&(window==window_||window==inputWindow_);}
     bool needsDesktopRecovery() const noexcept {return paintFailed_&&!desktopRetryUsed_;}
-    void checkDesktopStack(bool monitorVisible=false) noexcept {
+    void checkDesktopStack(HWND monitor=nullptr) noexcept {
         if(!useDesktopStack_||!power_[0]||!current_||!current_(power_))return;
         // A committed HWND can disappear without an input frame or a foreign WinEvent.
-        if(monitorVisible&&!paintFailed_&&window_&&shownPower_==power_&&!IsWindowVisible(window_)){
+        if(monitor&&!paintFailed_&&window_&&shownPower_==power_&&!IsWindowVisible(window_)){
+            if(!monitorInFront(monitor,GetForegroundWindow()))return;
             const auto scope=power_;
             if(!IsWindow(window_))window_=nullptr;
             failPaint(DisplayReceipt::ShowFailed);
             if(scope!=power_||!current_(scope))return;
         }
         if(paintFailed_){
-            if(!monitorVisible||!needsDesktopRecovery())return;
+            if(!monitor||!needsDesktopRecovery()||!monitorInFront(monitor,GetForegroundWindow()))return;
             request(owner_);
-            if(!posted_)return;
-            // Reuse the monitor's existing frame cadence, once per admitted scope.
-            desktopRetryUsed_=true;paintFailed_=false;geometry_=true;
-            report(DisplayReceipt::DesktopRetry,power_);
+            if(posted_)retryMonitor_=monitor;
             return;
         }
-        if(!window_||shownPower_!=power_){request(owner_);return;}
-        if(!stackQueued_&&!hudstack::foregroundOccludes(window_,GetForegroundWindow()))return;
-        stackMonitorPlaced_=stackMonitorPlaced_||monitorVisible;
-        stackQueued_=true;request(owner_);
+        if(!window_||shownPower_!=power_){
+            if(!monitor||monitorInFront(monitor,GetForegroundWindow()))request(owner_);
+            return;
+        }
+        const auto focused=GetForegroundWindow();
+        if(!stackQueued_&&!hudstack::foregroundOccludes(window_,focused))return;
+        if(monitor){
+            if(!monitorInFront(monitor,focused))return;
+            stackMonitor_=monitor;
+        }else stackQueued_=true;
+        request(owner_);
     }
     bool enabled() const noexcept{return enabled_;}
+    Appearance effectiveAppearance(Appearance automatic) const noexcept {return appearance_==Appearance::Follow?automatic:appearance_;}
+    std::uint64_t accessoryDemand() const noexcept {return accessoryDemand_.load(std::memory_order_acquire);}
+    std::uint64_t setAccessoryDemand(unsigned profile) noexcept {
+        const auto old=accessoryDemand_.load(std::memory_order_relaxed);
+        if((old&3u)==profile)return old;
+        const auto next=((old&~std::uint64_t{3})+4)|profile;
+        accessoryDemand_.store(next,std::memory_order_release);return next;
+    }
+    void offerAccessories(HWND owner,Accessories value,const PowerScope& scope,Appearance appearance) noexcept {
+        if(!enabled_||!power_[0]||power_!=scope)return;
+        if(!accessoryArtwork(appearance))value={};
+        const bool changed=value!=accessories_;
+        accessories_=value;accessoryAppearance_=appearance;
+        if(changed&&!paintFailed_)request(owner);
+    }
     bool hasPointerContact() const noexcept{return drag_.contact();}
     bool ownsInputWindow(HWND root) const noexcept{return inputWindow_&&root==inputWindow_;}
     void setEnabled(bool value) noexcept {if(enabled_!=value){enabled_=value;revoke();}}
@@ -528,6 +595,7 @@ public:
         }
         const bool appearanceChanged=appearance_!=appearance;
         appearance_=appearance;
+        if(appearanceChanged){accessories_={};setAccessoryDemand(0);}
         if(resized){
             scalePercent_=scalePercent;
             displayChanged(owner); // Queue one resize even when the controller is idle.
@@ -536,7 +604,7 @@ public:
     }
     void revoke() noexcept {
         const auto prior=power_[0]?power_:shownPower_;
-        power_={};
+        power_={};accessories_={};shownAccessories_={};setAccessoryDemand(0);
         latest_={};shown_={};oemSlots_=0;geometry_=true;paintFailed_=false;desktopRetryUsed_=false;closeSurface();
         retirePendingPlacement();
         report(DisplayReceipt::Withdrawn,prior);layeredFallback_=false;
@@ -574,7 +642,7 @@ public:
         if(!enabled_)return;
         if(pendingPlacementPower_!=scope)retirePendingPlacement();
         const bool newScope=scope!=power_;
-        if(newScope){paintFailed_=false;desktopRetryUsed_=false;}
+        if(newScope){paintFailed_=false;desktopRetryUsed_=false;stackMonitor_=retryMonitor_=nullptr;accessories_={};shownAccessories_={};}
         latest_=frame;power_=scope;
         if(newScope)report(DisplayReceipt::Admitted,scope);
         if(!posted_&&!paintFailed_&&(scope[0] ? geometry_||scope!=shownPower_||changesPaint(frame)||(drag_.contact()&&dragPower_!=scope)
@@ -587,16 +655,25 @@ public:
         if(window_&&shownPower_!=power_)retireShownFrame();
         if(drag_.contact()&&(dragPower_!=power_||dragPermit_.cancelled()))cancelContact();
         const bool refreshStack=std::exchange(stackQueued_,false),raiseStack=std::exchange(stackRaise_,false);
-        const bool monitorPlaced=std::exchange(stackMonitorPlaced_,false);
-        const auto appearance=appearance_==Appearance::Follow?automatic:appearance_;
+        const auto stackMonitor=std::exchange(stackMonitor_,nullptr);
+        const auto retryMonitor=std::exchange(retryMonitor_,nullptr);
+        const auto repair=[&]{if(refreshStack||stackMonitor)repairStack(refreshStack,raiseStack,stackMonitor);};
+        const auto appearance=effectiveAppearance(automatic);
+        if(appearance!=accessoryAppearance_)accessories_={};
         const bool switched=appearance!=drawnAppearance_;
         if(switched){
             cancelContact();
             drawnAppearance_=appearance;art_=artworkFor(appearance);
             atlas_.reset();stream_.reset();geometry_=true;paintFailed_=false;
         }
-        if(paintFailed_)return;
-        if(!geometry_&&!changesPaint(latest_)){if(refreshStack)repairStack(raiseStack,monitorPlaced);return;}
+        if(paintFailed_){
+            // A queued monitor placement may have been hidden or covered before dispatch.
+            if(!retryMonitor||!needsDesktopRecovery()||!monitorInFront(retryMonitor,GetForegroundWindow()))return;
+            desktopRetryUsed_=true;paintFailed_=false;geometry_=true;
+            report(DisplayReceipt::DesktopRetry,power_);
+        }
+        const bool accessoryChanged=accessories_!=shownAccessories_;
+        if(!geometry_&&!accessoryChanged&&!changesPaint(latest_)){repair();return;}
         const auto frame=latest_;
         if(geometry_){
             resetPaintCache();
@@ -610,11 +687,14 @@ public:
         constexpr std::uint16_t stickButtons=(1u<<LS)|(1u<<RS);
         const auto pressed=artworkButtons(frame.pressed),changed=std::uint16_t(pressed^artworkButtons(shown_.pressed));
         const bool guide=artworkGuide(frame.guide);
-        if(!geometry_&&!changed&&guide==artworkGuide(shown_.guide)&&oemSlots_==oldSlots&&frame.sticks==shown_.sticks){
-            shown_=frame;if(refreshStack)repairStack(raiseStack,monitorPlaced);return;
+        if(!geometry_&&!accessoryChanged&&!changed&&guide==artworkGuide(shown_.guide)&&oemSlots_==oldSlots&&frame.sticks==shown_.sticks){
+            shown_=frame;repair();return;
         }
-        const DigitalKey key{std::uint16_t(pressed&~stickButtons),guide,oemSlots_};
-        compose(frame,key,!pressed&&!guide&&!oemSlots_&&frame.sticks==std::array<int,4>{});
+        const auto special=drawnAppearance_==Appearance::SteamDeck?1u<<5:drawnAppearance_==Appearance::Ps5?1u<<7:0u;
+        const DigitalKey key{std::uint16_t(pressed&~stickButtons),guide||bool(accessories_.keys&1),
+            std::uint8_t(oemSlots_|((accessories_.keys&2)?special:0u)),
+            std::uint8_t((accessories_.pads[0].click?1:0)|(accessories_.pads[1].click?2:0))};
+        compose(frame,key,!pressed&&!guide&&!oemSlots_&&accessories_==Accessories{}&&frame.sticks==std::array<int,4>{});
         const auto scope=power_;
         if(!current_(scope)){revoke();return;}
         const auto display=window_;
@@ -650,11 +730,14 @@ public:
             if(!current_(scope)){revoke();return;}
         }
         const bool first=shownPower_!=scope;
-        shown_=frame;shownPower_=power_;geometry_=false;
+        // The game may have raised itself during the show or drag HWND setup.
+        // A covered first frame must use the same monitor-backed recovery as a late raise.
+        if(first&&useDesktopStack_&&!confirmDesktopPlacement(display))return;
+        shown_=frame;shownAccessories_=accessories_;shownPower_=power_;geometry_=false;
         if(first)report(DisplayReceipt::FirstFrame,scope);
         if(useDesktopStack_){
             if(!watchTried_){watchTried_=true;displayWatch_.start(this,displayEvent);}
-            if(refreshStack)repairStack(raiseStack,monitorPlaced);
+            repair();
         }
     }
 };

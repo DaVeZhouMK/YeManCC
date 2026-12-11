@@ -16,7 +16,8 @@ import { ensurePcieLinkSavings, pcieWriteAdmission, type PcieWriteAdmission } fr
 import { fs, shell, registry, proc, rtss, tdpDaemon, powerLifecycle, systemHibernate, type RunResult, type RtssReloadResult, type HibernateState, type PowerLifecycleState } from './api';
 import { invoke, on, isNativeRuntime } from './ipc';
 import { NATIVE_DEFAULT_SHORTCUTS, readControllerShortcutRules } from './controllerShortcutRules';
-import { readRtssSharedFlags, RTSS_OSD_VISIBLE, rtssIniValue, setRtssIniValue } from './rtssOverlay';
+import { inspectRtssSharedFlags, readRtssSharedFlags, RTSS_OSD_VISIBLE, rtssIniValue, setRtssIniValue } from './rtssOverlay';
+import { beginRtssOsdEnable } from './rtssOsdIntent';
 import { getSettingsGeneration, assertSettingsGeneration, getSettingsRecoveryState, readSettingsSection, saveSettingsSection, setSettingsDirectory, updateSettings, loadSettings, cachedSleepPowerPlanOptimizationEnabled } from './settingsRepository';
 import { captureBootPreferenceWrite, assertBootPreferenceOwner, type BootPreferenceContext, type BootPreferenceWrite } from './bootModeGlobalPreferences';
 import { runTdpHardwareWrite, reconcileTdpPowerReady, reconcileTdpCapabilityReady, getTdpCapabilityState, resetTdpCapabilityState } from './tdpCircuitBreaker';
@@ -942,8 +943,8 @@ export async function withFirstTaskPower(signal: AbortSignal, run: (power: TaskP
 }
 
 // Enumerate only the owned folder, then admit each deletion separately.
-export async function deleteAllYemanTasks(): Promise<number> {
-  const power = bindScheduledTaskPower(captureTaskBatchPower());
+export async function deleteAllYemanTasks(submitted = captureTaskBatchPower()): Promise<number> {
+  const power = bindScheduledTaskPower(submitted);
   power.check();
   const generation = getSettingsGeneration();
   const taskPathPrefix = `\\${TASK_FOLDER}\\`;
@@ -1005,8 +1006,8 @@ export async function deleteAllYemanTasks(): Promise<number> {
 }
 
 // 只有当前 TASKS 中明确保留的 XML 才允许批量恢复；旧 AC/DC TDP/锁帧 XML 不再恢复。
-export async function restoreAllYemanTasks(): Promise<{ imported: number; failed: string[] }> {
-  const power = bindScheduledTaskPower(captureTaskBatchPower());
+export async function restoreAllYemanTasks(submitted = captureTaskBatchPower()): Promise<{ imported: number; failed: string[] }> {
+  const power = bindScheduledTaskPower(submitted);
   power.check();
   const generation = getSettingsGeneration();
   const entries = await fs.readDir(PC_DIR);
@@ -1242,17 +1243,24 @@ function normalizeMsiControllerShieldState(raw: Partial<MsiControllerShieldState
     physicalControllerVerified: r.physicalControllerVerified === true,
   };
 }
-export async function msiControllerShieldGet(): Promise<MsiControllerShieldState> {
+export async function msiControllerShieldGet(expectedPublication?: number): Promise<MsiControllerShieldState> {
   try {
-    return normalizeMsiControllerShieldState(await invoke<Partial<MsiControllerShieldState>>('msiControllerShield.get', {}));
+    const power = bindScheduledTaskPower(captureTaskBatchPower(), expectedPublication);
+    power.check();
+    const result = await invoke<Partial<MsiControllerShieldState>>('msiControllerShield.get',
+      { powerScope: power.powerScope, powerPublicationRevision: power.publicationRevision });
+    power.check();
+    return normalizeMsiControllerShieldState(result);
   } catch (error) {
     return normalizeMsiControllerShieldState({ ok: false, supported: false, enabled: false, reason: error instanceof Error ? error.message : String(error) });
   }
 }
-export async function msiControllerShieldSet(enabled: boolean): Promise<MsiControllerShieldState> {
-  const power = captureTaskBatchPower(undefined, () => new Error('电源状态已变化，未确认微星手柄屏蔽设置'));
+export async function msiControllerShieldSet(enabled: boolean, expectedPublication?: number): Promise<MsiControllerShieldState> {
+  const power = bindScheduledTaskPower(captureTaskBatchPower(undefined,
+    () => new Error('电源状态已变化，未确认微星手柄屏蔽设置')), expectedPublication);
+  power.check();
   const receipt = await invoke<Partial<MsiControllerShieldState>>('msiControllerShield.set',
-    { enabled, powerScope: power.powerScope }, { timeoutMs: 5000 });
+    { enabled, powerScope: power.powerScope, powerPublicationRevision: power.publicationRevision }, { timeoutMs: 5000 });
   power.check();
   if (receipt?.ok === true) await power.confirm();
   // Never turn an absent rollback/readback value into a confirmed OFF.
@@ -2573,7 +2581,8 @@ function runSleepPowerCommand(args: string[], timeoutMs: number, submitted: Slee
 }
 // 重新激活"当前活动方案"（电源按钮等修改跟随当前方案生效，不强制切回 YEMAN）
 export async function reactivateCurrentScheme(options: SleepPowerWrite = {}, expectedScheme?: string,
-    isCurrent?: () => boolean, verifyButtonActions?: () => Promise<void>): Promise<void> {
+    isCurrent?: () => boolean, verifyButtonActions?: () => Promise<void>,
+    verifyBeforeRefresh?: () => Promise<void>): Promise<void> {
   const checkRequest = () => {
     if (isCurrent && !isCurrent()) throw new Error('电源方案刷新请求已失效');
   };
@@ -2589,8 +2598,13 @@ export async function reactivateCurrentScheme(options: SleepPowerWrite = {}, exp
     checkRequest();
     if (!active || active.toLowerCase() !== expected) throw new Error('活动电源方案已变更或未确认');
   };
-  if (verifyButtonActions) await verifyButtonActions();
+  // Probe the plan before checking its indexes/policy. An in-place edit can
+  // arrive during that probe without changing the GUID or power receipt.
   if (expected !== undefined) await confirmScheme();
+  if (verifyButtonActions) await verifyButtonActions();
+  if (verifyBeforeRefresh) await verifyBeforeRefresh();
+  // Those checks may themselves overlap a plan switch; never borrow its scope.
+  if (expected !== undefined && (verifyButtonActions || verifyBeforeRefresh)) await confirmScheme();
   // The caller can be superseded while the read-only scheme probe is pending.
   checkRequest();
   // SCHEME_CURRENT is resolved by Windows at execution time: never restore a
@@ -3471,18 +3485,31 @@ function rtssValidatedProcessIdentities(reply: unknown, names: readonly string[]
 function requireRtssReadCurrent(isCurrent?: () => boolean): void {
   if (isCurrent?.() === false) throw Error('RTSS_LIMIT_READ_RETIRED');
 }
-async function resolveRtssFromFiles(running: readonly RtssProcessIdentity[], isCurrent?: () => boolean): Promise<string | null> {
-  const images = running.map(({ path }) => path.replace(/\//g, '\\'));
+function rtssFilePath(dir: string, relative: string): string {
+  return `${dir.replace(/\//g, '\\').replace(/\\+$/, '')}\\${relative}`;
+}
+function rtssImageDirectory(image: string): string {
+  const separator = image.lastIndexOf('\\');
+  return image.slice(0, separator === 2 ? 3 : separator);
+}
+function probeRtssFile(path: string): Promise<boolean | undefined> {
+  return fs.stat(path, { allowMissing: true }).then(
+    result => result === null ? false : typeof result?.isFile === 'boolean' ? result.isFile : undefined,
+    () => undefined,
+  );
+}
 
-  const isFile = (path: string) => fs.stat(path).then(result => result?.isFile === true, () => false);
+async function resolveRtssFromFiles(running: readonly RtssProcessIdentity[], isCurrent?: () => boolean): Promise<string | null | undefined> {
+  const images = running.map(({ path }) => path.replace(/\//g, '\\'));
+  let incomplete = false;
   const find = async (candidates: readonly string[]) => {
     for (const image of candidates) {
       requireRtssReadCurrent(isCurrent);
       const separator = image.lastIndexOf('\\');
-      const dir = image.slice(0, separator === 2 ? 3 : separator);
-      const found = await Promise.all([isFile(image), isFile(`${image.slice(0, separator + 1)}RTSSHooks64.dll`)]);
+      const found = await Promise.all([probeRtssFile(image), probeRtssFile(`${image.slice(0, separator + 1)}RTSSHooks64.dll`)]);
       requireRtssReadCurrent(isCurrent);
-      if (found.every(Boolean)) return dir;
+      if (found.every(Boolean)) return rtssImageDirectory(image);
+      if (!found.includes(false)) incomplete = true;
     }
     return null;
   };
@@ -3490,11 +3517,14 @@ async function resolveRtssFromFiles(running: readonly RtssProcessIdentity[], isC
   if (active) return active;
 
   const roots = await Promise.all(['ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA'].map(name =>
-    invoke<string | null>('env.get', { name }).catch(() => null),
+    invoke<string | null>('env.get', { name }).catch(() => undefined),
   ));
   requireRtssReadCurrent(isCurrent);
-  if (roots.some(root => root !== null && (typeof root !== 'string' || !/^[A-Za-z]:[\\/]/.test(root)))) return null;
-  return find(roots.flatMap(root => root ? [`${root.replace(/\//g, '\\').replace(/\\+$/, '')}\\RivaTuner Statistics Server\\RTSS.exe`] : []));
+  const isValidRoot = (root: unknown): root is string => typeof root === 'string' && /^[A-Za-z]:[\\/]/.test(root);
+  const validRoots = roots.filter(isValidRoot);
+  const found = await find(validRoots.map(root => `${root.replace(/\//g, '\\').replace(/\\+$/, '')}\\RivaTuner Statistics Server\\RTSS.exe`));
+  // Failed directory or attribute reads are not proof of absence.
+  return found ?? (incomplete || roots.some(root => root !== null && !isValidRoot(root)) ? undefined : null);
 }
 async function resolveRtssDir(ownerCurrent?: () => boolean): Promise<string> {
   requireRtssReadCurrent(ownerCurrent);
@@ -3503,11 +3533,12 @@ async function resolveRtssDir(ownerCurrent?: () => boolean): Promise<string> {
   const isCurrent = () => permit.current() && (!ownerCurrent || ownerCurrent());
   requireRtssReadCurrent(isCurrent);
   const cached = rtssDirCache;
-  if (cached && await fs.exists(`${cached}\\RTSS.exe`).catch(() => false)) {
-    requireRtssReadCurrent(isCurrent);
-    return cached;
-  }
+  const probeCached = (dir: string) => Promise.all([
+    probeRtssFile(rtssFilePath(dir, 'RTSS.exe')), probeRtssFile(rtssFilePath(dir, 'RTSSHooks64.dll')),
+  ]);
+  const cachedFiles = cached ? await probeCached(cached) : [];
   requireRtssReadCurrent(isCurrent);
+  if (cached && cachedFiles.every(file => file === true)) return cached;
   let running: RtssProcessIdentity[] | null = null;
   try { running = rtssValidatedProcessIdentities(await proc.identities(['RTSS']), ['RTSS']); }
   catch { /* Native identity unknown; file/registry discovery remains available. */ }
@@ -3519,7 +3550,33 @@ async function resolveRtssDir(ownerCurrent?: () => boolean): Promise<string> {
   requireRtssReadCurrent(isCurrent);
   const d = discovery?.known === true && typeof discovery.directory === 'string' && /^[A-Za-z]:\\/.test(discovery.directory) ? discovery.directory : '';
   if (d) { rtssDirCache = d; return d; }
-  if (running === null || discovery?.known !== true || discovery.directory !== '') throw new Error('RTSS 运行路径状态待确认，请稍后重试');
+  if (running === null || running.length !== 0 || discovery?.known !== true || discovery.directory !== '') throw new Error('RTSS 运行路径状态待确认，请稍后重试');
+  // Registry discovery can outlast the original probe of a stopped install.
+  const lateInstall = await resolveRtssFromFiles([], isCurrent);
+  requireRtssReadCurrent(isCurrent);
+  if (lateInstall) { rtssDirCache = lateInstall; return lateInstall; }
+  // A previously validated portable path can become readable while discovery runs.
+  if (cached) {
+    const lateCachedFiles = await probeCached(cached);
+    requireRtssReadCurrent(isCurrent);
+    if (lateCachedFiles.every(file => file === true)) { rtssDirCache = cached; return cached; }
+    if (cachedFiles.includes(undefined) || lateCachedFiles.includes(undefined)) throw new Error('RTSS 运行路径状态待确认，请稍后重试');
+  }
+  // Uncertain candidates prevent an absence verdict, not a verified fallback.
+  if (fromFiles === undefined || lateInstall === undefined) throw new Error('RTSS 运行路径状态待确认，请稍后重试');
+  // The empty process list may predate the file and registry searches.
+  const latest = rtssValidatedProcessIdentities(await proc.identities(['RTSS']).catch(() => null), ['RTSS']);
+  requireRtssReadCurrent(isCurrent);
+  if (latest?.length === 1) {
+    const image = latest[0].path.replace(/\//g, '\\');
+    if (/^[A-Za-z]:\\/.test(image)) {
+      const dir = rtssImageDirectory(image);
+      const files = await probeCached(dir);
+      requireRtssReadCurrent(isCurrent);
+      if (files.every(file => file === true)) { rtssDirCache = dir; return dir; }
+    }
+  }
+  if (latest?.length !== 0) throw new Error('RTSS 运行路径状态待确认，请稍后重试');
   throw new RtssNotInstalledError('未找到 RTSS.exe，请先安装 RivaTuner Statistics Server');
 }
 
@@ -3572,15 +3629,46 @@ export async function readRtssLimit(ownerCurrent?: () => boolean): Promise<numbe
   const isCurrent = () => permit.current() && (!ownerCurrent || ownerCurrent());
   const dir = await resolveRtssDir(isCurrent);
   requireRtssReadCurrent(isCurrent);
-  const global = `${dir}\\Profiles\\Global`;
-  const exists = await fs.exists(global);
+  const global = rtssFilePath(dir, 'Profiles\\Global');
+  const attributes = await fs.stat(global, { allowMissing: true }).catch(() => undefined);
   requireRtssReadCurrent(isCurrent);
-  if (!exists) return 0;
+  if (attributes === null) return -1;
+  if (attributes?.isFile !== true) throw new Error('RTSS Global 配置状态待确认');
   const txt = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
   requireRtssReadCurrent(isCurrent);
-  const limit = rtssIniValue(txt,'Framerate','Limit');
-  const denominator = rtssIniValue(txt,'Framerate','LimitDenominator');
-  return limit && /^\d+$/.test(limit) && (!denominator || denominator === '1') ? Number(limit) : -1;
+  return parseRtssLimit(txt);
+}
+const RTSS_MAX_CONFIG_LIMIT = 0x7fffffff;
+function hasAmbiguousRtssSections(text: string, section: 'framerate' | 'osd' | 'settings'): boolean {
+  let found = false;
+  let active = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line.startsWith('[')) continue;
+    const close = line.indexOf(']');
+    const name = line.slice(1, close < 0 ? undefined : close).toLowerCase();
+    const canonicalBoundary = close === line.length - 1 && name.trim() !== '';
+    // A malformed following header can make unrelated keys look section-local.
+    if (active && !canonicalBoundary) return true;
+    active = canonicalBoundary && name === section;
+    if (name.trim() !== section) continue;
+    // Do not append or confirm a canonical section beside a noncanonical header.
+    if (found || !active) return true;
+    found = true;
+  }
+  return false;
+}
+function parseRtssLimit(txt: string): number {
+  if (hasAmbiguousRtssSections(txt, 'framerate')) return -1;
+  const limit = rtssIniValue(txt,'Framerate','Limit',true);
+  const denominator = rtssIniValue(txt,'Framerate','LimitDenominator',true);
+  if (!limit || !/^\d+$/.test(limit) || (denominator !== null && denominator !== '1')) return -1;
+  // Strip leading zeros before numeric conversion so a bounded but huge INI value
+  // cannot create an unnecessarily large numeric parse.
+  const normalized = limit.replace(/^0+/, '') || '0';
+  if (normalized.length > 10) return -1;
+  const value = Number(normalized);
+  return value <= RTSS_MAX_CONFIG_LIMIT ? value : -1;
 }
 let rtssConfigWriteQueue: Promise<void> = Promise.resolve();
 let rtssExclusionVerifiedDir: string | undefined;
@@ -3609,11 +3697,13 @@ async function requireRtssOutputCurrent(current:RtssOutputCurrent):Promise<void>
   if(!await current())throw Error('RTSS_OUTPUT_REQUEST_EXPIRED');
 }
 
-async function reloadRtssProfiles(dir: string,current:RtssOutputCurrent|undefined,powerScope:SharedPowerWriteScope,powerPublicationRevision:number, frameLimit?:{requireRunning:boolean}): Promise<void> {
+async function reloadRtssProfiles(dir: string,current:RtssOutputCurrent|undefined,powerScope:SharedPowerWriteScope,powerPublicationRevision:number, frameLimit?:{requireRunning:boolean;requestedFps:number}): Promise<void> {
   if(current)await requireRtssOutputCurrent(current);
-  const result = await rtss.reloadProfiles(`${dir}\\RTSSHooks64.dll`,{...rtssOutputOptions(current),powerScope,powerPublicationRevision,refreshFrameLimitUi:!!frameLimit,requireFrameLimitUi:frameLimit?.requireRunning});
+  // Even an OSD reload can dispatch a different limiter value from Global.
+  rtssFrameReceipt=undefined;
+  const result = await rtss.reloadProfiles(rtssFilePath(dir, 'RTSSHooks64.dll'),{...rtssOutputOptions(current),powerScope,powerPublicationRevision,refreshFrameLimitUi:!!frameLimit,requireFrameLimitUi:frameLimit?.requireRunning,requestedFrameLimitFps:frameLimit?.requestedFps});
   if(current)await requireRtssOutputCurrent(current);
-  if (!result?.ok) {
+  if (!result?.ok || (frameLimit?.requireRunning && result.profileDispatchCompleted !== true)) {
     const detail = result?.error || (result?.win32Error ? `Win32 ${result.win32Error}` : '未知错误');
     throw new Error(`RTSS 配置重载失败：${detail}`);
   }
@@ -3632,7 +3722,7 @@ async function prepareRtssInjectionBlacklist(dir: string, current: RtssOverlayCu
   // Read back both warm profiles; cached verification is not a lifetime grant.
   if (rtssExclusionVerifiedDir === dir) {
     const files = await Promise.all(RTSS_EXCLUSION_PROFILES.map(name =>
-      fs.readTextFile(join(dir, 'Profiles', name), 64 << 10, { textEncoding: 'windows-config' }).catch(() => null)));
+      fs.readTextFile(rtssFilePath(dir, `Profiles\\${name}`), 64 << 10, { textEncoding: 'windows-config' }).catch(() => null)));
     if (files.every(hasCanonicalRtssExclusion)) { await requireRtssOutputCurrent(current); return; }
   }
   await requireRtssOutputCurrent(current);
@@ -3647,22 +3737,24 @@ async function prepareRtssInjectionBlacklist(dir: string, current: RtssOverlayCu
   rtssExclusionVerifiedDir = dir;
 }
 
-async function rtssExclusionHost(dir: string, expected?:{pid:number;processCreated:string}): Promise<string | undefined> {
+async function rtssExclusionHost(dir: string): Promise<string | undefined> {
   const rows = rtssValidatedProcessIdentities(await proc.identities(['RTSS']).catch(() => null), ['RTSS']);
-  const image = join(dir, 'RTSS.exe').toLowerCase();
+  const image = rtssFilePath(dir, 'RTSS.exe').toLowerCase();
   const hosts = rows?.filter(row => row.path.replace(/\//g, '\\').toLowerCase() === image);
-  if (hosts?.length === 1 && (!expected || (hosts[0].pid===expected.pid && hosts[0].processCreated===expected.processCreated))) {
+  if (hosts?.length === 1) {
     const [host] = hosts;
     return `${image}:${host.pid}:${host.processCreated}`;
   }
 }
 
-async function ensureRtssExclusions(dir: string, running: boolean, current: RtssOverlayCurrent): Promise<void> {
+async function ensureRtssExclusions(dir: string, running: boolean, current: RtssOverlayCurrent, expectedHost?: string): Promise<void> {
   const {powerScope,powerPublicationRevision} = rtssOverlayOptions(current);
+  if (expectedHost && await observeRtssFrameHost(dir) !== expectedHost) throw Error('RTSS_START_HOST_UNCONFIRMED');
   await prepareRtssInjectionBlacklist(dir,current);
   if (!running) { rtssExclusionAppliedHost = undefined; return; }
-  const host = await rtssExclusionHost(dir);
+  const host = expectedHost ? await observeRtssFrameHost(dir) : await rtssExclusionHost(dir);
   await requireRtssOutputCurrent(current);
+  if (expectedHost && host !== expectedHost) throw Error('RTSS_START_HOST_UNCONFIRMED');
   if (!host || host !== rtssExclusionAppliedHost) {
     await reloadRtssProfiles(dir,current,powerScope,powerPublicationRevision);
     rtssExclusionAppliedHost = host;
@@ -3679,67 +3771,233 @@ export function captureRtssLimitPower() {
     const live=getSharedPowerLifecycle();
     return live?.known===true&&!live.scopeReadbackPending&&live.publicationRevision===powerPublicationRevision&&sharedPowerOperationKey(live)===key;
   };
-  return {powerScope,powerPublicationRevision,current};
+  return {powerScope,powerPublicationRevision,current,operationKey:key};
 }
+type RtssLimitResult = 'confirmed' | 'offline' | 'unconfirmed';
+let rtssFrameReceipt: { host: string; fps: number; operationKey: string } | undefined;
+
+// One observation for the queued operation, not a background process watcher.
+// An unreadable or differently installed host is not evidence of absence.
+async function observeRtssFrameHost(dir: string, expected?:{pid:number;processCreated:string}): Promise<string | null | undefined> {
+  const rows = rtssValidatedProcessIdentities(await proc.identities(['RTSS']).catch(() => null), ['RTSS']);
+  if (!rows) return undefined;
+  if (!rows.length) return null;
+  const image = rtssFilePath(dir, 'RTSS.exe').toLowerCase();
+  const row = rows[0];
+  if (rows.length !== 1 || row.path.replace(/\//g, '\\').toLowerCase() !== image) return undefined;
+  if (expected && (row.pid !== expected.pid || row.processCreated !== expected.processCreated)) return undefined;
+  return `${image}:${row.pid}:${row.processCreated}`;
+}
+
 export function setRtssLimit(fps: number, callerCurrent: () => boolean = () => true, retired?: Promise<undefined>, submittedScope?: SharedPowerWriteScope, reuseMatchingLimit = false, submittedRevision?:number, requireRunning = false): Promise<boolean> {
+  return queueRtssFrameLimit(fps, callerCurrent, retired, submittedScope, reuseMatchingLimit, submittedRevision, requireRunning)
+    .then(result => result === 'confirmed');
+}
+
+// Runtime reconciliation may reuse only a receipt from this exact still-live
+// host, never a matching disk value by itself. Explicit edits and wake resend.
+export function reconcileRtssFrameLimit(fps: number, current: () => boolean, retired: Promise<undefined>,
+    scope: SharedPowerWriteScope, publication: number, forceDispatch: boolean): Promise<RtssLimitResult> {
+  return queueRtssFrameLimit(fps, current, retired, scope, true, publication, true, {forceDispatch});
+}
+
+function queueRtssFrameLimit(fps: number | ((text: string) => { value: number; unchanged: boolean } | null), callerCurrent: () => boolean, retired: Promise<undefined> | undefined,
+    submittedScope: SharedPowerWriteScope | undefined, reuseMatchingLimit: boolean, submittedRevision: number | undefined,
+    requireRunning: boolean, reconcile?: { forceDispatch: boolean }): Promise<RtssLimitResult> {
+  // Zero is an explicit uncapped request, never a fallback for malformed input.
+  const absolute = typeof fps === 'number' ? Math.round(fps) : undefined;
+  if (typeof fps === 'number' && (absolute === undefined || !Number.isFinite(fps) ||
+      fps < 0 || (fps > 0 && absolute === 0) || absolute > RTSS_MAX_CONFIG_LIMIT)) return Promise.resolve('unconfirmed');
   const origin=captureRtssLimitPower();
-  if(!origin||(submittedScope===undefined)!==(submittedRevision===undefined))return Promise.resolve(false);
+  if(!origin||(submittedScope===undefined)!==(submittedRevision===undefined))return Promise.resolve('unconfirmed');
   const powerScope:SharedPowerWriteScope=submittedScope?[...submittedScope]:origin.powerScope;
   const powerPublicationRevision=submittedRevision??origin.powerPublicationRevision;
-  if(powerPublicationRevision!==origin.powerPublicationRevision||!powerScope.every((key,index)=>key===origin.powerScope[index]))return Promise.resolve(false);
+  if(powerPublicationRevision!==origin.powerPublicationRevision||!powerScope.every((key,index)=>key===origin.powerScope[index]))return Promise.resolve('unconfirmed');
   const isCurrent=()=>callerCurrent()&&origin.current();
-  if(!isCurrent())return Promise.resolve(false);
-  const run = rtssConfigWriteQueue.then(async () => {
-    if (!isCurrent()) return false;
+  if(!isCurrent())return Promise.resolve('unconfirmed');
+  const run = rtssConfigWriteQueue.then(async (): Promise<RtssLimitResult> => {
+    if (!isCurrent()) return 'unconfirmed';
+    const read = <T>(work:Promise<T>) => (retired ? Promise.race([work, retired]) : work).catch(error => {
+      // A failed current observation cannot carry an old receipt forward.
+      // Observe errors after the race so a retired read cannot clear a newer receipt.
+      if (isCurrent()) rtssFrameReceipt=undefined;
+      else if (reconcile) return undefined;
+      throw error;
+    });
     // Retire only read-only preparation; a submitted write keeps the queue until it settles.
     const prepare = async () => {
       const dir = await resolveRtssDir(isCurrent);
       if (!isCurrent()) return;
-      const global = `${dir}\\Profiles\\Global`;
-      const exists = await fs.exists(global);
+      const global = rtssFilePath(dir, 'Profiles\\Global');
+      const probeGlobal = () => fs.stat(global, { allowMissing: true }).catch(() => undefined);
+      const attributes = await probeGlobal();
       if (!isCurrent()) return;
-      if (!exists) throw new Error('RTSS Global 配置不存在');
+      if (attributes === null) {
+        rtssFrameReceipt=undefined;
+        // A stopped first-run install may not have created its profile yet.
+        if (reconcile) {
+          const host = await observeRtssFrameHost(dir);
+          if (!isCurrent()) return;
+          if (host === null) {
+            const rechecked = await probeGlobal();
+            if (!isCurrent() || rechecked !== null) return;
+            const afterCheck = await observeRtssFrameHost(dir);
+            if (!isCurrent() || afterCheck !== null) return;
+            // The last host query can outlast the earlier missing-file observation.
+            const finalAttributes = await probeGlobal();
+            if (!isCurrent() || finalAttributes !== null) return;
+            // The file check itself can span an RTSS startup.
+            const finalHost = await observeRtssFrameHost(dir);
+            if (!isCurrent() || finalHost !== null) return;
+            return null;
+          }
+        }
+        throw new Error('RTSS Global 配置不存在');
+      }
+      if (attributes?.isFile !== true) throw new Error('RTSS Global 配置状态待确认');
       return { dir, global, txt: await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' }) };
     };
     const reading = prepare();
-    const prepared = await (retired ? Promise.race([reading, retired]) : reading).catch(error => {
+    const prepared = await read(reading).catch(error => {
+      if (reconcile && error instanceof RtssNotInstalledError) return null;
       if (isCurrent()) throw error;
     });
-    if (!prepared || !isCurrent()) return false;
+    if (!isCurrent() || prepared === undefined) return 'unconfirmed';
+    if (prepared === null) { rtssFrameReceipt=undefined; return 'offline'; }
     const { dir, global, txt } = prepared;
-    // Invalid limits map to 0 (uncapped), as with the previous writer.
-    const v = Number.isFinite(fps) ? Math.max(0, Math.round(fps)) : 0;
+    if (hasAmbiguousRtssSections(txt, 'framerate')) {
+      rtssFrameReceipt=undefined;
+      return 'unconfirmed';
+    }
+    const requested = typeof fps === 'number' ? { value: absolute!, unchanged: false } : fps(txt);
+    if (!requested) {
+      // An unsupported saved cap breaks continuity with the last dispatch.
+      rtssFrameReceipt=undefined;
+      return 'unconfirmed';
+    }
+    if (requested.unchanged) {
+      // A no-op still observes the saved cap; a different one retires the receipt.
+      if (rtssFrameReceipt && rtssFrameReceipt.fps !== requested.value) rtssFrameReceipt=undefined;
+      return 'confirmed';
+    }
+    const v = requested.value;
     const matches = (text:string) => {
-      const denominator = rtssIniValue(text,'Framerate','LimitDenominator');
-      return rtssIniValue(text,'Framerate','Limit') === String(v) && (denominator === null || denominator === '1');
+      if (hasAmbiguousRtssSections(text, 'framerate')) return false;
+      const denominator = rtssIniValue(text,'Framerate','LimitDenominator',true);
+      return rtssIniValue(text,'Framerate','Limit',true) === String(v) && (denominator === null || denominator === '1');
+    };
+    const readMatchingLimit = async () => {
+      const saved = await read(fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' }));
+      return isCurrent() && saved !== undefined && matches(saved);
+    };
+    const confirmHostAndLimit = async (host: string) => {
+      const observed = await read(observeRtssFrameHost(dir));
+      if (!isCurrent() || observed !== host) return false;
+      // Sample disk after the host query so a slow identity reply cannot
+      // confirm a cap changed while that query was pending.
+      if (!await readMatchingLimit() || !isCurrent()) return false;
+      // A matching file does not establish that the same host survived the read.
+      const afterRead = await read(observeRtssFrameHost(dir));
+      if (!isCurrent() || afterRead !== host) return false;
+      // The last host query may also span a Global change. These are separate
+      // observations, not an atomic host/file snapshot.
+      if (!await readMatchingLimit() || !isCurrent()) return false;
+      // The final file read may outlast the host that owns the receipt.
+      const finalHost = await read(observeRtssFrameHost(dir));
+      return isCurrent() && finalHost === host;
     };
     let updated = setRtssIniValue(txt,'Framerate','Limit',String(v));
-    const denominator = rtssIniValue(txt,'Framerate','LimitDenominator');
+    const denominator = rtssIniValue(txt,'Framerate','LimitDenominator',true);
     if(denominator!==null&&denominator!=='1') updated=setRtssIniValue(updated,'Framerate','LimitDenominator','1');
     // Exclusion maintenance belongs to RTSS start and OSD enable. A Global
     // limiter edit has no authority to repair unrelated per-game profiles.
     // Configuration and dispatch are separate. A matching saved limit only
     // skips the write, not an explicitly requested SDK reload.
-    if (!reuseMatchingLimit || !matches(txt) || updated !== txt.replace(/\r?\n/g,'\r\n')) {
-      await fs.writeTextFileAtomic(global, updated, undefined, {expectedContent:txt,powerScope,powerPublicationRevision});
-    } else {
+    const needsWrite = !reuseMatchingLimit || !matches(txt) || updated !== txt.replace(/\r?\n/g,'\r\n');
+    if (!needsWrite) {
       // There is no compare-and-swap if no write was needed. In particular,
       // don't dispatch a different cap if another writer changed Global.
-      const fresh = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
-      if (!isCurrent()) return false;
-      if (!matches(fresh) || setRtssIniValue(fresh,'Framerate','Limit',String(v)) !== fresh.replace(/\r?\n/g,'\r\n'))
+      const fresh = await read(fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' }));
+      if (!isCurrent() || fresh === undefined) return 'unconfirmed';
+      if (!matches(fresh) || setRtssIniValue(fresh,'Framerate','Limit',String(v)) !== fresh.replace(/\r?\n/g,'\r\n')) {
+        rtssFrameReceipt=undefined;
         throw Error('RTSS Global 锁帧值已变化，未下发旧请求。');
+      }
     }
-    if (!isCurrent()) return false;
+    // Check the host after the matching-path read so a cached receipt cannot
+    // survive a replacement during that read. A write still requires this check first.
+    let host: string | null = null;
+    if (requireRunning) {
+      const observed = await read(observeRtssFrameHost(dir));
+      if (!isCurrent()) return 'unconfirmed';
+      if (observed === undefined) {
+        // Rediscover on the next admitted request if the selected installation
+        // no longer identifies the sole RTSS host.
+        if (rtssDirCache===dir) rtssDirCache=null;
+        rtssFrameReceipt=undefined;
+        return 'unconfirmed';
+      }
+      host=observed;
+    }
+    if (needsWrite) {
+      rtssFrameReceipt=undefined;
+      try {
+        await fs.writeTextFileAtomic(global, updated, undefined, {expectedContent:txt,powerScope,powerPublicationRevision,requireExactPowerPublication:true});
+      } catch (error) {
+        if (reconcile && !isCurrent()) return 'unconfirmed';
+        throw error;
+      }
+    }
+    if (!isCurrent()) return 'unconfirmed';
+    if (host) {
+      // Both a write acknowledgement and the initial host lookup can outlast
+      // the disk value used for this decision. Recheck before reuse or reload.
+      const confirmed = await confirmHostAndLimit(host);
+      if (!isCurrent()) return 'unconfirmed';
+      if (!confirmed) {
+        rtssFrameReceipt=undefined;
+        return 'unconfirmed';
+      }
+    }
     // Writing Global is useful offline, but the void SDK calls cannot acknowledge
     // a live dispatch without RTSS. This check does not start RTSS or depend on OSD.
-    if (requireRunning && (!await rtssRunning() || !isCurrent())) return false;
+    if (requireRunning && host===null) {
+      rtssFrameReceipt=undefined;
+      if (needsWrite) {
+        const observed = await read(observeRtssFrameHost(dir));
+        if (!isCurrent() || observed !== null) return 'unconfirmed';
+      }
+      // Even a matching profile can change while the host query is pending.
+      if (!await readMatchingLimit() || !isCurrent()) return 'unconfirmed';
+      // A host can start during the write or the final read, even on a disk match.
+      const observed = await read(observeRtssFrameHost(dir));
+      if (!isCurrent() || observed !== null) return 'unconfirmed';
+      // The absent-host reply can arrive after the profile changes again.
+      if (!await readMatchingLimit() || !isCurrent()) return 'unconfirmed';
+      // A host that starts during this file read needs its own reconciliation.
+      const finalHost = await read(observeRtssFrameHost(dir));
+      return isCurrent() && finalHost === null ? 'offline' : 'unconfirmed';
+    }
+    if (!host && needsWrite && (!await readMatchingLimit() || !isCurrent())) return 'unconfirmed';
+    // A surviving RTSS process can span a suspend or a revoked power admission.
+    if (reconcile && !reconcile.forceDispatch && !needsWrite && rtssFrameReceipt?.host===host &&
+        rtssFrameReceipt.fps===v && rtssFrameReceipt.operationKey===origin.operationKey)
+      return 'confirmed';
     // Preserve the 045 dispatch, then notify the RTSS window separately.
     // No SaveProfile, OSD or template operation belongs in this path.
-    await reloadRtssProfiles(dir,undefined,powerScope,powerPublicationRevision,{requireRunning});
-    // The helper acknowledged this dispatch even if the caller retired
-    // just after it completed. The caller still checks its own ownership.
-    return true;
+    try {
+      await reloadRtssProfiles(dir,undefined,powerScope,powerPublicationRevision,{requireRunning,requestedFps:v});
+    } catch (error) {
+      if (reconcile && !isCurrent()) return 'unconfirmed';
+      throw error;
+    }
+    if (!isCurrent()) return 'unconfirmed';
+    // Legacy file/SDK contract: verify disk even without a live host receipt.
+    if (!host) return await readMatchingLimit() && isCurrent() ? 'confirmed' : 'unconfirmed';
+    const confirmed = await confirmHostAndLimit(host);
+    if (!isCurrent() || !confirmed) return 'unconfirmed';
+    rtssFrameReceipt={host,fps:v,operationKey:origin.operationKey};
+    return 'confirmed';
   });
   rtssConfigWriteQueue = run.then(() => {}, () => {});
   return run;
@@ -3750,20 +4008,25 @@ export function setRtssLimit(fps: number, callerCurrent: () => boolean = () => t
 // 其余在 FPS_MIN~MAX 间步进。原实现无法从 0 调起、也无法从 FPS_MIN 回到不锁帧
 // （2026-08-05 修复）。
 export async function adjustRtssLimit(delta: number): Promise<number | null> {
-  const submitted=captureRtssLimitPower();
-  if(!submitted)return null;
-  const cur = await readRtssLimit();
-  let next: number;
-  if (cur === 0) {
-    next = delta > 0 ? FPS_MIN : 0; // 不锁帧：仅正向可调起
-  } else if (cur === FPS_MIN) {
-    next = delta < 0 ? 0 : Math.min(FPS_MAX_DEFAULT, cur + delta); // 负向解锁回 0
-  } else {
-    next = Math.max(FPS_MIN, Math.min(FPS_MAX_DEFAULT, cur + delta));
-  }
-  if (next === cur) return cur;
-  if(!await setRtssLimit(next,submitted.current,undefined,submitted.powerScope,false,submitted.powerPublicationRevision))return null;
-  return next;
+  if (!Number.isSafeInteger(delta)) return null;
+  let next: number | null = null;
+  // Derive the step from the same queued snapshot used for the atomic write.
+  const result = await queueRtssFrameLimit(text => {
+    const cur = parseRtssLimit(text);
+    if (!Number.isSafeInteger(cur) || cur < 0) return null;
+    // Stepping must not reverse direction for caps saved outside our UI range.
+    if (delta === 0 || (delta > 0 && cur >= FPS_MAX_DEFAULT) || (delta < 0 && cur > 0 && cur < FPS_MIN)) {
+      next = cur;
+    } else if (cur === 0) {
+      next = delta > 0 ? FPS_MIN : 0;
+    } else if (cur === FPS_MIN && delta < 0) {
+      next = 0;
+    } else {
+      next = Math.max(FPS_MIN, Math.min(FPS_MAX_DEFAULT, cur + delta));
+    }
+    return { value: next, unchanged: next === cur };
+  }, () => true, undefined, undefined, false, undefined, false);
+  return result === 'confirmed' ? next : null;
 }
 // RTSS OSD 缩放（HTA 无此功能；RTSS 用 Profiles\Global [OSD] 段的 ZoomRatio 整数控制，每步 ±1）。
 // RTSS 官方无百分比概念（Unwinder 确认），故派生 缩放% = ZoomRatio × 20（5→100%，步长即 20%）。
@@ -3777,57 +4040,101 @@ export async function readRtssZoom(): Promise<number> {
   const dir = await resolveRtssDir(isCurrent).catch(error => { if (error instanceof RtssNotInstalledError) return null; throw error; });
   requireRtssReadCurrent(isCurrent);
   if (dir === null) return 5;
-  const global = `${dir}\\Profiles\\Global`;
-  const exists = await fs.exists(global);
+  const global = rtssFilePath(dir, 'Profiles\\Global');
+  const attributes = await fs.stat(global, { allowMissing: true }).catch(() => undefined);
   requireRtssReadCurrent(isCurrent);
-  if (!exists) return 5;
+  if (attributes === null) return 5;
+  if (attributes?.isFile !== true) throw new Error('RTSS Global 配置状态待确认');
   const text = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
   requireRtssReadCurrent(isCurrent);
-  const raw = rtssIniValue(text, 'OSD', 'ZoomRatio');
+  if (hasAmbiguousRtssSections(text, 'osd')) throw new Error('RTSS Global OSD 段不明确');
+  const raw = rtssIniValue(text, 'OSD', 'ZoomRatio', true);
   return raw !== null && /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : 5;
 }
-async function writeRtssOsdProfile(dir: string, enabled: boolean | undefined, ratio: number | undefined, live: boolean,current:RtssOverlayCurrent): Promise<void> {
-  const global = `${dir}\\Profiles\\Global`;
+async function requireRtssOsdHost(dir: string, current: RtssOverlayCurrent, expectedHost?: string): Promise<string> {
+  const host = await observeRtssFrameHost(dir);
+  await requireRtssOutputCurrent(current);
+  if (expectedHost !== undefined && host !== expectedHost) throw new Error('RTSS 进程身份已变化，实时 OSD 配置未确认。');
+  if (!host) throw new Error('RTSS 进程身份待确认，未应用 OSD 配置。');
+  return host;
+}
+async function writeRtssOsdProfile(dir: string, enabled: boolean | undefined, ratio: number | undefined, live: boolean,current:RtssOverlayCurrent, expectedHost?: string): Promise<string | undefined> {
+  const global = rtssFilePath(dir, 'Profiles\\Global');
   const raw = Number(ratio);
   const zoom = Number.isFinite(raw) ? Math.max(RTSS_ZOOM_MIN, Math.min(RTSS_ZOOM_MAX, Math.round(raw))) : 5;
   const values: Array<[string, string]> = [];
   if (enabled !== undefined) values.push(['EnableOSD', enabled ? '1' : '0']);
   if (ratio !== undefined) values.push(['ZoomRatio', String(zoom)]);
   if(current)await requireRtssOutputCurrent(current);
-  const exists=await fs.exists(global);if(current)await requireRtssOutputCurrent(current);
-  if (!exists) throw new Error('RTSS Global 配置不存在');
+  const attributes = await fs.stat(global, { allowMissing: true }).catch(() => undefined);
+  if(current)await requireRtssOutputCurrent(current);
+  if (attributes === null) throw new Error('RTSS Global 配置不存在');
+  if (attributes?.isFile !== true) throw new Error('RTSS Global 配置状态待确认');
   const original = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
   if(current)await requireRtssOutputCurrent(current);
+  if (hasAmbiguousRtssSections(original, 'osd')) throw new Error('RTSS Global OSD 段不明确，未改写配置。');
   let updated = original;
   for (const [key, value] of values) {
-    if (rtssIniValue(updated, 'OSD', key) !== value) updated = setRtssIniValue(updated, 'OSD', key, value);
+    if (rtssIniValue(updated, 'OSD', key, true) !== value) updated = setRtssIniValue(updated, 'OSD', key, value);
   }
+  const host = live ? await requireRtssOsdHost(dir, current, expectedHost) : undefined;
   if (updated !== original) {
+    if (!live) {
+      const nowRunning = await rtssRunning();
+      await requireRtssOutputCurrent(current);
+      if (nowRunning) throw new Error('RTSS 已启动，未写入离线 Global 配置。');
+    }
     await fs.writeTextFileAtomic(global, updated, undefined, { expectedContent: original,...rtssOverlayOptions(current) });
     if(current)await requireRtssOutputCurrent(current);
   }
+  const requireSavedValues = async () => {
+    const persisted = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
+    if(current)await requireRtssOutputCurrent(current);
+    if (hasAmbiguousRtssSections(persisted, 'osd') || values.some(([key, value]) => rtssIniValue(persisted, 'OSD', key, true) !== value))
+      throw new Error('RTSS OSD 配置读回未确认；请检查配置是否被其他程序修改。');
+    if (host) await requireRtssOsdHost(dir, current, host);
+  };
   // A matching file may follow an earlier failed reload. Confirm the SDK
   // on every explicit apply, even when no durable write was needed.
   // Reload only after durable write succeeds. Never use SaveProfile here:
   // it would overwrite the selected disk values with stale in-memory state.
-  if (live) await reloadRtssProfiles(dir,current,current.power.powerScope,rtssPowerPublication(current.power));
-  const persisted = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
-  if(current)await requireRtssOutputCurrent(current);
-  if (values.some(([key, value]) => rtssIniValue(persisted, 'OSD', key) !== value))
-    throw new Error('RTSS OSD 配置读回未确认；请检查配置是否被其他程序修改。');
+  if (live) {
+    await requireSavedValues();
+    await reloadRtssProfiles(dir,current,current.power.powerScope,rtssPowerPublication(current.power));
+  }
+  await requireSavedValues();
+  return host;
 }
-export async function setRtssZoom(ratio: number, power = captureRtssOverlayPower()): Promise<void> {
+export async function setRtssZoom(ratio: number, power = captureRtssOverlayPower()): Promise<{mode: 'live' | 'saved'}> {
   const current = rtssOverlayCurrent(power);
-  const run = rtssConfigWriteQueue.then(async () => {
+  const run = rtssConfigWriteQueue.then(async (): Promise<{mode: 'live' | 'saved'}> => {
     await requireRtssOutputCurrent(current);
     const dir = await resolveRtssDir();
     // An offline appearance edit must never launch RTSS or call its live
     // profile helper. A running backend still requires reload and readback.
-    await writeRtssOsdProfile(dir, undefined, ratio, await rtssRunning(), current);
+    const host = await writeRtssOsdProfile(dir, undefined, ratio, await rtssRunning(), current);
     await current.power.confirm();
+    if (host) await requireRtssOsdHost(dir, current, host);
+    else {
+      const startedDuringSave = await rtssRunning();
+      await requireRtssOutputCurrent(current);
+      if (startedDuringSave) throw Error('RTSS 已在保存期间启动，缩放设置已保存，实时应用未确认。');
+    }
+    return {mode: host ? 'live' : 'saved'};
   });
-  rtssConfigWriteQueue = run.catch(() => {});
+  rtssConfigWriteQueue = run.then(() => {}, () => {});
   return run;
+}
+
+const rtssHostReadyListeners = new Set<() => void>();
+export function onRtssHostReady(listener: () => void): () => void {
+  rtssHostReadyListeners.add(listener);
+  return () => { rtssHostReadyListeners.delete(listener); };
+}
+function notifyRtssHostReady(): void {
+  for (const listener of [...rtssHostReadyListeners]) {
+    try { listener(); } catch { /* Observer failure does not change startup. */ }
+  }
 }
 
 export async function toggleRtss(on: boolean,current?:RtssOutputCurrent,requireNoGame = false,power=captureRtssOverlayPower()): Promise<void> {
@@ -3836,7 +4143,6 @@ export async function toggleRtss(on: boolean,current?:RtssOutputCurrent,requireN
   if (on) {
     const dir = await resolveRtssDir();
     if(current)await requireRtssOutputCurrent(current);
-    await prepareRtssOverlay(dir,overlayCurrent);
     const alreadyRunning = await rtssRunning();
     await requireRtssOutputCurrent(overlayCurrent);
     if (alreadyRunning) {
@@ -3844,10 +4150,17 @@ export async function toggleRtss(on: boolean,current?:RtssOutputCurrent,requireN
       // startup script. Wait for verification and dispatch instead.
       const run = rtssConfigWriteQueue.then(async () => {
         await requireRtssOutputCurrent(overlayCurrent);
-        await ensureRtssExclusions(dir,true,overlayCurrent);
-        if (!await rtssRunning()) throw Error('RTSS_START_REQUEST_FAILED');
+        const host = await observeRtssFrameHost(dir);
+        await requireRtssOutputCurrent(overlayCurrent);
+        if (!host) throw Error('RTSS_START_HOST_UNCONFIRMED');
+        await prepareRtssOverlay(dir,overlayCurrent);
+        await ensureRtssExclusions(dir,true,overlayCurrent,host);
         await overlayCurrent.power.confirm();
         await requireRtssOutputCurrent(overlayCurrent);
+        const confirmed = await observeRtssFrameHost(dir);
+        await requireRtssOutputCurrent(overlayCurrent);
+        if (confirmed !== host) throw Error('RTSS_START_HOST_UNCONFIRMED');
+        notifyRtssHostReady();
       });
       rtssConfigWriteQueue = run.catch(() => {});
       return run;
@@ -3855,6 +4168,7 @@ export async function toggleRtss(on: boolean,current?:RtssOutputCurrent,requireN
     // Do not spawn a PowerShell script which could independently launch RTSS
     // or reach the standalone reload helper after this request retires.
     const run = rtssConfigWriteQueue.then(async () => {
+      await prepareRtssOverlay(dir,overlayCurrent);
       await ensureRtssExclusions(dir,false,overlayCurrent);
       await requireRtssOutputCurrent(overlayCurrent);
       const launched=await rtss.start(dir,rtssOverlayOptions(overlayCurrent));
@@ -3863,8 +4177,9 @@ export async function toggleRtss(on: boolean,current?:RtssOutputCurrent,requireN
       await requireRtssOutputCurrent(overlayCurrent);
       const identity={pid:launched.pid,processCreated:launched.processCreated};
       if(launched.alreadyRunning){
-        if(!await rtssExclusionHost(dir,identity))throw Error('RTSS_START_HOST_UNCONFIRMED');
-        await ensureRtssExclusions(dir,true,overlayCurrent);
+        const host = await observeRtssFrameHost(dir,identity);
+        if(!host)throw Error('RTSS_START_HOST_UNCONFIRMED');
+        await ensureRtssExclusions(dir,true,overlayCurrent,host);
       }
       return identity;
     });
@@ -3872,16 +4187,16 @@ export async function toggleRtss(on: boolean,current?:RtssOutputCurrent,requireN
     const identity=await run;
     await requireRtssOutputCurrent(overlayCurrent);
     for (let i = 0; i < 80; i++) {
-      const running=await rtssExclusionHost(dir,identity);await requireRtssOutputCurrent(overlayCurrent);
+      const running=await observeRtssFrameHost(dir,identity);await requireRtssOutputCurrent(overlayCurrent);
       if (running) {
         await overlayCurrent.power.confirm();await requireRtssOutputCurrent(overlayCurrent);
-        const confirmed=await rtssExclusionHost(dir,identity);await requireRtssOutputCurrent(overlayCurrent);
-        if(confirmed)return;
+        const confirmed=await observeRtssFrameHost(dir,identity);await requireRtssOutputCurrent(overlayCurrent);
+        if(confirmed){ notifyRtssHostReady(); return; }
       }
       await new Promise<void>((r) => setTimeout(r, 100));
       await requireRtssOutputCurrent(overlayCurrent);
     }
-    throw new Error(`RTSS 启动失败：${dir}\\RTSS.exe 未运行`);
+    throw new Error(`RTSS 启动失败：${rtssFilePath(dir, 'RTSS.exe')} 未运行`);
   } else if (requireNoGame) {
     const {powerScope,powerPublicationRevision}=rtssOverlayOptions(overlayCurrent);
     const result = await rtss.stopIfNoGame(powerScope,powerPublicationRevision);
@@ -3974,36 +4289,47 @@ export async function readOverlayLayout(ownerCurrent?: () => boolean): Promise<s
   const dir = await resolveRtssDir(isCurrent).catch(error => { if (error instanceof RtssNotInstalledError) return null; throw error; });
   requireRtssReadCurrent(isCurrent);
   if (dir === null) return '';
-  const cfg = `${dir}\\Plugins\\Client\\OverlayEditor.cfg`;
-  const exists = await fs.exists(cfg);
+  return readRtssLayoutInDirectory(dir, isCurrent);
+}
+async function readRtssLayoutInDirectory(dir: string, isCurrent: () => boolean): Promise<string> {
+  const cfg = rtssFilePath(dir, 'Plugins\\Client\\OverlayEditor.cfg');
+  const attributes = await fs.stat(cfg, { allowMissing: true }).catch(() => undefined);
   requireRtssReadCurrent(isCurrent);
-  if (!exists) return '';
+  if (attributes === null) return '';
+  if (attributes?.isFile !== true) throw new Error('RTSS 布局配置状态待确认');
   const text = await fs.readTextFile(cfg, 1 << 20, { textEncoding: 'windows-config' });
   requireRtssReadCurrent(isCurrent);
-  return rtssIniValue(text, 'Settings', 'Layout') ?? '';
+  const layout = rtssIniValue(text, 'Settings', 'Layout', 'reject-duplicates');
+  if (hasAmbiguousRtssSections(text, 'settings')) throw new Error('RTSS 布局配置 Settings 段不明确。');
+  return layout ?? '';
 }
-async function setRtssOsdVisibility(dir: string, visible: boolean, running: boolean, current: RtssOverlayCurrent): Promise<void> {
-  const config = `${dir}\\Profiles\\Config`;
+async function setRtssOsdVisibility(dir: string, visible: boolean, running: boolean, current: RtssOverlayCurrent, expectedHost?: string): Promise<void> {
+  const config = rtssFilePath(dir, 'Profiles\\Config');
   const encoding = {textEncoding: 'windows-config' as const};
   if(current)await requireRtssOutputCurrent(current);
   if (running) {
     // The RTSS host confirms the already-saved Global OSD support on enable,
     // then applies the separate visibility bit and refreshes the RTSS UI.
     // Don't replace its Config from outside while it owns the live state.
+    if (expectedHost) await requireRtssOsdHost(dir, current, expectedHost);
     const result = await rtss.setOsdVisible(dir, visible, rtssOverlayOptions(current));
     if(current)await requireRtssOutputCurrent(current);
     if (!result?.ok) throw new Error(rtssFailureDetail(result, 'RTSS 实时 OSD 显示开关未确认'));
   } else {
-    const exists = await fs.exists(config);
+    const attributes = await fs.stat(config, { allowMissing: true }).catch(() => undefined);
     if(current)await requireRtssOutputCurrent(current);
-    const original = exists ? await fs.readTextFile(config, 1 << 20, encoding) : null;
+    if (attributes !== null && attributes?.isFile !== true) throw new Error('RTSS Config 配置状态待确认');
+    const original = attributes === null ? null : await fs.readTextFile(config, 1 << 20, encoding);
     if(current)await requireRtssOutputCurrent(current);
-    const flags = readRtssSharedFlags(original ?? '');
-    if (flags === null && rtssIniValue(original ?? '', 'Shared', 'Flags') !== null)
-      throw new Error('RTSS Shared Flags 格式无效，未覆盖原配置。');
+    const flags = inspectRtssSharedFlags(original ?? '');
+    if (flags === 'invalid')
+      throw new Error('RTSS Shared Flags 格式无效或存在重复，未覆盖原配置。');
     const desired = (((flags ?? 0) & ~RTSS_OSD_VISIBLE) | (visible ? RTSS_OSD_VISIBLE : 0)) >>> 0;
     if (desired !== flags) {
       const value = desired.toString(16).toUpperCase().padStart(8, '0');
+      const nowRunning = await rtssRunning();
+      await requireRtssOutputCurrent(current);
+      if (nowRunning) throw new Error('RTSS 已启动，未写入离线 OSD 可见性配置。');
       await fs.writeTextFileAtomic(config, setRtssIniValue(original ?? '', 'Shared', 'Flags', value), undefined,
         {expectedContent: original, ...rtssOverlayOptions(current)});
       if(current)await requireRtssOutputCurrent(current);
@@ -4013,9 +4339,11 @@ async function setRtssOsdVisibility(dir: string, visible: boolean, running: bool
   if(current)await requireRtssOutputCurrent(current);
   if (flags === null || Boolean(flags & RTSS_OSD_VISIBLE) !== visible)
     throw new Error('RTSS OSD 显示开关保存读回未确认。');
+  if (expectedHost) await requireRtssOsdHost(dir, current, expectedHost);
 }
 export async function setOverlayLayout(layout: OverlayLayout, zoom?: number,owner?:RtssOutputCurrent,power=captureRtssOverlayPower(),options?:{visibilityOnly?:true}): Promise<OverlaySwitchResult> {
   const current=rtssOverlayCurrent(power,owner);
+  if(layout!=='off')beginRtssOsdEnable();
   const run = rtssConfigWriteQueue.then(async (): Promise<OverlaySwitchResult> => {
     if(current)await requireRtssOutputCurrent(current);
     let dir: string;
@@ -4030,14 +4358,15 @@ export async function setOverlayLayout(layout: OverlayLayout, zoom?: number,owne
     }
     if(current)await requireRtssOutputCurrent(current);
     const target = layout === 'W' ? OVL_W : layout === 'L' ? OVL_L : layout === 'J' ? OVL_J : OVL_EMPTY;
-    const cfg = `${dir}\\Plugins\\Client\\OverlayEditor.cfg`;
+    const cfg = rtssFilePath(dir, 'Plugins\\Client\\OverlayEditor.cfg');
     const running=await rtssRunning();if(current)await requireRtssOutputCurrent(current);
+    const liveHost = running ? await requireRtssOsdHost(dir, current) : undefined;
     if (layout === 'off') {
       // Empty.ovl is cleanup, not a gate. A failure on one gate must not
       // prevent closing the other while the request is still current.
       const failures: string[] = [];
-      for (const close of [() => writeRtssOsdProfile(dir, false, undefined, running,current),
-        () => setRtssOsdVisibility(dir, false, running,current)]) {
+      for (const close of [() => writeRtssOsdProfile(dir, false, undefined, running,current,liveHost),
+        () => setRtssOsdVisibility(dir, false, running,current,liveHost)]) {
         try { await close(); }
         catch (error) {
           if(current)await requireRtssOutputCurrent(current);
@@ -4048,10 +4377,14 @@ export async function setOverlayLayout(layout: OverlayLayout, zoom?: number,owne
       if (options?.visibilityOnly) {
         // Custom HUDs need proof the OSD is off, not a working OverlayEditor
         // or a change to its saved layout. A live host still needs both ACKs.
-        if (!running && await rtssRunning()) throw Error('RTSS 在保存 OSD 关闭设置时启动，实时隐藏未确认。');
         await requireRtssOutputCurrent(current);
         await current.power.confirm();
-        await requireRtssOutputCurrent(current);
+        if (liveHost) await requireRtssOsdHost(dir, current, liveHost);
+        else {
+          const nowRunning = await rtssRunning();
+          await requireRtssOutputCurrent(current);
+          if (nowRunning) throw Error('RTSS 在保存 OSD 关闭设置时启动，实时隐藏未确认。');
+        }
         return { mode: 'hidden' };
       }
     }
@@ -4059,40 +4392,55 @@ export async function setOverlayLayout(layout: OverlayLayout, zoom?: number,owne
     // enable request, only a live SDK receipt for this specific host can skip
     // the extra reload before Load; disk verification alone is not that receipt.
     if (!running) rtssExclusionAppliedHost = undefined;
-    if (layout !== 'off') await ensureRtssExclusions(dir,running,current);
+    if (layout !== 'off') await ensureRtssExclusions(dir,running,current,liveHost);
     await prepareRtssOverlay(dir,current);
     if (!running) {
-      const exists=await fs.exists(cfg);if(current)await requireRtssOutputCurrent(current);
-      const original = exists ? await fs.readTextFile(cfg, 1 << 20, { textEncoding: 'windows-config' }) : null;
+      const attributes = await fs.stat(cfg, { allowMissing: true }).catch(() => undefined);
       if(current)await requireRtssOutputCurrent(current);
+      if (attributes !== null && attributes?.isFile !== true) throw new Error('RTSS 布局配置状态待确认');
+      const original = attributes === null ? null : await fs.readTextFile(cfg, 1 << 20, { textEncoding: 'windows-config' });
+      await requireRtssOutputCurrent(current);
+      if (original !== null && hasAmbiguousRtssSections(original, 'settings'))
+        throw new Error('RTSS 布局配置 Settings 段不明确，未改写配置。');
+      const nowRunning = await rtssRunning();
+      await requireRtssOutputCurrent(current);
+      if (nowRunning) throw new Error('RTSS 已启动，未写入离线布局配置。');
       await fs.writeTextFileAtomic(cfg, setRtssIniValue(original ?? '', 'Settings', 'Layout', target), undefined, { expectedContent: original,...rtssOverlayOptions(current) });
       if(current)await requireRtssOutputCurrent(current);
-      const saved=await readOverlayLayout();if(current)await requireRtssOutputCurrent(current);
-      if (saved !== target) throw new Error('RTSS 模板保存读回未确认；未将请求当作保存成功。');
+      // Confirm this write against its own destination, not a fresh RTSS discovery.
+      const saved = await fs.readTextFile(cfg, 1 << 20, { textEncoding: 'windows-config' });
+      if(current)await requireRtssOutputCurrent(current);
+      if (hasAmbiguousRtssSections(saved, 'settings') || rtssIniValue(saved, 'Settings', 'Layout', true) !== target)
+        throw new Error('RTSS 模板保存读回未确认；未将请求当作保存成功。');
       if (layout !== 'off') {
         await writeRtssOsdProfile(dir, true, zoom, false,current);
         await setRtssOsdVisibility(dir, true, false,current);
       }
       await current.power.confirm();
+      const startedDuringSave = await rtssRunning();
       await requireRtssOutputCurrent(current);
+      if (startedDuringSave) throw new Error('RTSS 已在保存期间启动，布局已保存，实时应用未确认。');
       return { mode: 'saved' };
     }
     // The RTSS-owned plugin invokes the official Load message and only ACKs
     // AFTER OverlayEditor has recreated layers, polled sources, rebuilt the
     // full hypertext/embedded objects and reset its timer. No synthetic keys,
     // no partial shared-memory rewrites and no in-process hook DLL in YMCC.
+    const loadHost = await requireRtssOsdHost(dir, current, liveHost);
     const result = await rtss.loadOverlay(dir, target,rtssOverlayOptions(current));
     if(current)await requireRtssOutputCurrent(current);
     if (!result?.ok) throw new Error(rtssFailureDetail(result, 'RTSS 未确认模板完整加载'));
+    await requireRtssOsdHost(dir, current, loadHost);
     // Do not enable OSD until the bridge has finished loading the target.
     if (layout !== 'off') {
-      await writeRtssOsdProfile(dir, true, zoom, true,current);
-      await setRtssOsdVisibility(dir, true, true,current);
+      await writeRtssOsdProfile(dir, true, zoom, true,current,loadHost);
+      await setRtssOsdVisibility(dir, true, true,current,loadHost);
     }
     // The plugin persists Layout only after completion, so failure does not
     // turn a merely requested template into a falsely successful UI state.
     await current.power.confirm();
     await requireRtssOutputCurrent(current);
+    await requireRtssOsdHost(dir, current, loadHost);
     return { mode: 'live' };
   });
   rtssConfigWriteQueue = run.then(() => {}, () => {});
@@ -4106,21 +4454,51 @@ export async function monitorOn(layout?: string, distinguishUnknown = false): Pr
   const permit = captureSharedPowerPublicationPermit();
   if (!permit) throw Error('RTSS_LIMIT_READ_RETIRED');
   const isCurrent = () => permit.current();
-  const l = layout ?? await readOverlayLayout(isCurrent);
+  const dir = await resolveRtssDir(isCurrent).catch(error => {
+    if (layout === undefined && error instanceof RtssNotInstalledError) return null;
+    throw error;
+  });
+  requireRtssReadCurrent(isCurrent);
+  if (dir === null) return false;
+  const l = layout ?? await readRtssLayoutInDirectory(dir, isCurrent);
   requireRtssReadCurrent(isCurrent);
   if (!l || l === OVL_EMPTY) return false;
-  const profiles = `${await resolveRtssDir(isCurrent)}\\Profiles`;
+  return readRtssVisibilityInDirectory(dir, isCurrent, distinguishUnknown);
+}
+
+export async function readRtssMonitorState(shouldReadVisibility?: (layout: string) => boolean): Promise<{layout: string; visible: boolean | null}> {
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) throw Error('RTSS_LIMIT_READ_RETIRED');
+  const isCurrent = () => permit.current();
+  const dir = await resolveRtssDir(isCurrent).catch(error => {
+    if (error instanceof RtssNotInstalledError) return null;
+    throw error;
+  });
   requireRtssReadCurrent(isCurrent);
+  if (dir === null) return {layout: '', visible: false};
+  const layout = await readRtssLayoutInDirectory(dir, isCurrent);
+  if (!layout || layout === OVL_EMPTY) return {layout, visible: false};
+  if (shouldReadVisibility?.(layout) === false) return {layout, visible: null};
+  const visible = await readRtssVisibilityInDirectory(dir, isCurrent, true).catch(() => null);
+  requireRtssReadCurrent(isCurrent);
+  return {layout, visible};
+}
+
+async function readRtssVisibilityInDirectory(dir: string, isCurrent: () => boolean, distinguishUnknown: boolean): Promise<boolean | null> {
+  requireRtssReadCurrent(isCurrent);
+  const profiles = rtssFilePath(dir, 'Profiles');
   const global = `${profiles}\\Global`;
   const text = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
   requireRtssReadCurrent(isCurrent);
-  const globalOsd = rtssIniValue(text, 'OSD', 'EnableOSD');
+  if (hasAmbiguousRtssSections(text, 'osd')) return distinguishUnknown ? null : false;
+  const globalOsd = rtssIniValue(text, 'OSD', 'EnableOSD', true);
   if (globalOsd === '0') return false;
   if (globalOsd !== '1') return distinguishUnknown ? null : false;
   const config = `${profiles}\\Config`;
-  const exists = await fs.exists(config);
+  const attributes = await fs.stat(config, { allowMissing: true }).catch(() => undefined);
   requireRtssReadCurrent(isCurrent);
-  if (!exists) return distinguishUnknown ? null : false;
+  if (attributes === null) return distinguishUnknown ? null : false;
+  if (attributes?.isFile !== true) throw new Error('RTSS Config 配置状态待确认');
   const configText = await fs.readTextFile(config, 1 << 20, {textEncoding: 'windows-config'});
   requireRtssReadCurrent(isCurrent);
   const flags = readRtssSharedFlags(configText);
@@ -4168,11 +4546,16 @@ export async function sleepGuardGet(requireExplicitOptions = false): Promise<Sle
     joyXoffAutoClose: true,
   };
 }
-export async function sleepGuardSetConfig(cfg: Partial<SleepGuardStatus>, options: BootPreferenceWrite = {}): Promise<void> {
+export async function sleepGuardSetConfig(cfg: Partial<SleepGuardStatus>,
+    options: BootPreferenceWrite & { requireReadyPublication?: boolean } = {}): Promise<void> {
   if ('steamOverlayOffFix' in cfg) throw new Error('旧 Steam 叠加关闭方案已弃用，不再提供设置入口。');
   const submitted=captureBootPreferenceWrite(options);
-  const receipt = await invoke<unknown>('sleepGuard.setConfig', { ...cfg, ...(submitted.origin ? { origin: submitted.origin } : {}), ...(submitted.bootContext ? { bootContext:submitted.bootContext } : {}) });
-  if (receipt !== true) throw new Error('未确认睡眠保护设置已保存');
+  const permit = options.requireReadyPublication === true ? captureSharedPowerPublicationPermit() : null;
+  if (options.requireReadyPublication === true && (!permit?.current() || submitted.bootContext ||
+      (submitted.origin !== undefined && submitted.origin !== 'ordinary')))
+    throw new Error('电源状态已变化，请在唤醒后重新操作睡眠保护设置');
+  const receipt = await invoke<unknown>('sleepGuard.setConfig', { ...cfg, ...(submitted.origin ? { origin: submitted.origin } : {}), ...(submitted.bootContext ? { bootContext:submitted.bootContext } : {}), ...permit?.wire });
+  if (receipt !== true || (permit && !permit.current())) throw new Error('未确认睡眠保护设置已保存');
 }
 export interface SleepFactEvent {
   time: string;
@@ -4331,7 +4714,26 @@ export async function getStaticWakeAutoScanEnabled(): Promise<boolean> {
     ? sleep.staticWakeAutoScanEnabled : sleep.sleepPowerPlanOptimizationEnabled !== false;
 }
 
-export async function setStaticWakeAutoScanEnabled(enabled: boolean, options: BootPreferenceWrite = {}): Promise<void> {
+type SleepPreferenceWrite = BootPreferenceWrite & { requireReadyPublication?: boolean };
+
+async function saveInteractiveSleepPreference(field: 'staticWakeAutoScanEnabled' | 'sleepPowerPlanOptimizationEnabled',
+    enabled: boolean, options: SleepPreferenceWrite): Promise<void> {
+  const permit = captureSharedPowerPublicationPermit();
+  const check = () => {
+    if (!permit?.current()) throw new Error('电源状态已变化，睡眠设置保存结果未确认');
+  };
+  if (options.bootContext || (options.origin !== undefined && options.origin !== 'ordinary'))
+    throw new Error('交互睡眠设置不接受启动或运行时来源');
+  if (!permit) throw new Error('电源状态未确认，未提交睡眠设置');
+  check();
+  // The repository rechecks at its queue/read boundaries; the existing Native
+  // settings writer uses this same publication at the durable commit boundary.
+  await saveSettingsSection('sleep', { [field]: Boolean(enabled) }, undefined, options, check, permit.wire);
+  check();
+}
+
+export async function setStaticWakeAutoScanEnabled(enabled: boolean, options: SleepPreferenceWrite = {}): Promise<void> {
+  if (options.requireReadyPublication === true) return saveInteractiveSleepPreference('staticWakeAutoScanEnabled', enabled, options);
   await saveSettingsSection('sleep', { staticWakeAutoScanEnabled: Boolean(enabled) }, undefined, options);
 }
 
@@ -4344,7 +4746,8 @@ export async function getSleepPowerPlanOptimizationEnabled(requirePersisted = fa
   return sleep.sleepPowerPlanOptimizationEnabled === true;
 }
 
-export async function setSleepPowerPlanOptimizationEnabled(enabled: boolean, options: import('./bootModeGlobalPreferences').BootPreferenceWrite = {}): Promise<void> {
+export async function setSleepPowerPlanOptimizationEnabled(enabled: boolean, options: SleepPreferenceWrite = {}): Promise<void> {
+  if (options.requireReadyPublication === true) return saveInteractiveSleepPreference('sleepPowerPlanOptimizationEnabled', enabled, options);
   await saveSettingsSection('sleep', { sleepPowerPlanOptimizationEnabled: Boolean(enabled) }, undefined, options);
 }
 
@@ -4448,16 +4851,19 @@ export async function setSleepTimeout(field: SleepTimeoutField, ac: boolean, min
   requireSleepPowerAdmission(submitted);
   const safeMinutes = Math.max(0, Math.min(10080, Math.round(Number(minutes))));
   const seconds = safeMinutes * 60;
-  if (field === 'hibernate' && seconds > 0) {
+  const requiresFullS4 = field === 'hibernate' && seconds > 0;
+  const checkFullS4 = async (failure: string) => {
     const state = await systemHibernate.get();
     await check();
     if (state.supportedKnown !== true || state.supported !== true || state.enabledKnown !== true ||
         state.enabled !== true || state.fullS4Available !== true)
-      throw new Error('完整 S4 休眠未确认，未修改休眠超时');
-  }
+      throw new Error(failure);
+  };
+  if (requiresFullS4) await checkFullS4('完整 S4 休眠未确认，未修改休眠超时');
   let policyConflict = false;
   const checkPolicy = async () => {
-    const policy = await readPowerPolicyIndex(spec.setting, ac);
+    const policy = await (requireActiveYemanPlan ? readSleepTimeoutPolicyIndex(spec.setting, ac)
+      : readPowerPolicyIndex(spec.setting, ac));
     await check();
     if (getSharedPowerLifecycle()?.publicationRevision !== publicationRevision)
       throw new Error('电源状态已变化，请在唤醒后重试');
@@ -4493,6 +4899,15 @@ export async function setSleepTimeout(field: SleepTimeoutField, ac: boolean, min
     await check();
     if (!active) throw new Error('无法确认当前活动电源方案');
     if (active.toLowerCase() === PW.YEMAN.toLowerCase()) {
+      // An interactive save and a live plan refresh are separate commits.
+      if (requireActiveYemanPlan && requiresFullS4) {
+        await checkFullS4('完整 S4 休眠未确认，未刷新电源方案');
+        await checkPolicy();
+        const stillActive = await getActiveScheme();
+        await check();
+        if (stillActive.toLowerCase() !== PW.YEMAN.toLowerCase())
+          throw new Error('活动电源方案已变更或未确认');
+      }
       const refresh = await write(['/setactive', 'SCHEME_CURRENT']);
       await check();
       if (refresh.exitCode !== 0) throw new Error(`电源方案刷新失败：${(refresh.stderr || refresh.stdout).trim() || `exit ${refresh.exitCode}`}`);
@@ -4500,6 +4915,8 @@ export async function setSleepTimeout(field: SleepTimeoutField, ac: boolean, min
       await check();
       if (refreshed !== seconds)
         throw new Error(`刷新后电源超时回读不一致：期望 ${seconds} 秒，实际 ${refreshed === null ? '无法读取' : `${refreshed} 秒`}`);
+      if (requireActiveYemanPlan && requiresFullS4)
+        await checkFullS4('刷新后完整 S4 休眠未确认');
       await checkPolicy();
       const current = await getActiveScheme();
       await check();
@@ -4510,9 +4927,9 @@ export async function setSleepTimeout(field: SleepTimeoutField, ac: boolean, min
     // plans, or overwrite the timeout of another similarly named scheme.
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    if (policyConflict) throw new Error(`电源超时已保存，但未能确认生效：${detail}`);
-    throw Object.assign(new Error(saved ? `电源超时已保存，但生效刷新未完成：${detail}` : detail),
-      { sleepTimeoutApplyUnconfirmed: true as const });
+    const message = policyConflict ? `电源超时已保存，但未能确认生效：${detail}` :
+      saved ? `电源超时已保存，但生效刷新未完成：${detail}` : detail;
+    throw Object.assign(new Error(message), { sleepTimeoutApplyUnconfirmed: true as const });
   }
   return { saved: true, applied };
 }
@@ -4532,6 +4949,21 @@ async function readPowerPolicyIndex(setting: string, ac: boolean, strict = false
   }
 }
 
+async function readSleepTimeoutPolicyIndex(setting: string, ac: boolean): Promise<number | null> {
+  const path = `SOFTWARE\\Policies\\Microsoft\\Power\\PowerSettings\\${setting}`;
+  try {
+    const receipt = await invoke<{ value?: unknown }>('registry.read', {
+      root: 'HKLM', path, name: ac ? 'ACSettingIndex' : 'DCSettingIndex', strictDword: true,
+    });
+    const value = receipt?.value;
+    if (value === null) return null;
+    if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xffffffff) return value;
+  } catch {
+    throw new Error('无法确认空闲超时策略值');
+  }
+  throw new Error('无法确认空闲超时策略值');
+}
+
 /** Only used for an explicit activation retry, never for page refresh or background work. */
 export async function readSleepTimeoutPolicyConflict(values: SleepTimeoutSettings, current: () => boolean): Promise<string | null> {
   for (const [field, suffix, label] of [['screen', 'Screen', '屏幕'], ['sleep', 'Sleep', '睡眠'], ['hibernate', 'Hibernate', '休眠']] as const) {
@@ -4539,7 +4971,7 @@ export async function readSleepTimeoutPolicyConflict(values: SleepTimeoutSetting
       if (!current()) return null;
       const minutes = values[`${prefix}${suffix}`];
       if (minutes === null) throw new Error('无法确认空闲超时设置');
-      const policy = await readPowerPolicyIndex(SLEEP_TIMEOUT_FIELDS[field].setting, ac, true);
+      const policy = await readSleepTimeoutPolicyIndex(SLEEP_TIMEOUT_FIELDS[field].setting, ac);
       if (!current()) return null;
       if (policy !== null && policy !== Math.round(minutes * 60))
         return `系统策略已将${supply}时的${label}超时设为 ${policy} 秒，尚未确认应用。`;
@@ -4742,12 +5174,22 @@ export async function getPowerBtnIdx(isAC: boolean): Promise<PowerBtnIdx | null>
     return null;
   }
 }
-export async function assertPowerButtonPolicy(isAC: boolean, idx: PowerBtnIdx, submitted: SleepPowerWrite): Promise<void> {
-  const policy = await readPowerPolicyIndex(PW_BTN_ITEM, isAC);
+export async function assertPowerButtonPolicy(isAC: boolean, idx: PowerBtnIdx, submitted: SleepPowerWrite, requireReadable = false): Promise<void> {
+  // Native distinguishes a missing policy value from unreadable or non-DWORD data.
+  const policy = await (requireReadable ? readSleepTimeoutPolicyIndex(PW_BTN_ITEM, isAC)
+    : readPowerPolicyIndex(PW_BTN_ITEM, isAC)).catch(() => {
+    throw Object.assign(new Error(`无法确认${isAC ? '接通电源' : '使用电池'}时的电源按钮 Windows 策略`),
+      { name: 'PowerButtonPolicyUnconfirmed' });
+  });
   await assertSleepPowerWritePublication(submitted);
   if (policy !== null && policy !== Number(POWER_BTN_QUEUE[idx].val))
     throw Object.assign(new Error(`Windows 策略已固定${isAC ? '接通电源' : '使用电池'}时的电源按钮动作（${policy}）`),
       { name: 'PowerButtonPolicyConflict' });
+}
+export async function assertPowerButtonBattery(submitted: SleepPowerWrite): Promise<void> {
+  const battery = await hasBatteryDevice();
+  await assertPowerWriteOwner(submitted);
+  if (!battery) throw new Error('此设备未确认有电池，未写入电池电源按钮');
 }
 export async function setPowerBtnIdx(isAC: boolean, idx: PowerBtnIdx,
     options: SleepPowerWrite & { requireActiveYemanPlan?: boolean } = {}): Promise<SleepTimeoutWriteResult> {
@@ -4755,11 +5197,7 @@ export async function setPowerBtnIdx(isAC: boolean, idx: PowerBtnIdx,
   if (!['ordinary', 'boot-mode', 'runtime'].includes(origin)) throw new Error('电源按钮写入来源无效');
   const submitted = captureSleepPowerWrite(options, true);
   if (typeof isAC !== 'boolean' || !Number.isInteger(idx) || !POWER_BTN_QUEUE[idx]) throw new Error('电源按钮参数无效');
-  if (!isAC) {
-    const battery = await hasBatteryDevice();
-    await assertPowerWriteOwner(submitted);
-    if (!battery) throw new Error('此设备未确认有电池，未写入电池电源按钮');
-  }
+  if (!isAC) await assertPowerButtonBattery(submitted);
   if (idx === 1) {
     await assertPowerWriteOwner(submitted);
     const state = await systemHibernate.get();
@@ -4768,8 +5206,9 @@ export async function setPowerBtnIdx(isAC: boolean, idx: PowerBtnIdx,
         state.enabled !== true || state.fullS4Available !== true)
       throw new Error('完整 S4 休眠未确认，未修改电源按钮');
   }
-  await assertPowerButtonPolicy(isAC, idx, submitted);
-  if (options.requireActiveYemanPlan === true) {
+  const interactive = options.requireActiveYemanPlan === true;
+  await assertPowerButtonPolicy(isAC, idx, submitted, interactive);
+  if (interactive) {
     const active = await getActiveScheme();
     await assertSleepPowerWritePublication(submitted);
     if (active.toLowerCase() !== PW.YEMAN.toLowerCase()) throw new Error('活动电源方案已变更或未确认');
@@ -4777,7 +5216,7 @@ export async function setPowerBtnIdx(isAC: boolean, idx: PowerBtnIdx,
   await setPowerValueIndex(isAC, PW_BTN_SUB, PW_BTN_ITEM, POWER_BTN_QUEUE[idx].val, submitted);
   await assertSleepPowerWritePublication(submitted);
   const confirmed = await getPowerBtnIdx(isAC);
-  await assertPowerButtonPolicy(isAC, idx, submitted);
+  await assertPowerButtonPolicy(isAC, idx, submitted, interactive);
   if (confirmed !== idx) throw new Error('电源按钮回读不一致');
   // 注意：不再此处立即激活——由前端做 2 秒防抖重新激活（与 CPU 调度调节器一致），
   // 避免快速多次切换电源按钮时反复激活导致闪烁/卡顿。
@@ -4858,11 +5297,15 @@ export async function setHibernateSize(pct: number, options: SleepPowerWrite = {
   if (sizeResult.exitCode !== 0) {
     throw new Error(`powercfg /hibernate /size 失败：${(sizeResult.stderr || sizeResult.stdout).trim() || `exit ${sizeResult.exitCode}`}`);
   }
+  const confirmedSize = await readHibernateSize();
+  await assertSleepPowerWritePublication(submitted);
+  if (confirmedSize !== size) throw new Error('休眠文件大小回读不一致');
+  // A matching registry size is not proof that full S4 is still available.
+  // Get the capability receipt after that read, under the same write scope.
   const confirmed = await readHibernateState();
   await assertSleepPowerWritePublication(submitted);
-  if (confirmed.enabledKnown !== true || !confirmed.enabled || confirmed.fullS4Available !== true || await readHibernateSize() !== size)
-    throw new Error('休眠文件大小回读不一致');
-  await assertSleepPowerWritePublication(submitted);
+  if (confirmed.enabledKnown !== true || !confirmed.enabled || confirmed.fullS4Available !== true)
+    throw new Error('休眠文件大小回读不一致：完整 S4 休眠未确认');
   return { saved: true, applied: true };
 }
 
@@ -4959,19 +5402,23 @@ export async function readHardwareGpuSchedule(origin?: TaskReadPower): Promise<b
   if (state?.ok === true && typeof state.enabled === 'boolean') return state.enabled;
   throw new Error('无法确认系统硬件加速GPU计划状态');
 }
-export async function writeHardwareGpuSchedule(on: boolean): Promise<boolean> {
-  const power = captureTaskBatchPower();
-  if (power.publicationRevision === undefined) throw new Error('电源状态未确认，未提交 GPU 计划设置');
+export async function writeHardwareGpuSchedule(on: boolean, power = captureTaskBatchPower()): Promise<boolean> {
+  const {powerScope,publicationRevision:powerPublicationRevision}=power;
+  const check = () => {
+    power.check();
+    if (powerPublicationRevision === undefined || getSharedPowerLifecycle()?.publicationRevision !== powerPublicationRevision)
+      throw new Error('电源状态已变化，未确认 GPU 计划设置');
+  };
+  check();
   const requested = on ? 2 : 1;
-  const ok = await invoke<boolean>('gpuSchedule.setOverride', {
-    enabled: on, powerScope: power.powerScope, powerPublicationRevision: power.publicationRevision,
-  });
-  power.check();
+  const ok = await invoke<boolean>('gpuSchedule.setOverride', {enabled:on,powerScope,powerPublicationRevision});
+  check();
   if (ok !== true) return false;
   const current = await registry.read('HKLM', GPU_SCHED_KEY, GPU_SCHED_VALUE);
-  power.check();
+  check();
   if (Number(current) !== requested) return false;
   await power.confirm();
+  check();
   return true;
 }
 
@@ -5037,8 +5484,7 @@ function commitBootMirrorPreference(on: boolean, power: TaskPower, generation: n
   });
 }
 
-export async function setBootMirrorPreference(on: boolean): Promise<boolean> {
-  const power = captureTaskBatchPower();
+export async function setBootMirrorPreference(on: boolean, power = captureTaskBatchPower()): Promise<boolean> {
   return commitBootMirrorPreference(on, power, getSettingsGeneration());
 }
 
@@ -5182,12 +5628,12 @@ export async function searchState(origin?: TaskReadPower): Promise<'hidden' | 't
   if (status === 'hidden' || status === 'trimmed' || status === 'full') return status;
   throw new Error('无法确认 Windows 搜索状态');
 }
-export function openSearchFolder(isCurrent?: () => boolean): Promise<boolean> {
-  return executePowerScoped('explorer.exe', ['C:\\SOFT\\精简掉的系统文件\\SearchHost'], isCurrent);
+export async function openSearchFolder(isCurrent?: () => boolean, submitted = captureTaskBatchPower()): Promise<boolean> {
+  return executePowerScoped('explorer.exe', ['C:\\SOFT\\精简掉的系统文件\\SearchHost'], isCurrent, bindScheduledTaskPower(submitted));
 }
 
-export function openStartupTaskTool(): Promise<boolean> {
-  return executePowerScoped('C:\\SOFT\\开机启动-计划任务.exe', []);
+export async function openStartupTaskTool(submitted = captureTaskBatchPower()): Promise<boolean> {
+  return executePowerScoped('C:\\SOFT\\开机启动-计划任务.exe', [], undefined, bindScheduledTaskPower(submitted));
 }
 
 /* =========================================================================

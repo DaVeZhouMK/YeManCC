@@ -105,7 +105,7 @@ check('Missing actual data is not fixture or synthetic frametime', () => {
 });
 const snapshot = { schema: 1, session: 1, generation: 1, seq: 1, collectedAt: 9990, hwDown: false,
   top: { ts: 9900, tdpW: 28, tempC: 60, freqMhz: 4300, cpuUsage: 0, gpuPowerW: 90, gpuClockMhz: 2100, hasBattery: false, chargeW: 0, batteryPercent: -1, remainMin: -1, hwDown: false },
-  fps: { ts: 9990, pid: 42, fps: 120, fps1: 90, gpu: 81 } };
+  fps: { ts: 9990, pid: 42, processCreated: '42', fpsSource:'hwinfo-presented', fpsObservedAt:9990, fps: 120, fps1: 90, gpu: 81 } };
 check('Maps existing uniform fields with correct units; valid zero preserved', () => {
   const data = m.hudFromUniformSnapshot(snapshot, 10000); assert.equal(m.hudValue(data, 'fps'), '120'); assert.equal(m.hudValue(data, 'cpuClock'), '4.30'); assert.equal(m.hudValue(data, 'cpuUsage'), '0'); assert.equal(m.hudValue(data, 'batteryPercent'), '—'); assert.equal(m.hudValue(data, 'gpuTemp'), '—');
 });
@@ -113,8 +113,10 @@ check('Each payload uses its own freshness; later FPS does not revive stale CPU'
   const data = m.hudFromUniformSnapshot({ ...snapshot, top: { ...snapshot.top, ts: 1000 } }, 10000); assert.equal(m.hudValue(data, 'cpuTemp'), '—'); assert.equal(m.hudValue(data, 'fps'), '120');
   const stale = m.hudFromUniformSnapshot(snapshot, 16000); assert(stale.stale); assert.equal(m.hudValue(stale, 'gpuUsage'), '—');
 });
-check('Hardware-down and future timestamps reject metrics; battery signed power preserved', () => {
-  assert.equal(m.hudValue(m.hudFromUniformSnapshot({ ...snapshot, hwDown: true }, 10000), 'fps'), '—');
+check('Hardware loss does not renew the last confirmed FPS; battery signed power preserved', () => {
+  const down={ ...snapshot, hwDown: true };
+  assert.equal(m.hudValue(m.hudFromUniformSnapshot(down, 10000), 'fps'), '120');
+  assert.equal(m.hudValue(m.hudFromUniformSnapshot(down, 16000), 'fps'), '—');
   assert.equal(m.hudValue(m.hudFromUniformSnapshot(snapshot, 9000), 'cpuTemp'), '—');
   const data = m.hudFromUniformSnapshot({ ...snapshot, top: { ...snapshot.top, hasBattery: true, batteryPercent: 74, chargeW: -12.5, remainMin: 80 } }, 10000);
   assert.equal(m.hudValue(data, 'batteryPower'), '-12.5');
@@ -130,7 +132,7 @@ check('Null/NaN/out-of-range meters stay bounded without changing readings', () 
 const ovlPath = path.join(root, 'PowerControl/RTSS-Overlays/YeManOBS-W-1.ovl'); const ovl = fs.readFileSync(ovlPath, 'latin1');
 check('Existing OVL has 80 sources / 74 layers, hardware aliases and actual 8/16 CPU load graphs', () => {
   assert.match(ovl, /Sources=80/); assert.match(ovl, /Layers=74/); assert.match(ovl, /\[Layer39\][\s\S]*?<G=CPU1 usage/); assert.match(ovl, /\[Layer40\][\s\S]*?<G=CPU16 usage>/);
-  assert.match(ovl, /Name=Core 0 Clock/); assert.match(ovl, /Name=P-core 0 Clock/); assert.match(ovl, /<G=GPU D3D Usage/); assert.match(ovl, /<G=Frametime/);
+  assert.match(ovl, /Name=Core 0 Clock/); assert.match(ovl, /Name=P-core 0 Clock/); assert.match(ovl, /<G=GPU D3D Usage/); assert.match(ovl, /Name=HWFrameTime/); assert.match(ovl, /<G=HWFrameTime/);
 });
 function harness(options = {}) {
   const calls = [], loadedLayouts = []; let active = new Set(options.active ?? ['rtss']); let backend = true; let layout = options.layout ?? 'YeManOBS-W-1.ovl';
@@ -140,21 +142,27 @@ function harness(options = {}) {
     async ensureRtss() { calls.push('ensure-rtss'); if(options.failEnsure)throw Error('backend unavailable'); backend = true; },
     async setSteam(pos) { calls.push('steam:' + pos); if (options.fail === 'steam:' + pos) return { confirmed: false, reason: 'queued' }; pos ? active.add('steam') : active.delete('steam'); if(pos)assert(active.size<=1); return { confirmed: true }; },
     async setRtss(show, prefs) { calls.push('rtss:' + show); if (options.fail === 'rtss:' + show) return { confirmed: false }; layout = show ? ({W:'YeManOBS-W-1.ovl',L:'YeManOBS-L-1.ovl',J:'YeManOBS-JJ-1.ovl'})[prefs.rtssTemplate] : 'Empty.ovl'; loadedLayouts.push(layout); show ? active.add('rtss') : active.delete('rtss'); if(show)assert(active.size<=1); return { confirmed: true }; },
-    async setYmcc(show, prefs) { calls.push('ymcc:' + show); if (!show && options.closeGate && !(await options.closeGate).confirmed) return {confirmed:false}; if (options.fail === 'ymcc:' + show) return { confirmed: false }; if (show) assert.equal(prefs.ymcc.layout, defaults.ymcc.layout); show ? active.add('ymcc') : active.delete('ymcc'); if(show)assert(active.size<=1); return { confirmed: true }; },
+    async setYmcc(show, prefs) { calls.push('ymcc:' + show); if (!show && options.closeGate && !(await options.closeGate).confirmed) return {confirmed:false}; if (options.fail === 'ymcc:' + show) return { confirmed: false }; if (show) assert.equal(prefs.ymcc.layout, defaults.ymcc.layout); show ? active.add('ymcc') : active.delete('ymcc'); return { confirmed: true }; },
   };
   return { router: m.createMonitorOutputCoordinator(deps), calls, active: () => [...active], backend: () => backend, layout: () => layout, loadedLayouts };
 }
-for (const output of ['steam', 'ymcc', 'rtss']) {
-  const h = harness(); const result = await h.router.apply({ ...defaults, output });
-  check('One output + retained RTSS backend: ' + output, () => { assert(result.ok); assert.equal(result.applied, output); assert.deepEqual(h.active(), [output]); assert(h.backend()); assert.deepEqual(h.calls.slice(0, 5), output === 'rtss' ? ['capabilities', 'ensure-rtss', 'ymcc:false', 'rtss:true'] : ['capabilities', 'ensure-rtss', 'steam:0', 'rtss:false', 'ymcc:false']); });
+for (const [output, calls] of [
+  ['steam', ['capabilities','steam:0','rtss:false','ymcc:false','steam:1']],
+  ['ymcc', ['capabilities','ymcc:false','ymcc:true','rtss:false']],
+  ['rtss', ['capabilities','ensure-rtss','ymcc:false','rtss:true']],
+]) {
+  const h = harness();
+  if(output==='ymcc')h.router.rememberRtssOutput();
+  const result = await h.router.apply({ ...defaults, output });
+  check('Confirmed output and retained RTSS backend: ' + output, () => { assert(result.ok); assert.equal(result.applied, output); assert.deepEqual(h.active(), [output]); assert(h.backend()); assert.deepEqual(h.calls,calls); });
 }
 {
-  const h = harness(); const result = await h.router.apply({ ...defaults, enabled: false });
-  check('Display master OFF hides outputs without stopping RTSS or changing frame limits', () => { assert(result.ok); assert.equal(result.applied, 'off'); assert.deepEqual(h.active(), []); assert(h.backend()); assert(!h.calls.some(c => /stop|limit/.test(c))); });
+  const h = harness({active:['rtss','ymcc']}); const result = await h.router.apply({ ...defaults, output:'ymcc', enabled: false });
+  check('Custom OFF reclaims its window without touching an unowned RTSS OSD or limit', () => { assert(result.ok); assert.equal(result.applied, 'off'); assert.deepEqual(h.active(), ['rtss']); assert(h.backend()); assert.deepEqual(h.calls,['ymcc:false']); });
 }
-for (const fail of ['steam:0', 'rtss:false', 'ymcc:false']) {
-  const h = harness({ fail }); const result = await h.router.apply(defaults);
-  check('Unconfirmed hide prevents target enable: ' + fail, () => { assert(!result.ok); assert.equal(result.applied, 'unknown'); assert(!h.calls.includes('ymcc:true')); });
+for (const [fail, output, ymccCarrier] of [['steam:0','ymcc','steam-preferred'],['rtss:false','steam','desktop'],['ymcc:false','ymcc','desktop']]) {
+  const h = harness({ fail }); const result = await h.router.apply({...defaults,output,ymccCarrier});
+  check('Unconfirmed required hide prevents target enable: ' + fail, () => { assert(!result.ok); assert.equal(result.applied, 'unknown'); assert(!h.calls.includes('ymcc:true')); assert(!h.calls.includes('steam:1')); });
 }
 {
   const h = harness({ ymcc: false }); const result = await h.router.apply(defaults);
@@ -165,7 +173,7 @@ for (const fail of ['steam:0', 'rtss:false', 'ymcc:false']) {
   check('Unknown Steam state is outside the RTSS switch', () => { assert(result.ok); assert.deepEqual(h.calls, ['capabilities','ensure-rtss','ymcc:false','rtss:true']); });
 }
 {
-  const h = harness(); const first = structuredClone(defaults); const a = h.router.apply(first); first.output = 'steam'; const b = h.router.apply({ ...defaults, output: 'rtss' });
+  const h = harness({active:[]}); const first = structuredClone(defaults); const a = h.router.apply(first); first.output = 'steam'; const b = h.router.apply({ ...defaults, output: 'rtss' });
   await a; await b;
   check('Serial requests snapshot intent and converge to last output without overlap', () => { assert.deepEqual(h.active(), ['rtss']); assert(h.calls.includes('ymcc:true')); });
 }
@@ -213,13 +221,13 @@ for(const scenario of [
  {name:'backend-start-fails',active:['ymcc'],failEnsure:true},
  {name:'steam-read-unconfirmed',active:['ymcc'],steam:false},
  {name:'rtss-hide-unconfirmed',active:['ymcc'],fail:'rtss:false'},
- {name:'steam-hide-unconfirmed',active:['ymcc'],fail:'steam:0',output:'ymcc'},
+ {name:'steam-hide-unconfirmed',active:['ymcc'],fail:'steam:0',output:'steam'},
  {name:'unavailable-but-owned-carrier',active:['ymcc'],ymcc:false,ymccOwned:true,failEnsure:true},
  {name:'native-hide-unconfirmed-still-closes-others',active:['ymcc','rtss','steam'],fail:'ymcc:false'},
 ]){
  const h=harness(scenario);const result=await h.router.apply({...defaults,enabled:false,output:scenario.output??'rtss'});
  const knownNativeClosed=scenario.fail==='ymcc:false'?h.active().includes('ymcc'):!h.active().includes('ymcc');
- const otherClosesContinue=h.calls.includes('rtss:false')&&(scenario.output==='ymcc'?h.calls.includes('steam:0'):!h.calls.includes('steam:0'));
+ const otherClosesContinue=h.calls.includes('rtss:false')&&(scenario.output==='steam'?h.calls.includes('steam:0'):!h.calls.includes('steam:0'));
  const failure=scenario.fail;
  offBoundaries.push({name:scenario.name,ok:knownNativeClosed&&otherClosesContinue&&!h.calls.includes('ensure-rtss')&&!h.calls.some(c=>c==='rtss:true'||c==='ymcc:true'||c==='steam:1')&&(failure?!result.ok&&result.applied==='unknown':result.ok&&result.applied==='off'),calls:h.calls,active:h.active(),result});
 }
@@ -232,13 +240,13 @@ for(const scenario of [
  {name:'owned-close-before-rejected-capabilities',active:['ymcc'],ownsYmcc:true,failCapabilities:true},
  {name:'failed-owned-close-not-retried-after-rejected-capabilities',active:['ymcc'],ownsYmcc:true,failCapabilities:true,fail:'ymcc:false'},
  {name:'no-registered-owner-no-early-close',active:['rtss'],ownsYmcc:false,ymcc:false,failCapabilities:true},
- {name:'global-OFF-reuses-early-close-ack',active:['ymcc'],ownsYmcc:true,ymccGlobal:true},
+ {name:'global-OFF-requires-only-owned-close-ack',active:['ymcc'],ownsYmcc:true,ymccGlobal:true},
 ]){
  const h=harness(scenario);const result=await h.router.apply({...defaults,enabled:false,output:scenario.ymccGlobal?'ymcc':'rtss'});
  const closeCalls=h.calls.filter(c=>c==='ymcc:false').length;
  const ok=scenario.failCapabilities?
-  !result.ok&&result.applied==='unknown'&&!h.calls.includes('ensure-rtss')&&closeCalls===(scenario.ownsYmcc?1:0)&&(scenario.ownsYmcc?h.calls[0]==='ymcc:false'&&(scenario.fail?h.active().includes('ymcc'):!h.active().includes('ymcc')):!h.calls.some(c=>c==='ymcc:false'||c==='rtss:false'||c==='steam:0')):
-  result.ok&&result.applied==='off'&&closeCalls===1&&h.calls[0]==='ymcc:false'&&!h.active().includes('ymcc')&&h.calls.includes('rtss:false')&&!h.calls.includes('steam:0');
+  !result.ok&&result.applied==='unknown'&&!h.calls.includes('ensure-rtss')&&closeCalls===(scenario.ownsYmcc?1:0)&&h.calls.includes('rtss:false')&&(scenario.ownsYmcc?h.calls[0]==='ymcc:false'&&(scenario.fail?h.active().includes('ymcc'):!h.active().includes('ymcc')):!h.calls.includes('steam:0')):
+  result.ok&&result.applied==='off'&&closeCalls===1&&h.calls.length===1&&!h.active().includes('ymcc');
  offBoundaries.push({name:scenario.name,ok,calls:h.calls,active:h.active(),result});
 }
 fs.writeFileSync(path.join(out,'OFF-FAILURE-BOUNDARIES.json'),JSON.stringify({ok:offBoundaries.every(c=>c.ok),cases:offBoundaries,scope:'Original production coordinator; synthetic dependency failures; no installed/native control'},null,2));

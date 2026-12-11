@@ -161,18 +161,29 @@ static struct SensorPort{
  std::function<void()> callback;
  explicit operator bool()const{return present;}
  UINT32 MinimumReportInterval()const{return 10;}
- void ReportInterval(UINT32){}
+ inline static bool revokeDuringInterval=false;
+ void ReportInterval(UINT32){if(revokeDuringInterval)++fixturePublicPublication;}
  template<class F>int ReadingChanged(F&& handler){if(failures){--failures;throw std::runtime_error("actual subscribe terminal failure");}callback=[value=std::forward<F>(handler)]{value(0,0);};++subscriptions;return 1;}
 }g_gyroSensor,g_accelSensor;
 static int g_gyroReadingChangedToken=0,g_accelReadingChangedToken=0;
 static constexpr UINT32 kInputCaptureRequestedSensorIntervalMs=100;
-static bool inputCaptureStartMsiSensorApi(UINT64){return false;}
-static bool inputCaptureStartHcWindowsSensorApi(UINT64){return false;}
-static void inputCaptureArmWakeSensorPollIfAbsent(){}
+static bool inputCaptureStartMsiSensorApi(UINT64,const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>&){return false;}
+static bool inputCaptureStartHcWindowsSensorApi(UINT64,const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>&){return false;}
+static void inputCaptureArmWakeSensorPollIfAbsent(const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>&){}
+#if @@SCOPED_RESUBSCRIBE_DECL@@
+static void productionInputCaptureResubscribeWinRtSensorsImpl(const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>&,const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>&);
+#else
 static void productionInputCaptureResubscribeWinRtSensorsImpl();
+#endif
 static bool inputCaptureSensorStopRequested();
-static void inputCaptureStartWinRtSensorsImpl(){if(coldStartPowerCut){g_powerLifecycle=PowerLifecycle::Suspended;g_inputCaptureSensorsSuspended=true;return;}if(coldStartDeferred){g_inputCaptureSensorsSuspended=true;return;}if(!inputCaptureSensorStopRequested())subscribed=1;}
-static void inputCaptureResubscribeWinRtSensorsImpl(){++resumeCalls;if(throwResume.exchange(false))throw std::runtime_error("provider leaf failure");if(useActualResubscribe){productionInputCaptureResubscribeWinRtSensorsImpl();subscribed=g_gyroReadingChangedSubscribed&&g_accelReadingChangedSubscribed;}else if(!inputCaptureSensorStopRequested())subscribed=1;}
+static void inputCaptureStartWinRtSensorsImpl(const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& ={},const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& ={}){if(coldStartPowerCut){g_powerLifecycle=PowerLifecycle::Suspended;g_inputCaptureSensorsSuspended=true;return;}if(coldStartDeferred){g_inputCaptureSensorsSuspended=true;return;}if(!inputCaptureSensorStopRequested())subscribed=1;}
+static void inputCaptureResubscribeWinRtSensorsImpl(const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& power={},const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& initiatingPower={}){++resumeCalls;if(throwResume.exchange(false))throw std::runtime_error("provider leaf failure");if(useActualResubscribe){
+#if @@SCOPED_RESUBSCRIBE@@
+ productionInputCaptureResubscribeWinRtSensorsImpl(power,initiatingPower);
+#else
+ (void)power;(void)initiatingPower;productionInputCaptureResubscribeWinRtSensorsImpl();
+#endif
+ subscribed=g_gyroReadingChangedSubscribed&&g_accelReadingChangedSubscribed;}else if(!inputCaptureSensorStopRequested())subscribed=1;}
 static void inputCaptureUnsubscribeWinRtSensorsImpl(){subscribed=0;if(useActualResubscribe&&!retainActualRevoke){g_gyroReadingChangedSubscribed=false;g_accelReadingChangedSubscribed=false;}}
 static void inputCaptureStopWinRtSensorsImpl(){++stopCalls;subscribed=0;}
 namespace ymcc::windows_motion{static unsigned long long retain(const std::shared_ptr<Sink>&,unsigned long long value){return value;}}
@@ -184,6 +195,7 @@ namespace ymcc::sensors::sensorapi_inventory{
 static struct VirtualWake{UINT32 waitMs(ULONGLONG,UINT32 value){return value;}}g_virtualGyroWake;
 static struct DeviceChange{UINT32 waitMs(int,ULONGLONG,UINT32 value){return value;}}g_windowsSensorDeviceChange;
 static int inputCaptureWindowsInventoryTicket(){return 0;}
+struct WindowsInventoryPermit{};
 static unsigned long long currentPowerGeneration(){return fixturePower.load();}
 // Explicit Reader port: same coherent public fields, no invented sensor permission.
 static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* output,std::uint32_t bytes)noexcept{
@@ -237,7 +249,10 @@ static void inputCaptureRediscoverMissingWindowsSensors(){}
 static void inputCaptureVirtualGyroWakeStep(){}
 static void inputCaptureSensorWakePollStep(){}
 static void inputCaptureSensorHighMagKeepaliveStep(){}
-static void inputCaptureObserveWindowsInventory(const ymcc::sensors::sensorapi_inventory::Scope&){}
+[[maybe_unused]] static void inputCaptureObserveWindowsInventory(const ymcc::sensors::sensorapi_inventory::Scope&){}
+[[maybe_unused]] static void inputCaptureScheduleWindowsInventory(ymcc::sensors::inventory::Schedule&,std::shared_ptr<const WindowsInventoryPermit>&,const ymcc::sensors::sensorapi_inventory::Scope&){}
+[[maybe_unused]] static void inputCaptureRequestSensorApiInventory(const ymcc::sensors::sensorapi_inventory::Scope&){}
+[[maybe_unused]] static bool g_nativeQuitPosted=false;
 static void inputCaptureRunWindowsSelection(){}
 static void inputCaptureRunWindowsSourceProbe(bool=false){}
 @@PREDICATES@@
@@ -295,10 +310,14 @@ static void repairOriginalSignal(){
 }
 static void release(){::SetEvent(pumpRelease);}
 static void start(){check(inputCaptureSensorThreadEnsure(),"actual Ensure accepted");check(::WaitForSingleObject(pumpEntered,2500)==WAIT_OBJECT_0,"actual STA entered terminal gate");}
+template<class Post> static bool fixturePostStart(Post post,const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& power){
+ if constexpr(requires{post(SensorThreadRequest::Start,power);})return post(SensorThreadRequest::Start,power);
+ else return post(SensorThreadRequest::Start);
+}
 static unsigned resourcesReturned=0;
 struct WorkerScope{
  WorkerScope(){
-  rejectMailboxAtReset=false;coldStartDeferred=false;coldStartPowerCut=false;holdNextPumpReturn=false;commandPumpEntered=CreateEventW(nullptr,TRUE,FALSE,nullptr);commandPumpRelease=CreateEventW(nullptr,TRUE,FALSE,nullptr);useActualResubscribe=false;retainActualRevoke=false;injectNewResumeAtRetry=false;g_gyroSensor={};g_accelSensor={};recoveryLogCalls=0;recoveryLogsUnlocked=0;throwRecoveryLog=false;holdFailurePost=false;failNextThreadCreate=false;failurePostEntered=CreateEventW(nullptr,TRUE,FALSE,nullptr);failurePostRelease=CreateEventW(nullptr,TRUE,FALSE,nullptr);resetRecovery();g_captureGeneration=7;fixturePower=100;failRecoveryPost=false;clearDebt();g_inputCaptureStop=false;g_sensorUnsubscribeRetained=false;g_gyroReadingChangedSubscribed=false;g_accelReadingChangedSubscribed=false;g_msiSensorApiProvider.setDebt(false);g_hcWindowsSensorApiProvider.setDebt(false);throwCompletedLog=false;throwCommandLog=false;throwCreateLog=false;throwEarlyLog=false;throwOwnerLog=false;throwSelectionClose=false;failThreadClose=false;threadsCreated=0;firstPump=true;failCom=false;failPump=false;failThreadWait=false;throwQueuedLog=false;throwResume=false;failedSignals=0;signalAttempts=0;resumeCalls=0;subscribed=0;stopCalls=0;comInitializations=0;comReturns=0;staMessages=0;pumpCalls=0;loggerUnlocked=0;staThreadId=0;arms=0;independentProjection=0;g_exitRequested=false;g_inputCaptureReady=true;g_sensorSuspendCallbackActive=false;g_sensorPowerPausePending=false;g_inputCaptureSensorsSuspended=true;g_powerLifecycle=PowerLifecycle::Ready;g_idleSessionDisplayState=1;g_idleLegacyMonitorState=1;g_sleepPowerRedeliveryArmed=false;g_sharedPowerProjectionPending=false;{std::lock_guard<std::mutex> lock(logMx);queued.clear();completed.clear();fixtureRejectedReceipts.clear();}pumpEntered=CreateEventW(nullptr,TRUE,FALSE,nullptr);pumpRelease=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+  SensorPort::revokeDuringInterval=false;rejectMailboxAtReset=false;coldStartDeferred=false;coldStartPowerCut=false;holdNextPumpReturn=false;commandPumpEntered=CreateEventW(nullptr,TRUE,FALSE,nullptr);commandPumpRelease=CreateEventW(nullptr,TRUE,FALSE,nullptr);useActualResubscribe=false;retainActualRevoke=false;injectNewResumeAtRetry=false;g_gyroSensor={};g_accelSensor={};recoveryLogCalls=0;recoveryLogsUnlocked=0;throwRecoveryLog=false;holdFailurePost=false;failNextThreadCreate=false;failurePostEntered=CreateEventW(nullptr,TRUE,FALSE,nullptr);failurePostRelease=CreateEventW(nullptr,TRUE,FALSE,nullptr);resetRecovery();g_captureGeneration=7;fixturePower=100;failRecoveryPost=false;clearDebt();g_inputCaptureStop=false;g_sensorUnsubscribeRetained=false;g_gyroReadingChangedSubscribed=false;g_accelReadingChangedSubscribed=false;g_msiSensorApiProvider.setDebt(false);g_hcWindowsSensorApiProvider.setDebt(false);throwCompletedLog=false;throwCommandLog=false;throwCreateLog=false;throwEarlyLog=false;throwOwnerLog=false;throwSelectionClose=false;failThreadClose=false;threadsCreated=0;firstPump=true;failCom=false;failPump=false;failThreadWait=false;throwQueuedLog=false;throwResume=false;failedSignals=0;signalAttempts=0;resumeCalls=0;subscribed=0;stopCalls=0;comInitializations=0;comReturns=0;staMessages=0;pumpCalls=0;loggerUnlocked=0;staThreadId=0;arms=0;independentProjection=0;g_exitRequested=false;g_inputCaptureReady=true;g_sensorSuspendCallbackActive=false;g_sensorPowerPausePending=false;g_inputCaptureSensorsSuspended=true;g_powerLifecycle=PowerLifecycle::Ready;g_idleSessionDisplayState=1;g_idleLegacyMonitorState=1;g_sleepPowerRedeliveryArmed=false;g_sharedPowerProjectionPending=false;{std::lock_guard<std::mutex> lock(logMx);queued.clear();completed.clear();fixtureRejectedReceipts.clear();}pumpEntered=CreateEventW(nullptr,TRUE,FALSE,nullptr);pumpRelease=CreateEventW(nullptr,TRUE,FALSE,nullptr);
   fixtureResetPublicPower();
  }
  ~WorkerScope(){
@@ -402,7 +421,7 @@ int main(int argc,char** argv){
  });
  cases.emplace_back("pump-exit-settles-accepted-work",[]{start();failedSignals=1;inputCaptureResumeSensorsForPower();const auto ticket=debt();failPump=true;release();check(::WaitForSingleObject(g_sensorThread,2500)==WAIT_OBJECT_0,"actual failed pump returns thread");check(inspect(g_sensorThreadMailbox,ticket)==ymcc::sensors::ThreadMailbox::Result::Exited,"unstarted request has actual Exited fact");const auto oldThread=g_sensorThread;repairOriginalSignal();check(!debt()&&g_sensorThread==oldThread&&signalAttempts==1,"retry does not revive exited owner");check(inputCaptureSensorThreadEnsure(),"Ensure alone reaps exited owner and opens new STA");inputCaptureResumeSensorsForPower(true);until([]{return completedCount()==1;});check(resumeCalls==1&&subscribed==1,"new explicit current Resume heals after pump exit");});
  cases.emplace_back("com-init-exit-settles-accepted-work",[]{failCom=true;start();failedSignals=1;inputCaptureResumeSensorsForPower();const auto ticket=debt();release();check(::WaitForSingleObject(g_sensorThread,2500)==WAIT_OBJECT_0,"failed initialization returns actual thread");check(inspect(g_sensorThreadMailbox,ticket)==ymcc::sensors::ThreadMailbox::Result::Exited,"queued request after early failure is Exited");repairOriginalSignal();check(!debt()&&comInitializations==0,"no invented COM completion");check(inputCaptureSensorThreadEnsure(),"explicit Ensure reopens after actual exit");inputCaptureResumeSensorsForPower(true);until([]{return completedCount()==1;});check(subscribed==1,"fresh explicit Resume after early initialization exit");});
- cases.emplace_back("unknown-wait-retains-owner",[]{start();failedSignals=1;inputCaptureResumeSensorsForPower();const auto ticket=debt();const auto thread=g_sensorThread,wake=g_sensorThreadWake;failThreadWait=true;tick();check(debt()==ticket&&g_sensorThread==thread&&g_sensorThreadWake==wake&&signalAttempts==1,"unknown wait never replaces or signals borrowed owner");check(!inputCaptureSensorThreadEnsure(),"actual Ensure rejects unknown wait");failThreadWait=false;release();check(inputCaptureSensorThreadPostPower(SensorThreadRequest::Resubscribe),"fresh signal can deliver existing FIFO");until([]{return completedCount()>=1&&resumeCalls>=2;});check(!debt()&&subscribed==1,"later valid owner signal clears transport debt");});
+ cases.emplace_back("unknown-wait-retains-owner",[]{start();failedSignals=1;inputCaptureResumeSensorsForPower();const auto ticket=debt();const auto thread=g_sensorThread,wake=g_sensorThreadWake;failThreadWait=true;tick();check(debt()==ticket&&g_sensorThread==thread&&g_sensorThreadWake==wake&&signalAttempts==1,"unknown wait never replaces or signals borrowed owner");check(!inputCaptureSensorThreadEnsure(),"actual Ensure rejects unknown wait");failThreadWait=false;release();repairOriginalSignal();until([&]{return inspect(g_sensorThreadMailbox,ticket)==ymcc::sensors::ThreadMailbox::Result::Completed;});check(!debt()&&subscribed==1&&signalAttempts==2&&resumeCalls==1&&queuedCount()==1,"valid wait lets transport repair deliver the original FIFO ticket once");});
  cases.emplace_back("diagnostic-failure-preserves-admission",[]{start();throwQueuedLog=true;inputCaptureResumeSensorsForPower();check(!g_inputCaptureSensorsSuspended&&queuedCount()==1,"throwing diagnostic cannot reject accepted work");check(loggerUnlocked==1,"diagnostics execute outside lifetime mutex");check(arms==0,"healthy transport never arms repair timer");release();until([]{return completedCount()==1;});check(resumeCalls==1,"diagnostic failure does not duplicate command");});
  cases.emplace_back("power-blocks-then-new-resume",[]{start();g_powerLifecycle=PowerLifecycle::Suspended;inputCaptureResumeSensorsForPower();g_powerLifecycle=PowerLifecycle::Ready;g_idleSessionDisplayState=0;inputCaptureResumeSensorsForPower();check(queuedCount()==0&&g_inputCaptureSensorsSuspended,"actual power/display predicates reject stale Resume");g_idleSessionDisplayState=1;inputCaptureResumeSensorsForPower();release();until([]{return completedCount()==1;});check(queuedCount()==1&&subscribed==1,"new admitted current Resume continues");});
  cases.emplace_back("suspend-truncates-queued-resume",[]{
@@ -476,10 +495,10 @@ int main(int argc,char** argv){
 
  cases.emplace_back("spent-auto-attempt-remains-explicitly-recoverable",[]{start();failedSignals=1;throwResume=true;inputCaptureResumeSensorsForPower();const auto original=debt();actualSetEvent(g_sensorThreadWake);release();awaitFailed(original);throwResume=true;SendMessageW(g_hwnd,kSharedPowerStateMessage,0,0);until([]{return completedCount()==2&&recoveryPending()!=0;});pumpGuiUntil([]{return recoveryPending()==0;});check(g_inputCaptureSensorsSuspended&&queuedCount()==2&&resumeCalls==2,"exhausted retry keeps truthful paused admission instead of healthy latch");inputCaptureResumeSensorsForPower();until([]{return completedCount()==3;});check(queuedCount()==3&&resumeCalls==3&&threadsCreated==1&&!g_inputCaptureSensorsSuspended,"later valid actual Resume can heal after automatic budget is spent");});
  cases.emplace_back("capture-ready-cross-thread-admission-is-atomic",[]{check(atomicReadiness(g_inputCaptureReady),"actual production capture readiness declaration is atomic");start();failedSignals=1;throwResume=true;inputCaptureResumeSensorsForPower();const auto original=debt();actualSetEvent(g_sensorThreadWake);release();awaitFailed(original);std::thread lifecycle([]{g_inputCaptureReady=false;});lifecycle.join();SendMessageW(g_hwnd,kSharedPowerStateMessage,0,0);check(!inputCaptureSensorPowerWorkWanted()&&queuedCount()==1&&recoveryPending()==0,"actual lifecycle false publication revokes failed current demand");g_inputCaptureReady=true;inputCaptureResumeSensorsForPower();until([]{return completedCount()==2;});check(threadsCreated==1&&resumeCalls==2,"fresh ready publication and explicit Resume keep original STA");});
- cases.emplace_back("deferred-start-is-not-successful-ack",[]{start();g_inputCaptureSensorsSuspended=false;coldStartDeferred=true;release();check(!inputCaptureSensorThreadPost(SensorThreadRequest::Start),"actual STA Start ACK remains failed for deferred provider admission");check(g_inputCaptureSensorsSuspended&&threadsCreated==1&&subscribed==0,"deferred Start preserves original owner and truthful paused admission");});
+ cases.emplace_back("deferred-start-is-not-successful-ack",[]{start();g_inputCaptureSensorsSuspended=false;coldStartDeferred=true;release();check(!fixturePostStart(&inputCaptureSensorThreadPost,g_sensorActivePower.load()),"actual STA Start ACK remains failed for deferred provider admission");check(g_inputCaptureSensorsSuspended&&threadsCreated==1&&subscribed==0,"deferred Start preserves original owner and truthful paused admission");});
  cases.emplace_back("already-power-paused-start-preserves-capture-owner",[]{start();g_powerLifecycle=PowerLifecycle::Suspended;g_inputCaptureSensorsSuspended=true;release();check(inputCaptureSensorThreadPost(SensorThreadRequest::Start),"original power-paused Start remains acknowledged without sensor admission");check(g_inputCaptureSensorsSuspended&&subscribed==0&&threadsCreated==1,"paused Start retains input owner and zero sensor subscription");});
  cases.emplace_back("already-user-paused-start-remains-noop",[]{start();g_inputCaptureSensorsSuspended=true;release();check(inputCaptureSensorThreadPost(SensorThreadRequest::Start),"already user-paused Start preserves existing no-op receipt");check(g_inputCaptureSensorsSuspended&&subscribed==0,"no-op Start cannot override explicit sensor pause");});
- cases.emplace_back("suspend-during-start-is-restricted-completion",[]{start();g_inputCaptureSensorsSuspended=false;coldStartPowerCut=true;release();check(inputCaptureSensorThreadPost(SensorThreadRequest::Start),"power cutoff during Start preserves restricted capture completion");check(g_powerLifecycle==PowerLifecycle::Suspended&&g_inputCaptureSensorsSuspended&&subscribed==0,"mid-start power cutoff never grants sensor admission");});
+ cases.emplace_back("suspend-during-start-is-restricted-completion",[]{start();g_inputCaptureSensorsSuspended=false;coldStartPowerCut=true;release();check(fixturePostStart(&inputCaptureSensorThreadPost,g_sensorActivePower.load()),"power cutoff during Start preserves restricted capture completion");check(g_powerLifecycle==PowerLifecycle::Suspended&&g_inputCaptureSensorsSuspended&&subscribed==0,"mid-start power cutoff never grants sensor admission");});
  // Public-scope additions stay after every original case; no old assertion is removed.
  cases.emplace_back("public-late-optional-enable-after-resume",[]{
   start();g_inputCaptureReady=false;g_inputCaptureSensorsSuspended=true;
@@ -671,6 +690,88 @@ int main(int argc,char** argv){
   until([]{return completedCount()==2&&subscribed==1;});
   check(threadsCreated==2&&recoveryPending()==0&&inspect(g_sensorThreadMailbox,ticket)==ymcc::sensors::ThreadMailbox::Result::Failed,
       "replacement settles once and preserves the old failed ticket");
+ });
+ cases.emplace_back("queued-start-cannot-borrow-successor-power",[]{
+  start();g_inputCaptureSensorsSuspended=false;
+  const auto original=g_sensorActivePower.load();bool receipt=false;
+  std::thread poster([&]{receipt=fixturePostStart(&inputCaptureSensorThreadPost,original);});
+  const auto end=GetTickCount64()+1000;while(!g_sensorThreadMailbox.hasQueuedWork()&&GetTickCount64()<end)Sleep(1);
+  const bool queuedBeforeRevocation=g_sensorThreadMailbox.hasQueuedWork();
+  g_sharedPowerRevocations.revoke();const auto successor=fixtureSensorPublicScope();g_sensorActivePower.store(successor);
+  release();poster.join();
+  check(queuedBeforeRevocation&&original&&successor&&original->power().generation==successor->power().generation&&!original->current(),"old Start was queued before a same-generation power replacement");
+  check(receipt&&subscribed==0&&g_sensorActivePower.load()==successor,"superseded Start acknowledges capture only and cannot start under successor scope");
+  check(fixturePostStart(&inputCaptureSensorThreadPost,successor)&&subscribed==1,"fresh Start can use its own scope on the same STA");
+ });
+ cases.emplace_back("queued-calibration-resubscribe-cannot-borrow-successor-power",[]{
+  start();g_inputCaptureSensorsSuspended=false;
+  const auto original=g_sensorActivePower.load();bool receipt=false;
+  std::thread poster([&]{receipt=inputCaptureSensorThreadPost(SensorThreadRequest::Resubscribe);});
+  const auto end=GetTickCount64()+1000;while(!g_sensorThreadMailbox.hasQueuedWork()&&GetTickCount64()<end)Sleep(1);
+  const bool queuedBeforeRevocation=g_sensorThreadMailbox.hasQueuedWork();
+  g_sharedPowerRevocations.revoke();const auto successor=fixtureSensorPublicScope();g_sensorActivePower.store(successor);
+  release();poster.join();
+  check(queuedBeforeRevocation&&original&&successor&&original->power().generation==successor->power().generation&&!original->current(),"old calibration Resubscribe queued before same-generation scope replacement");
+  check(receipt&&resumeCalls==0&&subscribed==0&&recoveryPending()==0,"old calibration Resubscribe remains a no-op, with no sleep replay debt");
+  check(inputCaptureSensorThreadPost(SensorThreadRequest::Resubscribe)&&resumeCalls==1&&subscribed==1,"fresh calibration can submit a new scoped Resubscribe");
+ });
+ cases.emplace_back("queued-calibration-resubscribe-retires-on-publication-only-change",[]{
+  start();g_inputCaptureSensorsSuspended=false;
+  const auto owner=g_sensorActivePower.load();using namespace ymcc::inputHost::sharedPower;
+  const auto submitted=Scope::create(&readSharedSystemPower,g_sharedPowerRevocations,true,Use::Lifecycle,&owner->power());
+  check(submitted&&submitted->current(),"calibration begins with an exact published scope");
+  std::thread poster([&]{inputCaptureSensorThreadPost(SensorThreadRequest::Resubscribe,submitted);});
+  const auto end=GetTickCount64()+1000;while(!g_sensorThreadMailbox.hasQueuedWork()&&GetTickCount64()<end)Sleep(1);
+  const bool calibrationQueued=g_sensorThreadMailbox.hasQueuedWork();++fixturePublicPublication;
+  release();poster.join();
+  check(calibrationQueued&&owner->current()&&!submitted->current(),"publication changes without replacing the active sensor owner");
+  check(resumeCalls==0&&subscribed==0&&recoveryPending()==0,"retired calibration has no resubscribe or recovery effects");
+  check(!inputCaptureSensorThreadPost(SensorThreadRequest::Resubscribe,submitted)&&resumeCalls==0,"stale calibration is also rejected before queueing");
+  ymcc::sleeppower::SharedPowerV1 latest;
+  check(ymcc::sleeppower::capturePower(&readSharedSystemPower,latest),"fresh publication is available");
+  const auto fresh=Scope::create(&readSharedSystemPower,g_sharedPowerRevocations,true,Use::Lifecycle,&latest);
+  check(fresh&&inputCaptureSensorThreadPost(SensorThreadRequest::Resubscribe,fresh)&&resumeCalls==1&&subscribed==1,"fresh calibration can refresh the same sensor owner");
+ });
+ cases.emplace_back("calibration-publication-retires-during-actual-resubscribe",[]{
+  start();g_inputCaptureSensorsSuspended=false;useActualResubscribe=true;
+  g_gyroSensor.present=g_accelSensor.present=true;SensorPort::revokeDuringInterval=true;
+  const auto owner=g_sensorActivePower.load();using namespace ymcc::inputHost::sharedPower;
+  const auto submitted=Scope::create(&readSharedSystemPower,g_sharedPowerRevocations,true,Use::Lifecycle,&owner->power());
+  check(submitted&&submitted->current(),"calibration enters same-object resubscribe with a current publication");
+  release();const bool accepted=inputCaptureSensorThreadPost(SensorThreadRequest::Resubscribe,submitted);
+  check(resumeCalls==1&&!accepted&&owner->current()&&!submitted->current(),"mid-call revocation retires only the calibration command and fails its acknowledgement");
+  check(g_gyroSensor.subscriptions==0&&g_accelSensor.subscriptions==0&&recoveryPending()==0,"late interval return cannot subscribe or create sleep recovery debt");
+ });
+ cases.emplace_back("calibration-failed-signal-redelivers-original-ticket",[]{
+  start();g_inputCaptureSensorsSuspended=false;failedSignals=1;
+  const auto owner=g_sensorActivePower.load();using namespace ymcc::inputHost::sharedPower;
+  const auto permit=Scope::create(&readSharedSystemPower,g_sharedPowerRevocations,true,Use::Lifecycle,&owner->power());
+  check(permit&&permit->current(),"calibration has its own publication before posting");
+  bool receipt=false;std::thread poster([&]{receipt=inputCaptureSensorThreadPost(SensorThreadRequest::Resubscribe,permit);});
+  const auto end=GetTickCount64()+1100;while(!signalAttempts&&GetTickCount64()<end)Sleep(1);
+  const auto original=debt();
+  release();if(original)repairOriginalSignal();else actualSetEvent(g_sensorThreadWake); // Drain the before-control without a timeout.
+  poster.join();
+  check(original&&original->request==SensorThreadRequest::Resubscribe&&original->scope.calibrationPower==permit,
+    "failed signal retains the exact already accepted calibration ticket");
+  check(receipt&&resumeCalls==1&&subscribed==1&&signalAttempts==2&&!debt()&&recoveryPending()==0,
+    "redelivery signals the same owner without resubmitting calibration or creating recovery work");
+ });
+ cases.emplace_back("calibration-failed-signal-retired-before-redelivery",[]{
+  start();g_inputCaptureSensorsSuspended=false;failedSignals=1;
+  const auto owner=g_sensorActivePower.load();using namespace ymcc::inputHost::sharedPower;
+  const auto permit=Scope::create(&readSharedSystemPower,g_sharedPowerRevocations,true,Use::Lifecycle,&owner->power());
+  check(permit&&permit->current(),"original calibration publication admitted before signal loss");
+  bool receipt=true;std::thread poster([&]{receipt=inputCaptureSensorThreadPost(SensorThreadRequest::Resubscribe,permit);});
+  const auto end=GetTickCount64()+1100;while(!signalAttempts&&GetTickCount64()<end)Sleep(1);
+  const auto original=debt();++fixturePublicPublication;
+  release();if(original)repairOriginalSignal();else actualSetEvent(g_sensorThreadWake);
+  poster.join();
+  check(original&&owner->current()&&!permit->current()&&signalAttempts==2,
+    "late publication retires calibration without changing the live STA or its transport debt");
+  check(!receipt&&inspect(g_sensorThreadMailbox,original)==ymcc::sensors::ThreadMailbox::Result::Failed&&
+    resumeCalls==0&&subscribed==0&&!debt()&&recoveryPending()==0,
+    "transport returns only the retired ticket and does not revive work under the new publication");
  });
  if(argc>2){DestroyWindow(g_hwnd);return 2;}const std::string argument=argc==2?argv[1]:"";const bool suffix=argument.starts_with("from:");const auto selected=suffix?argument.substr(5):argument;if(argc==2&&std::none_of(cases.begin(),cases.end(),[&](const auto& c){return c.first==selected;})){DestroyWindow(g_hwnd);return 2;}
  json names=json::array(),failures=json::array();bool suffixReached=false;for(const auto& c:cases){if(c.first==selected)suffixReached=true;if(argc==2&&!(suffix?suffixReached:c.first==selected))continue;try{WorkerScope worker;c.second();names.push_back(c.first);}catch(const std::exception& e){names.push_back(c.first);failures.push_back({{"case",c.first},{"message",e.what()}});break;}}

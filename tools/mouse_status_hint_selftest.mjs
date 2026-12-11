@@ -113,6 +113,13 @@ export async function verifyMouseStatusHint(root) {
  need(mouseModeState.value.sequence===120&&suppressed===false&&updates===beforeLate,'late-on-cannot-suppress-gamepad-after-new-off');
  need(acceptMouseModeState({...base,on:true,sequence:121})===true&&suppressed===true,'new-on-updates-gamepad-from-shared-state');
  need(acceptMouseModeState({...base,on:false,sequence:120})===false&&suppressed===true,'late-off-cannot-release-new-on');
+ const currentPublication=mouseModeState.value,beforeDuplicate=updates;
+ need(acceptMouseModeState({...base,on:true,sequence:121})===true&&mouseModeState.value===currentPublication&&updates===beforeDuplicate,
+  'compatibility-copy-of-same-publication-is-admitted-without-notifying-watchers');
+ need(acceptMouseModeState({...base,on:true,sequence:121,noticePowerScope:[1,0,2]})===true&&updates===beforeDuplicate+1,
+  'same-sequence-new-power-scope-still-notifies-watchers');
+ need(acceptMouseModeState({...base,on:true,sequence:121,noticePowerScope:[1,0,2]})===true&&updates===beforeDuplicate+1,
+  'same-power-scope-by-value-does-not-notify-watchers');
  stop();const beforeStop=updates;acceptMouseModeState({...base,on:false,sequence:122});need(updates===beforeStop,'gamepad-state-observer-disposes-without-polling');
  return {status:'PASS',cases:cases.length,matrixCases,modeMatrixCases,names:cases,consumer:'compiled-production-hint-controller-presentation-preferences-feedback;injected-clock'};
 }

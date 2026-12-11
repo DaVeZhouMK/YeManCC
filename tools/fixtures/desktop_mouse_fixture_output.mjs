@@ -1,15 +1,23 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import {calibrationFixtureChildEnvironment} from './hc_reviewed_calibration/toolchain.mjs';
 
 export function withDesktopMouseFixtureOutput(root, explicit, prefix, run){
   const workspace=path.resolve(root,'../../..');
-  const out=explicit ? freshOutput(explicit) : fs.mkdtempSync(path.join(checkedPath(workspace),prefix));
+  assert.match(prefix,/^[a-zA-Z0-9_-]+$/,'Fixture prefix must be a single path segment');
+  const scratch=path.join(workspace,'Temp');
+  if(!explicit){
+    checkedPath(scratch);
+    fs.mkdirSync(scratch,{recursive:true});
+    checkedPath(scratch);
+  }
+  const out=explicit ? freshOutput(explicit) : fs.mkdtempSync(path.join(scratch,prefix));
   try {
     return run(out);
   } finally {
     if(!explicit){
-      assert.equal(path.dirname(checkedPath(out)),workspace,'Unexpected temporary output parent');
+      assert.equal(path.dirname(checkedPath(out)),scratch,'Unexpected temporary output parent');
       fs.rmSync(out,{recursive:true});
       assert.ok(!fs.existsSync(out),'Temporary output was not removed');
     }
@@ -40,6 +48,6 @@ export function withDesktopMouseFixtureOutput(root, explicit, prefix, run){
   }
 }
 
-export function desktopMouseFixtureEnv(out){
-  return {...process.env,TEMP:out,TMP:out,TMPDIR:out};
+export function desktopMouseFixtureEnv(out, inherited=process.env){
+  return calibrationFixtureChildEnvironment(out,inherited);
 }

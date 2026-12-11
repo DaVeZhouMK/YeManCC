@@ -48,7 +48,15 @@ class Overlay {
  Config config;ComPtr<ICoreWebView2Environment> environment;std::shared_ptr<State> current;int nextId=1;
  bool owns(const std::shared_ptr<State>& s)const{return current==s&&!s->closed;}
  bool permitted()const{return !config.powerCurrent||config.powerCurrent();}
- void send(const std::shared_ptr<State>& s,const std::string& event,const Json& data){if(owns(s)&&s->view)s->view->PostWebMessageAsJson(wide(Json{{"event",event},{"data",data}}.dump()).c_str());}
+ void send(const std::shared_ptr<State>& s,const std::string& event,const Json& data){
+  // Closing is cleanup, not a grant to deliver input or results. Check the
+  // original overlay permit again after serialization and UTF-16 conversion.
+  const bool closing=event=="radial.closing";
+  const auto canPost=[&]{return owns(s)&&s->view&&(closing?s->closing:!s->closing&&permitted());};
+  if(!canPost())return;
+  const auto message=wide(Json{{"event",event},{"data",data}}.dump());
+  if(canPost())s->view->PostWebMessageAsJson(message.c_str());
+ }
  void feedbackOpen(const std::shared_ptr<State>& s){
   if(!s->feedbackOpened&&s->ready&&s->feedbackPresented&&s->feedbackRegions&&!s->closing&&permitted()&&
      IsWindowVisible(s->window)&&IsWindowVisible(s->inputWindow)){
@@ -177,6 +185,10 @@ class Overlay {
 public:
  void initialize(ICoreWebView2Environment* env,Config c){environment=env;config=std::move(c);}
  bool active()const{return static_cast<bool>(current);}
+ bool admitsSystemLevel(int id,const std::string& nonce,bool write)const{
+  const auto s=current;
+  return s&&s->id==id&&s->nonce==nonce&&!s->closed&&!s->closing&&GetTickCount64()<=s->deadline&&(!write||s->ready)&&permitted();
+ }
  Json create(const std::string& nonce,const Json& payload,const std::string& source,int x=0,int y=0){
   if(current)throw std::runtime_error("A wheel already owns input");if(!permitted())throw std::runtime_error("Wheel power was revoked");if(!environment||!config.serve||!config.inputRuntime||!desktophud::tokenValid(nonce))throw std::runtime_error("Wheel runtime unavailable");
   auto s=std::make_shared<State>();s->owner=this;s->nonce=nonce;s->id=nextId++;s->payload=payload;s->deadline=GetTickCount64()+12000;

@@ -977,7 +977,7 @@ export async function trainerRecoveryTests(out,{caseFilter=null}={}){
  await check('lifecycle: automatic owner remains paused through game and preference events until resume',async()=>{
   for(const gate of ['notification-pending','writes-blocked','webview-confirmation']){
    const f=await createTrainerRecoveryFixture({separatePowerClock:true});
-   const admitted={known:true,phase:'ready',generation:7,publicationRevision:1,observedNotificationSequence:4,hardwareWritesAllowed:true,notificationPending:false,inputReady:false};
+   const admitted={known:true,phase:'ready',generation:7,suspendSerial:0,publicationRevision:1,observedNotificationSequence:4,hardwareWritesAllowed:true,notificationPending:false,inputReady:false};
    const current={...admitted,...(gate==='notification-pending'?{notificationPending:true}:gate==='writes-blocked'?{hardwareWritesAllowed:false}:{})};
    f.fx.power=current;f.fx.seedIndex();f.fx.game=game();f.fx.autoEnabled=true;
    const detach=gate==='webview-confirmation'?f.lifecycle.subscribeTrainerLifecycle(()=>{}):f.sharedPower.onSharedPowerLifecycle(()=>{});
@@ -1048,6 +1048,26 @@ export async function trainerRecoveryTests(out,{caseFilter=null}={}){
     noSideEffects(f);
    }finally{finish();rejectOld?.(Error('fixture disposed'));await flush();assert.equal(f.fx.timers.size,0);f.fx.dispose();}
   }
+ });
+ await check('lifecycle: durable OFF after a retired receipt disarms both automatic trainer timers',async()=>{
+  const f=await createTrainerRecoveryFixture({separatePowerClock:true});
+  f.fx.autoEnabled=true;f.fx.autoPersisted=true;f.fx.game=game();f.fx.seedIndex();
+  const stop=f.auto.startGameTrainerAutoPrepare();
+  const publish=async state=>{f.fx.power=state;for(const cb of [...f.fx.events.get('ipc:power.lifecycleChanged')||[]])cb({detail:state});await flush();};
+  let release;
+  let reads=0;
+  try{
+   await flush();assert.equal(f.fx.timers.size,2);
+   await publish({...f.fx.power,phase:'suspending',generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2,hardwareWritesAllowed:false});
+   assert.equal(f.fx.timers.size,0);
+   f.fx.autoPersisted=false; // Old cache remains ON because its write receipt was retired.
+   f.fx.trainerPreferencesHook=async()=>{reads++;await new Promise(resolve=>{release=resolve;});};
+   await publish({...f.fx.power,phase:'ready',observedNotificationSequence:3,publicationRevision:3,hardwareWritesAllowed:true});
+   assert.equal(reads,1);assert.equal(f.fx.timers.size,0);
+   await f.fx.advance(30000);assert.equal(f.fx.timers.size,0);noSideEffects(f);
+   release();release=null;await flush();assert.equal(f.fx.timers.size,0);
+   await f.fx.advance(86400000);assert.equal(reads,1);noSideEffects(f);
+  }finally{stop();release?.();await flush();f.fx.dispose();}
  });
  await check('lifecycle: same-scope Ready recheck recovers automatic preferences once',async()=>{
   for(const mode of ['settled','in-flight','retry-fails','suspend','stop']){

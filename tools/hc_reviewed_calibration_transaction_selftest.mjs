@@ -2,11 +2,13 @@ import {wireDefaultWindowsMotion,wireWindowsCalibrationContext,copyWindowsCalibr
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import fs from 'node:fs';import path from 'node:path';import {fileURLToPath} from 'node:url';import {createHash} from 'node:crypto';import {spawnSync} from 'node:child_process';import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';import {closeBrace} from './fixtures/hc_remaining_model_capabilities/expectations.mjs';
 const allWindows=process.argv.includes('--all-windows-models'),legacyStorage=process.argv.includes('--legacy-storage-only');
+const compactLegacy=process.argv.includes('--compact-legacy-evidence');
+if(compactLegacy&&(!legacyStorage||!process.env.YMCC_CALIBRATION_TRANSACTION_ROOT))throw Error('Compact mode requires legacy storage and an explicit G workspace Evidence root');
 if(legacyStorage&&allWindows)throw Error('Legacy storage mode does not claim model qualification');
 const runner=fileURLToPath(import.meta.url),repo=path.resolve(path.dirname(runner),'..'),workspace=path.resolve(repo,'../../..'),legacyRoot=path.join(workspace,'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/'+(allWindows?'WindowsSourceCalibration':'WindowsCalibrationCommit')),root=process.env.YMCC_CALIBRATION_TRANSACTION_ROOT?path.resolve(process.env.YMCC_CALIBRATION_TRANSACTION_ROOT):legacyRoot,out=path.join(root,new Date().toISOString().replace(/[:.]/g,'-')+'-'+process.pid);
 if(process.env.YMCC_CALIBRATION_TRANSACTION_ROOT){const allowed=path.join(workspace,'Testing/YMCC/Evidence');const relative=path.relative(allowed,root);if(!relative||relative.startsWith('..')||path.isAbsolute(relative))throw Error('Explicit calibration evidence must be an owned child of core Evidence');}
 fs.mkdirSync(root,{recursive:true});if(fs.realpathSync(root).toLowerCase()!==path.resolve(root).toLowerCase())throw Error('Calibration evidence root aliases another path');fs.mkdirSync(out);
-const args=process.argv.slice(2).filter(a=>a!=='--all-windows-models'&&a!=='--legacy-storage-only');if(args.length>1)throw Error('Extra arguments');const control=args[0]||'';if((legacyStorage&&control)||!['','--source-guard-removed','--save-receipt-spoofed'].includes(control))throw Error('Unknown control');
+const args=process.argv.slice(2).filter(a=>a!=='--all-windows-models'&&a!=='--legacy-storage-only'&&a!=='--compact-legacy-evidence');if(args.length>1)throw Error('Extra arguments');const control=args[0]||'';if((legacyStorage&&control)||!['','--source-guard-removed','--save-receipt-spoofed'].includes(control))throw Error('Unknown control');
 const sha=b=>createHash('sha256').update(b).digest('hex'),read=p=>JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,'')),inputs=[];const freeze=p=>{const b=fs.readFileSync(p);inputs.push({path:p,sha256:sha(b)});return b;};
 const result={schema:1,status:'running',control,allWindows,legacyStorage,configurations:[],newProductDlls:[],hardwareIo:false,normalAppStarted:false,realCalibrationFileTouched:false};const save=()=>fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify(result,null,2)+'\n');save();
 function run(exe,args,log,env=process.env,expected=0){const r=spawnSync(exe,args,{cwd:out,windowsHide:true,env,encoding:'utf8',timeout:60000,maxBuffer:16*1024*1024});fs.writeFileSync(path.join(out,log),(r.stdout||'')+(r.stderr||'')+(r.error?.stack||''));if(r.status!==expected)throw Error(log+': '+r.status);return r;}
@@ -20,10 +22,13 @@ try{
   const bindings=names.map(name=>extract(source,name));result.bindings=bindings.map(({code,...meta})=>meta);
   const tick=extract(source,'inputCaptureGyroCalibrationTick').code;
   const begin=tick.indexOf('case GyroCalibStage::ApplyOffset: {');if(begin<0)throw Error('Legacy ApplyOffset case missing');const open=tick.indexOf('{',begin),body=tick.slice(begin,closeBrace(tick,open)+1);
-  result.applyOffsetSha256=sha(body);result.scope='production legacy storage and actual ApplyOffset case; no model/source qualification, DLL or sensor math';
+  result.applyOffsetSha256=sha(body);result.scope='actual shared storage writer, legacy ApplyOffset and reviewed finalizer receipt consumer; no model/source qualification, DLL or sensor math';
   const trust=source.split(/\r?\n/).find(line=>line.startsWith('static constexpr float kCalibTrustedConfidence ='));if(!trust)throw Error('Actual trust declaration missing');
   let fixture=freeze(path.join(repo,'tools/fixtures/hc_reviewed_calibration_transaction/legacy_storage.cpp')).toString('utf8');
   fixture=fixture.replace('// @@STORAGE_FUNCTIONS@@',bindings.map(item=>item.code).join('\n')).replace('// @@TRUST_DECLARATION@@',trust).replace('// @@ACTUAL_APPLY_OFFSET@@',body).replace('// @@LEGACY_STORAGE_STORM@@',freeze(path.join(repo,'tools/fixtures/hc_reviewed_calibration_transaction/legacy_storage_cases.inc')).toString('utf8'));
+  const finalizers=['inputCaptureReviewedCalibrationOwnerMatches','inputCaptureReviewedCalibrationFinish'].map(name=>extract(source,name));
+  result.finalizerBindings=finalizers.map(({code,...meta})=>meta);
+  fixture=fixture.replace('// @@ACTUAL_REVIEWED_FINALIZE@@',finalizers.map(item=>item.code).join('\n'));
   fs.writeFileSync(path.join(out,'legacy-storage.cpp'),fixture);
   const seen=new Set();const headers=name=>{const file=path.join(repo,'native',name);if(seen.has(file))return;seen.add(file);const text=freeze(file).toString('utf8');for(const match of text.matchAll(/^#include "([^"]+)"/gm)){if(fs.existsSync(path.join(repo,'native',match[1])))headers(match[1]);}};
   headers('reviewed_gyro_calibration.h');headers('hc_model_motion_catalog.h');headers('settings_baseline.h');freeze(path.join(repo,'deps/json/json.hpp'));freeze(runner);freeze(path.join(repo,'tools/fixtures/hc_reviewed_calibration/toolchain.mjs'));
@@ -31,10 +36,25 @@ try{
   for(const [name,flags]of [['Release','/O2 /DNDEBUG /MT'],['Checked','/Od /RTC1 /MTd']]){
    const dir=path.join(out,name);fs.mkdirSync(dir);const script=path.join(dir,'build.cmd');
    fs.writeFileSync(script,`${calibrationToolchainPreamble(vcvars)}cl /nologo /std:c++20 /utf-8 /EHsc ${flags} "${path.join(out,'legacy-storage.cpp')}" /I"${path.join(repo,'deps/json')}" /I"${path.join(repo,'native')}" /Fo"${path.join(dir,'legacy-storage.obj')}" /Fe"${path.join(dir,'legacy-storage.exe')}"\r\nexit /b %errorlevel%\r\n`);
-   run('cmd.exe',['/d','/c',script],name+'-build.log');const report=path.join(dir,'REPORT.json');run(path.join(dir,'legacy-storage.exe'),[report],name+'-run.log',{...process.env,LOCALAPPDATA:path.join(dir,'isolated-appdata')});
+   const confined={...process.env,TEMP:dir,TMP:dir,TMPDIR:dir,LOCALAPPDATA:path.join(dir,'isolated-appdata')};
+   for(const key of Object.keys(confined))if(/^(CL|_CL_|LINK|_LINK_)$/i.test(key))delete confined[key];
+   run('cmd.exe',['/d','/c',script],name+'-build.log',confined);const report=path.join(dir,'REPORT.json');run(path.join(dir,'legacy-storage.exe'),[report],name+'-run.log',confined);
    const data=read(report);if(data.status!=='pass')throw Error('Legacy storage assertions failed');result.configurations.push({name,report:data});save();console.log(name+': '+data.status+' '+data.checks+' checks');
   }
-  result.inputs=inputs;result.sourcesUnchanged=inputs.every(item=>sha(fs.readFileSync(item.path))===item.sha256);if(!result.sourcesUnchanged)throw Error('Source drift');result.status='pass';result.completedAt=new Date().toISOString();save();console.log('Evidence: '+out);
+  result.inputs=inputs;result.sourcesUnchanged=inputs.every(item=>sha(fs.readFileSync(item.path))===item.sha256);if(!result.sourcesUnchanged)throw Error('Source drift');
+  if(compactLegacy){
+   const checked=absolute=>{const rel=path.relative(out,absolute);if(!rel||rel.startsWith('..')||path.isAbsolute(rel)||path.relative(absolute,fs.realpathSync.native(absolute)))throw Error('Unexpected legacy cleanup target: '+absolute);return fs.lstatSync(absolute);};
+   const items=[];const scan=absolute=>{const rec=checked(absolute);if(rec.isDirectory()){for(const child of fs.readdirSync(absolute))scan(path.join(absolute,child));}
+    else if(rec.isFile()&&rec.nlink===1)items.push({file:path.relative(out,absolute),bytes:rec.size,sha256:sha(fs.readFileSync(absolute))});else throw Error('Unexpected legacy scratch output');};
+   for(const name of ['Release','Checked'])for(const leaf of ['legacy-storage.exe','legacy-storage.obj','build.cmd','isolated-appdata'])scan(path.join(out,name,leaf));
+   result.compactInventory=items;result.compactionComplete=false;save();
+   const remove=absolute=>{const rec=checked(absolute);if(rec.isDirectory()){for(const child of fs.readdirSync(absolute))remove(path.join(absolute,child));fs.rmdirSync(absolute);}
+    else {const item=items.find(entry=>entry.file===path.relative(out,absolute));if(!item||!rec.isFile()||rec.nlink!==1||rec.size!==item.bytes||sha(fs.readFileSync(absolute))!==item.sha256)throw Error('Legacy scratch drift before cleanup');fs.unlinkSync(absolute);}};
+   for(const name of ['Release','Checked'])for(const leaf of ['legacy-storage.exe','legacy-storage.obj','build.cmd','isolated-appdata'])remove(path.join(out,name,leaf));
+   for(const item of items)if(fs.existsSync(path.join(out,item.file)))throw Error('Legacy scratch remains');
+   result.compactionComplete=true;
+  }
+  result.status='pass';result.completedAt=new Date().toISOString();save();console.log('Evidence: '+out);
  }else{
  const source=freeze(path.join(repo,'native/main.cpp')).toString('utf8');const originalConsumer=process.env.YMCC_CALIBRATION_CONSUMER_ROOT?path.resolve(process.env.YMCC_CALIBRATION_CONSUMER_ROOT):path.join(workspace,'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/ReviewedRuntime/consumer-R3');let base=freeze(path.join(originalConsumer,'motion_consumer.cpp')).toString('utf8');const at=base.lastIndexOf('int main(');if(at<0)throw Error('Fixture Main');base=base.slice(0,at).replaceAll('struct MockCaptureState { bool enabled=true; };','struct MockCaptureState { bool enabled=true; bool autoCalibrate=false; };').replaceAll('static bool g_gmGetCal=true;','static void(__cdecl *g_gmGetCal)(void*,float*,float*,float*)=nullptr;');
  const names=['ymSettingsArchiveFile','inputCaptureCalibrationJsonPath','inputCaptureCalibrationKeyUpper','inputCaptureHcWindowsLegacyNeeded','inputCaptureReviewedCalibrationRecipe','inputCaptureExtendedCalibrationRecipe','inputCaptureSourceQualifiedCalibrationRecipe','inputCaptureSourceQualifiedCalibrationBound','inputCaptureExtendedCalibrationSourceIdentity','inputCaptureCalibrationStorageKey','inputCaptureLoadCalibration','inputCaptureWriteReviewedCalibration','inputCaptureStoreCalibration','inputCaptureReviewedCalibrationNoteApplied','inputCaptureReviewedCalibrationSourceMatches','inputCaptureReviewedCalibrationSource','inputCaptureReviewedCalibrationObserve','inputCaptureReviewedCalibrationSourceCurrent','inputCaptureReviewedCalibrationOwnerMatches','inputCaptureReviewedCalibrationFinish','inputCaptureReviewedCalibrationReject','inputCaptureReviewedCalibrationTick','inputCaptureExtendedCalibrationInvalidateOnce','inputCaptureReviewedCalibrationRestoreOnce','inputCaptureGyroCalibrationRestoreOnce','inputCaptureGyroCalibrationTick'];

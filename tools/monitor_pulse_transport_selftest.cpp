@@ -14,6 +14,7 @@
 #include <new>
 #include <string>
 #include <vector>
+#include <utility>
 #include "__ROOT__/deps/json/json.hpp"
 using json=nlohmann::json;
 static bool tracking=false,recordMessages=true;
@@ -26,6 +27,7 @@ static void check(bool ok,const char*label){++checks;if(!ok){std::cerr<<"FAIL "<
 struct Message {int id=0;std::wstring text;bool operator==(const Message&)const=default;};
 static std::vector<Message> messages;
 static std::function<void(int)> postHook;
+static std::function<void()> conversionHook;
 static std::uint64_t checksum=0;
 struct View {
  int id=0;HRESULT result=S_OK;
@@ -47,6 +49,19 @@ static void emit(json value){ipc_emit("monitor.hudPulse",value);}
 }
 namespace after {SIDE_GLOBALS
 __AFTER__
+struct PowerPolicyWriteScope { bool permitted=true; bool current() const { return permitted; } };
+static ULONGLONG fakeTick=0;
+static HWND g_hwnd=nullptr;
+static constexpr UINT_PTR MONITOR_HUD_PULSE_TIMER_ID=10;
+static BOOL fakeKillTimer(HWND,UINT_PTR){return TRUE;}
+static ULONGLONG fakeGetTickCount64(){return fakeTick;}
+static json monitorSnapshotServeFn(){return {{"available",true},{"seq",7}};}
+#define KillTimer fakeKillTimer
+#define GetTickCount64 fakeGetTickCount64
+__PULSE__
+#undef GetTickCount64
+#undef KillTimer
+
 static void emit(json value){ipc_emit_monitor_hud_pulse(std::move(value));}
 }
 #undef SIDE_GLOBALS
@@ -107,6 +122,29 @@ int main(int argc,char**argv){
  configure({true,2,false,false});postHook=[](int id){if(id==0)before::g_children[3]->view.reset();};auto a=observe(false,event());
  postHook=[](int id){if(id==0)after::g_children[3]->view.reset();};auto b=observe(true,event());
  check(a.messages==b.messages&&a.posts==2&&b.posts==2,"later closed child is skipped in the same original broadcast order");postHook={};
+ // Compile and call the actual producer, including timeout receipts.
+ {
+  const auto run=[&](auto hook,auto afterPost,bool expired){
+   configure({true,2,false,false});messages.clear();
+   auto permit=std::make_shared<after::PowerPolicyWriteScope>();
+   after::g_monitorHudPulsePower=permit;after::g_monitorHudPulseNonce="clock-A";
+   after::g_monitorHudPulseDeadline=100;after::fakeTick=expired?100:50;
+   postHook=[&](int id){afterPost(permit,id);};
+   conversionHook=[&]{hook(permit);};
+   after::monitorHudPulseTick();conversionHook={};postHook={};
+   return messages;
+  };
+  const auto noConversion=[](const auto&){};
+  const auto noPost=[](const auto&,int){};
+  const auto revoke=[](const auto& permit){permit->permitted=false;};
+  check(run(revoke,noPost,false).empty(),"HUD source revoked after UTF16 conversion cannot post to any target");
+  const auto delivered=run(noConversion,[](const auto& permit,int id){if(id==0)permit->permitted=false;},false);
+  check(delivered.size()==1&&delivered.front().id==0,"HUD source revoked in main post cannot reach later children");
+  check(run([](const auto&){after::g_monitorHudPulsePower=std::make_shared<after::PowerPolicyWriteScope>();after::g_monitorHudPulseNonce="replacement";},noPost,false).empty(),"New lease with equal scope does not inherit old HUD event");
+  check(run(revoke,noPost,true).empty(),"Power retirement during timeout receipt must not masquerade as lease failure");
+  const auto expired=run(noConversion,noPost,true);
+  check(expired.size()==3&&expired.front().text.find(L"\"expired\":true")!=std::wstring::npos,"Current-scope real expiry still reports to ordinary recipients");
+ }
  // Ensure the caller's source cache did not move into a returned event or get modified.
  auto original=event(),keep=original;configure({true,2,false,false});after::emit(json(original));check(original==keep,"independent publisher/cache data is untouched by owned local event transfer");
  json work=json::array();

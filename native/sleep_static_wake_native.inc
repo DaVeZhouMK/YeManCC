@@ -115,6 +115,25 @@ inline bool parseOverrides(const std::string& text,std::map<std::string,Json>& o
 }
 struct Node {DEVINST dn=0;std::wstring id,service,hardware;std::set<std::wstring> labels;};
 struct Inventory {std::vector<Node> nodes;std::set<DEVINST> protectedNodes;DEVINST root=0;bool protectionReady=false;};
+inline const Node* resolveDeviceLabel(const Inventory& inv,const std::string& name,const char** blocker=nullptr) {
+    const auto label=lower(U2W(name));const Node* match=nullptr;
+    for(const auto& n:inv.nodes)if(n.labels.count(label)){
+        if(match){if(blocker)*blocker="device-label-not-unique";return nullptr;}
+        match=&n;
+    }
+    if(!match&&blocker)*blocker="device-label-not-found";
+    return match;
+}
+// Report only the reason for rejection, never the name or instance ID. The
+// exact-one name match AND original ID still gate both the read and the write.
+inline const Node* confirmDeviceTarget(const Inventory& inv,const std::string& name,const std::string& instanceId,std::string& e) {
+    const char* blocker=nullptr;
+    const auto* node=resolveDeviceLabel(inv,name,&blocker);
+    if(!node){e=blocker;return nullptr;}
+    const auto original=lower(U2W(instanceId));
+    if(original.empty()||lower(node->id)!=original){e="device-instance-id-mismatch";return nullptr;}
+    return node;
+}
 // Only a successful command may supply this snapshot. A real inventory label
 // always wins over a supported localized empty-list marker; no other locale is guessed.
 inline bool emptyArmedList(const std::vector<std::string>& ls,const Inventory& inv) {
@@ -414,11 +433,6 @@ struct Native {
         }
         out.protectionReady=true;return true;
     }
-    const Node* resolve(const Inventory& inv,const std::string& name) const {
-        const auto label=lower(U2W(name));const Node* match=nullptr;
-        for(const auto& n:inv.nodes)if(n.labels.count(label)){if(match)return nullptr;match=&n;}
-        return match;
-    }
     bool excludedPath(const Inventory& inv,const Node& node,std::string& e) const {
         if(excluded(node))return true;
         if(!inv.root){e="device-ancestor-root-unproven";return true;}
@@ -509,7 +523,7 @@ struct Native {
                 std::set<std::string> armedNames;
                 if(!parseArmed(text,inv,armedNames,deviceError))problem("devices",deviceError);
                 else if(!armedNames.empty())for(const auto& name:lines(text)) {
-                const auto* node=resolve(inv,name);
+                const auto* node=resolveDeviceLabel(inv,name);
                 const auto reason=!inv.protectionReady?"human-power-button-path-unproven":(!node?"ambiguous-device-name":(inv.protectedNodes.count(node->dn)?"human-power-button-or-ancestor":(excludedPath(inv,*node,deviceError)?"excluded-fan-or-virtual-device":"")));
                 if(*reason){protect.push_back({{"name",name},{"reason",reason}});continue;}
                 items.push_back({{"key","device\n"+W2U(lower(node->id))},{"kind","devices"},{"name",name},{"target",{{"instanceId",W2U(node->id)},{"name",name}}},{"expected",false}});
@@ -567,8 +581,7 @@ struct Native {
             const bool ok=observation?deviceObservation.observe(now,load,e):deviceObservation.refresh(now,load,e);
             if(!ok||!time(e))return false;
             const auto& snapshot=deviceObservation.value();
-            const auto* node=resolve(snapshot.inventory,target.value("name",std::string{}));
-            if(!node||lower(node->id)!=lower(U2W(target.value("instanceId",std::string{})))){e="device-name-or-instance-identity-changed";return false;}
+            if(!confirmDeviceTarget(snapshot.inventory,target.value("name",std::string{}),target.value("instanceId",std::string{}),e))return false;
             value=snapshot.armedNames.count(keyName(target["name"].get<std::string>()))!=0;return true;
         }
         e="invalid-item-kind";return false;
@@ -607,8 +620,8 @@ struct Native {
             }
             if(kind=="devices") {
                 Inventory inv;if(!inventory(inv,e))return false;
-                const auto* node=resolve(inv,t.value("name",std::string{}));
-                if(!node||lower(node->id)!=lower(U2W(t.value("instanceId",std::string{})))){e="device-identity-ambiguous";return false;}
+                const auto* node=confirmDeviceTarget(inv,t.value("name",std::string{}),t.value("instanceId",std::string{}),e);
+                if(!node)return false;
                 if(excludedPath(inv,*node,e)||(!value.get<bool>()&&(!inv.protectionReady||inv.protectedNodes.count(node->dn)))){e="protected-device-fail-safe";return false;}
                 // This changes wake permission ONLY. Never disable a devnode/router.
                 return command({value.get<bool>()?L"/deviceenablewake":L"/devicedisablewake",U2W(t["name"].get<std::string>())},out,e);

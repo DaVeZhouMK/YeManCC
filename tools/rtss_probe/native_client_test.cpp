@@ -144,6 +144,48 @@ static void verifyProfileReload(const std::wstring& root){
 }
 int wmain(int argc,wchar_t**argv){
  try {
+    if(argc==2&&!std::wcscmp(argv[1],L"--osd-support-readback-only")){
+        const auto profile=fspath::path(exe_dir())/L"fixture-osd.ini";
+        require(!fspath::exists(profile),"OSD fixture needs a clean private directory");
+        const auto check=[&](const std::string& source,bool expected){
+            {std::ofstream out(profile,std::ios::binary);out<<source;require(bool(out),"write fixture Global");}
+            const bool enabled=ymcc::rtssprofiletext::verifyOsdSupportEnabled(profile.c_str());
+            require(fspath::remove(profile),"remove fixture Global");
+            require(enabled==expected,"Global OSD support requires a unique enabled key");
+        };
+        check("[OSD]\r\nEnableOSD=1\r\n[Other]\r\nEnableOSD=0\r\n",true);
+        check("[OSD]\r\nEnableOSD=0\r\n",false);
+        check("[Other]\r\nEnableOSD=1\r\n",false);
+        check("[OSD]\r\nEnableOSD=1\r\nenableosd=0\r\n",false);
+        check("[OSD]\r\nEnableOSD=1\r\n[osd]\r\nenableosd=1\r\n",false);
+        check("[OSD]\r\nEnableOSD=1\r\n[osd]\r\nOtherSetting=1\r\n",false);
+        check("[OSD]\r\nEnableOSD=1\r\n[Other\r\nUnrelated=1\r\n",false);
+        check(ymcc::rtssprofiletext::utf16le(L"[OSD]\r\nEnableOSD=1\r\n"),true);
+        return 0;
+    }
+    if(argc==2&&!std::wcscmp(argv[1],L"--layout-readback-only")){
+        const auto config=fspath::path(exe_dir())/L"fixture-layout.ini";
+        require(!fspath::exists(config),"layout fixture needs a clean private directory");
+        const auto check=[&](const char* source,const char* expected){
+            {std::ofstream out(config,std::ios::binary);out<<source;require(bool(out),"write fixture layout");}
+            const auto result=ymcc::rtssprofiletext::verifyLayout(config.wstring(),"target.ovl");
+            require(fspath::remove(config),"remove fixture layout");
+            if(std::string(result.code)!=expected || result.ok!=(std::string(expected)=="ok"))
+                throw std::runtime_error(std::string("layout verification: expected ")+expected+", received "+result.code);
+            std::cout<<"PASS layout readback: "<<expected<<'\n';
+        };
+        check("[Settings]\r\nLayout=target.ovl\r\n[Other]\r\nLayout=untouched.ovl\r\n","ok");
+        check("[Settings]\r\nLayout=old.ovl\r\n","RTSS_CONFIG_LAYOUT_MISMATCH");
+        check("[Other]\r\nLayout=target.ovl\r\n","RTSS_CONFIG_LAYOUT_MISSING");
+        check("[Settings]\r\nLayout=target.ovl\r\nlayout=old.ovl\r\n","RTSS_CONFIG_LAYOUT_DUPLICATE");
+        check("[Settings]\r\nLayout=old.ovl\r\n[settings]\r\nlayout=target.ovl\r\n","RTSS_CONFIG_LAYOUT_DUPLICATE");
+        check("[Settings]\nLayout=target.ovl\n[settings]\nLayout=target.ovl\n","RTSS_CONFIG_LAYOUT_DUPLICATE");
+        check("[Settings]\nLayout=target.ovl\n[settings]\nOtherSetting=1\n","RTSS_CONFIG_LAYOUT_DUPLICATE");
+        check("[Settings]\n[Other\nLayout=target.ovl\n","RTSS_CONFIG_LAYOUT_MISMATCH");
+        check("[Settings]\nLayout=target.ovl\n[Other] ; ambiguous boundary\n","RTSS_CONFIG_LAYOUT_MISMATCH");
+        check("[ Settings ]\nLayout=target.ovl\n[Settings]\nLayout=target.ovl\n","RTSS_CONFIG_LAYOUT_MISMATCH");
+        return 0;
+    }
     if(argc==4&&!std::wcscmp(argv[1],L"--prepare-only")){
         const std::wstring root=argv[2], assets=argv[3];
         require(ownedProbeHost(root),"offline preparation uses only its private fixture");

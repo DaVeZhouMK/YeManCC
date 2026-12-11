@@ -8,7 +8,9 @@ param(
     [ValidateRange(1,[long]::MaxValue)][long]$InputPowerGeneration,
     [ValidateRange(1,[long]::MaxValue)][long]$MouseContextPowerGeneration,
     [switch]$IncludeRouteCounters,
-    [switch]$IncludeFseRecovery
+    [switch]$IncludeFseRecovery,
+    [switch]$IncludeSummonRecovery,
+    [switch]$IncludeExactRequests
 )
 $ErrorActionPreference='Stop'
 
@@ -249,6 +251,54 @@ function Get-AcquisitionStamp($Row,[bool]$Claimed) {
     "request:$start"
 }
 
+function Read-ExactRequests($Rows,[long]$ExportTick) {
+    $unqualified=0
+    $observations=@(foreach($entry in $Rows){
+        $row=$entry.row
+        if($row.backend -cne 'ymcc' -or $row.mode -cnotin 'auto','on'){continue}
+        $stage=Get-RequestStage $row
+        if($stage -ceq 'NO_REQUEST' -or $stage -ceq 'NOT_SUPPORTED'){continue}
+        # Use the captured request's start and power, not nearby context rows,
+        # the display clock, or the later request named by neither recovery marker.
+        if($stage -cin 'NOT_RECORDED','UNQUALIFIED' -or !(Is-UInt $row.powerGeneration) -or !$row.powerGeneration -or
+           !(Is-UInt $row.desktopIsolationRequestStartedTick) -or !$row.desktopIsolationRequestStartedTick -or
+           !(Is-UInt $row.desktopIsolationRequestPower) -or $row.desktopIsolationRequestPower -ne $row.powerGeneration){
+            ++$unqualified;continue
+        }
+        $stamp=Get-AcquisitionStamp $row ($stage -ceq 'CLAIM_MARKER')
+        # Request input <- retired/stopping/yielding is signed; the older Auto
+        # acquisition predicate only accepts nonnegative states. Check the
+        # common provenance fields explicitly for those terminal rows.
+        $identityOk=$true
+        foreach($key in 'producerPowerGeneration','observedPowerGeneration'){
+            if($row.PSObject.Properties[$key] -and (!(Is-UInt $row.$key) -or $row.$key -ne $row.powerGeneration)){$identityOk=$false}
+        }
+        $refresh=$row.desktopIsolationRefreshTick
+        if(!$identityOk -or ($row.PSObject.Properties['desktopIsolationRefreshTick'] -and
+            (!(Is-UInt $refresh) -or ($refresh -ne 0 -and $refresh -lt $row.desktopIsolationRequestStartedTick))) -or
+           ($stage -ceq 'CLAIM_MARKER' -and (!$stamp -or !$row.on -or !$row.requestedOn -or !$row.stateKnown -or $row.powerLifecycle -cne 'ready'))){
+            ++$unqualified;continue
+        }
+        $item=[ordered]@{member=$entry.member;line=$entry.line;sequence=$row.sequence;time=$row.time;
+            powerGeneration=$row.powerGeneration;requestStartedTick=$row.desktopIsolationRequestStartedTick;
+            mode=$row.mode;stage=$stage;policyReason=$row.policyReason}
+        if($null -ne $refresh){$item['refreshTick']=$refresh}
+        if($row.desktopIsolationVisibilityStarted -is [bool]){$item['visibilityStarted']=$row.desktopIsolationVisibilityStarted}
+        if(Is-UInt $row.desktopIsolationReconnectFlags){$item['reconnectFlags']=$row.desktopIsolationReconnectFlags}
+        [pscustomobject]$item
+    })
+    $requests=@(foreach($group in ($observations | Group-Object -Property powerGeneration,requestStartedTick)){
+        $first=$group.Group[0]
+        [ordered]@{powerGeneration=$first.powerGeneration;requestStartedTick=$first.requestStartedTick;
+            requestStartedAfterExport=($first.requestStartedTick -gt $ExportTick);
+            observedModes=@($group.Group.mode | Sort-Object -Unique);
+            claimMarkerRetained=('CLAIM_MARKER' -cin $group.Group.stage);rows=@($group.Group)}
+    })
+    [ordered]@{status=if($requests.Count){'EXACT_REQUEST_ROWS_RETAINED'}else{'NO_EXACT_REQUEST_ROWS'};
+        scope='Matched export writer, paired by exact request start tick and power (Auto and Manual On). Rows and their logged policy mode are observations; a request can span multiple reported modes. No timing inferred for rows relative to export. Missing rows do not establish failure. A provider claim never establishes visible movement or clicks.';
+        unqualifiedRows=$unqualified;requests=$requests}
+}
+
 function Read-AdmittedInput($Zip,[long]$Generation,[long]$ExportTick) {
     $rows=[Collections.Generic.List[object]]::new()
     $excluded=0
@@ -410,6 +460,50 @@ function Read-FseRecovery($Zip,[string[]]$Names) {
         foreignWriterRows=$foreign;unqualifiedRows=$unqualified;episodes=$episodes}
 }
 
+function Read-SummonRecovery($Zip,[string[]]$Names,[long]$ExportTick) {
+    $foreign=0;$unqualified=0
+    $markers=@(foreach($entry in (Read-Event $Zip $Names 'desktop-mouse-summon-recovery' -WithLocation)){
+        $row=$entry.row
+        if(!(Is-UInt $row.pid) -or !$row.pid -or
+           ($row.PSObject.Properties['writerPid'] -and (!(Is-UInt $row.writerPid) -or !$row.writerPid))){++$unqualified;continue}
+        if(!(Same-Writer $row)){++$foreign;continue}
+        if($row.stage -isnot [string] -or $row.stage -cnotin @('config-handoff','same-pad-cold-retry-submitted') -or
+           !(Is-UInt $row.requestStartedTick) -or !$row.requestStartedTick -or
+           !(Is-UInt $row.powerGeneration) -or !$row.powerGeneration -or !(Is-UInt $row.suspendSerial)){
+            ++$unqualified;continue
+        }
+        $marker=[ordered]@{member=$entry.member;line=$entry.line;stage=$row.stage;requestStartedTick=$row.requestStartedTick;
+            powerGeneration=$row.powerGeneration;suspendSerial=$row.suspendSerial;time=$row.time}
+        if($row.stage -ceq 'config-handoff'){
+            if($row.reason -isnot [string] -or $row.reason -cne 'retired-hid-disable-veto' -or
+               !(Is-UInt $row.isolationEdge) -or !$row.isolationEdge -or
+               $row.returnMarked -isnot [bool] -or $row.coldTimeoutAlreadyPublished -isnot [bool] -or
+               ($row.coldTimeoutAlreadyPublished -and !$row.returnMarked)){++$unqualified;continue}
+            $marker['reason']=$row.reason
+            $marker['isolationEdge']=$row.isolationEdge
+            $marker['returnMarked']=$row.returnMarked
+            $marker['coldTimeoutAlreadyPublished']=$row.coldTimeoutAlreadyPublished
+        }
+        [pscustomobject]$marker
+    })
+    # The retry marker names the OLD request, not the newly submitted request.
+    # Do not pair either marker with a later claim based on proximity in the log.
+    $episodes=@(foreach($group in ($markers | Group-Object -Property powerGeneration,suspendSerial,requestStartedTick)){
+        $handoffs=@($group.Group | Where-Object stage -CEQ 'config-handoff')
+        $retries=$group.Count-$handoffs.Count
+        $first=$group.Group[0]
+        $status=if($handoffs.Count -gt 1 -or $retries -gt 1){'AMBIGUOUS_DUPLICATE_MARKERS'}
+            elseif(!$handoffs.Count){'RETRY_MARKER_ONLY'}
+            elseif(!$handoffs[0].returnMarked){if($retries){'RETRY_WITH_UNMARKED_HANDOFF'}else{'UNMARKED_HANDOFF_ONLY'}}
+            elseif($retries){'HANDOFF_AND_RETRY_SUBMISSION_RETAINED'}else{'HANDOFF_MARKER_ONLY'}
+        [ordered]@{status=$status;requestStartedTick=$first.requestStartedTick;powerGeneration=$first.powerGeneration;
+            suspendSerial=$first.suspendSerial;requestStartedAfterExport=($first.requestStartedTick -gt $ExportTick);rows=@($group.Group)}
+    })
+    [ordered]@{status=if($episodes.Count){'MARKERS_RETAINED'}else{'NO_MATCHED_MARKERS'};
+        scope='Matched executing writer. Paired only by exact old request start tick, power generation and suspend serial. Log order is not cross-thread action order; markers can postdate export start. A submission does not identify the new claim or prove visible motion or clicks. Missing rows may reflect producer version, rotation or export timing, not recovery failure.';
+        foreignWriterRows=$foreign;unqualifiedRows=$unqualified;episodes=$episodes}
+}
+
 if(($CpuStartTick -or $CpuEndTick) -and $CpuEndTick -le $CpuStartTick){throw 'Invalid CPU tick interval.'}
 $package=[IO.Compression.ZipFile]::OpenRead((Get-Item -LiteralPath $PackageZip).FullName)
 try {
@@ -528,5 +622,7 @@ try {
     if($MouseContextPowerGeneration){$report['mouseContext']=Read-MouseContext $cycles $MouseContextPowerGeneration}
     if($IncludeRouteCounters){$report['routeCounters']=Read-RouteCounters $availability.desktopMouseRouteEvidence $op $exportTick}
     if($IncludeFseRecovery){$report['fseRecovery']=Read-FseRecovery $log $lifecycleNames}
+    if($IncludeSummonRecovery){$report['summonRecovery']=Read-SummonRecovery $log $lifecycleNames $exportTick}
+    if($IncludeExactRequests){$report['exactRequests']=Read-ExactRequests $cycles $exportTick}
     $report | ConvertTo-Json -Depth 7
 } finally {$log.Dispose()}

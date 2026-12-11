@@ -6,7 +6,9 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
-const root = process.cwd();
+const exportGate = process.argv[2] === '--export-gate';
+const root = exportGate ? path.dirname(path.dirname(path.resolve(process.argv[1]))) : process.cwd();
+const exportCase = 'background install PNG with dynamic settings uses one lock per phase';
 const stormOnly=process.argv.includes('--config-storm');
 const nativeOnly=process.argv.includes('--native-only');
 const uiSourceOnly=process.argv.includes('--ui-source-guard');
@@ -38,7 +40,11 @@ static json fixtureWithPower(json args){args.update(json{{"powerScope",json::arr
 `;
 assert(!stormOnly||requestedOut,'--config-storm generates source for a separate runner; set YMCC_DEFAULT_BACKGROUND_OUT');
 let out;
-if(requestedOut){
+if(exportGate){
+  const nativeOutput = process.argv[3];
+  assert(process.argv.length === 4 && path.isAbsolute(nativeOutput), 'Wallpaper export gate needs its absolute native output path');
+  out = fs.mkdtempSync(path.join(nativeOutput, 'wallpaper-lock-gate-'));
+}else if(requestedOut){
   out=workspaceDirectory(requestedOut);
   assert(!fs.existsSync(out)||fs.readdirSync(out).length===0,'Background fixture output must be new or empty');
   fs.mkdirSync(out,{recursive:true});
@@ -57,6 +63,7 @@ if(requestedOut){
 }
 const sourcePath=stormOnly&&process.env.YMCC_BACKGROUND_CONFIG_SOURCE?path.resolve(process.env.YMCC_BACKGROUND_CONFIG_SOURCE):path.join(root,'native/main.cpp');
 const main = fs.readFileSync(sourcePath, 'utf8').replaceAll('\r\n', '\n');
+if(exportGate){runExportGate();process.exit(0);}
 if(stormOnly){generateConfigStorm();process.exit(0);}
 const bridge = fs.readFileSync(path.join(root, 'src/bridge/background.ts'), 'utf8');
 const settings = fs.readFileSync(uiSourceOnly&&process.env.YMCC_BACKGROUND_UI_SOURCE?process.env.YMCC_BACKGROUND_UI_SOURCE:path.join(root, 'src/views/SettingsView.vue'), 'utf8');
@@ -212,11 +219,30 @@ console.log(nativeOnly?'PASS original12 native checks; legacy UI label assertion
 
 // Explicit generation for this original consumer. The default12 behavior above
 // and its setup remain unchanged; an owned runner compiles only this selection.
+function runExportGate(){
+  generateConfigStorm();
+  function execute(program, args, log){
+    const result = spawnSync(program, args, { cwd: out, encoding: 'utf8', timeout: 120000, windowsHide: true });
+    fs.writeFileSync(path.join(out, log), (result.stdout || '') + (result.stderr || ''));
+    if (result.error || result.status !== 0) {
+      throw new Error(`Wallpaper export regression gate failed: ${result.error || `exit ${result.status}`}\n${result.stdout || ''}${result.stderr || ''}\nEvidence: ${out}`);
+    }
+    return result.stdout;
+  }
+  execute('cl.exe', ['/nologo', '/std:c++20', '/utf-8', '/EHsc', '/MT',
+    `/I${path.join(root, 'deps/json')}`, 'config-fixture.cpp', '/Fe:fixture.exe'], 'build.log');
+  const runDir = fs.mkdirSync(path.join(out, 'run'), { recursive: true });
+  const result = JSON.parse(execute(path.join(out, 'fixture.exe'), [runDir, exportCase], 'result.json'));
+  assert.deepEqual(result, { passed: 1, failed: 0, cases: [{ name: exportCase, ok: true }] });
+  console.log(`WALLPAPER_LOCK_EXPORT_GATE_OK ${out}`);
+}
+
 function generateConfigStorm(){
 
  const names=['startupParseJson','startupReadJsonFile','backgroundAssetValid','default_background_state','backgroundReadSelection','backgroundSelectionStamp','background_state'].filter(n=>new RegExp('^static [^\\n]+ '+n+'\\(','m').test(main));
  const txStart=main.indexOf('// BEGIN YMCC_STATIC_BACKGROUND_TRANSACTION'),txEnd=main.indexOf('// END YMCC_STATIC_BACKGROUND_TRANSACTION',txStart);
  const transaction=txStart>=0&&txEnd>txStart?main.slice(txStart,txEnd+'// END YMCC_STATIC_BACKGROUND_TRANSACTION'.length):'';
+ if(exportGate)assert(transaction, 'Missing production static wallpaper transaction');
  const installBody=backgroundIpcBody('background.install'),clearBody=backgroundIpcBody('background.clear');
  const cpp=String.raw`#define NOMINMAX
 #include <windows.h>
@@ -249,16 +275,25 @@ static thread_local bool settingsPortHeld=false;
 static unsigned settingsLockAttempts=0;
 static std::set<unsigned> settingsLockTimeoutAttempts;
 struct SettingsLockTimeout : std::runtime_error { using std::runtime_error::runtime_error; };
-struct SettingsFileGuard { std::unique_lock<std::mutex> lock;SettingsFileGuard():lock(settingsPortMutex,std::defer_lock){if(settingsPortHeld)throw std::runtime_error("recursive settings port lock");if(settingsLockTimeoutAttempts.contains(++settingsLockAttempts))throw SettingsLockTimeout("Unified settings local lock timeout");lock.lock();settingsPortHeld=true;}~SettingsFileGuard(){settingsPortHeld=false;} };
+struct SettingsFileGuard { std::unique_lock<std::mutex> lock;SettingsFileGuard():lock(settingsPortMutex,std::defer_lock){if(settingsPortHeld)throw SettingsLockTimeout("recursive settings port lock would time out");if(settingsLockTimeoutAttempts.contains(++settingsLockAttempts))throw SettingsLockTimeout("Unified settings local lock timeout");lock.lock();settingsPortHeld=true;}~SettingsFileGuard(){settingsPortHeld=false;} };
 static json fixtureRootDocument(){return json{{"schemaVersion",1},{"background",settings},{"unknown",{{"keep",17}}}};}
-static json ymSettingsReadSnapshot(const std::string&,const std::wstring& path){
+static void ymSettingsReadRawInto(const std::wstring& path,std::string& raw,bool* exists){
  if(!settingsPortHeld)throw std::runtime_error("selector proof did not hold settings lock");
+ if(path!=YM_SETTINGS_FILE&&path!=YM_SETTINGS_BACKUP_FILE)throw std::runtime_error("unexpected selector path");
  const bool backup=path==YM_SETTINGS_BACKUP_FILE;
- if((backup&&selectorBackupFault)||(!backup&&selectorMainFault))return {{"stamp","fault"},{"readFault","owned-read-fault"},{"content",""}};
- if(backup&&selectorBackupOverride)return {{"stamp","owned-backup"},{"content",selectorBackupRaw}};
- if(!backup&&selectorMainOverride)return {{"stamp","owned-main"},{"content",selectorMainRaw}};
- if(backup&&settingsBackup.is_null())return {{"stamp","missing"},{"content",""}};
- return {{"stamp",backup?"owned-backup":"owned-main"},{"content",(backup?settingsBackup:fixtureRootDocument()).dump()}};
+ if((backup&&selectorBackupFault)||(!backup&&selectorMainFault))throw std::runtime_error("owned-read-fault");
+ *exists=true;
+ if(backup&&selectorBackupOverride)raw=selectorBackupRaw;
+ else if(!backup&&selectorMainOverride)raw=selectorMainRaw;
+ else if(backup&&settingsBackup.is_null()){*exists=false;raw.clear();}
+ else raw=(backup?settingsBackup:fixtureRootDocument()).dump();
+}
+// Model the public reader's own lock for pre-fix source comparisons.
+static json ymSettingsReadSnapshot(const std::string&,const std::wstring& path){
+ SettingsFileGuard guard;
+ std::string raw;bool exists=true;
+ ymSettingsReadRawInto(path,raw,&exists);
+ return {{"stamp",exists?"owned":"missing"},{"content",raw}};
 }
 `+fixturePower+String.raw`
 static bool ymSettingsPatchSection(const char*,const json& patch,const std::function<bool(const json&)>& admit=nullptr,const std::function<bool()>& current={}){SettingsFileGuard lock;if(admit&&!admit(settings))return false;if(settingsWriteMode==5)++fixtureRevision;if(current&&!current())return false;++settingsWriteCalls;if(settingsWriteMode==1)return false;if(settingsWriteMode==3)throw std::runtime_error("owned settings IO failure");if(settingsWriteMode==4)return true;settingsBackup=fixtureRootDocument();for(const auto& [key,value]:patch.items())settings[key]=value;if(settingsWriteMode==6)++fixtureRevision;return settingsWriteMode!=2;}
@@ -328,6 +363,7 @@ int wmain(int argc,wchar_t** argv){try{
  check("background install throwing settings port preserves old selection and retries",[&](const auto& dir){settings["asset"]=good;put(fspath::path(assetRoot)/L"background.png",oldPng);const auto source=installSource(dir,newPng);settingsWriteMode=3;expectRefusal(source);need(settings["asset"]==good&&bytes(fspath::path(assetRoot)/L"background.png")==oldPng,"throwing commit changed old selection");settingsWriteMode=0;need(assetBytes(installFile(source))==newPng,"explicit retry after thrown port failed");});
  check("background install repeated refused commits keep a bounded owned candidate set",[&](const auto& dir){settings["asset"]=good;put(fspath::path(assetRoot)/L"background.png",oldPng);const auto source=installSource(dir,newPng);settingsWriteMode=1;for(int i=0;i<12;i++){expectRefusal(source);need(settings["asset"]==good&&bytes(fspath::path(assetRoot)/L"background.png")==oldPng,"repeat refusal damaged old selection");need(managedFiles()<=3,"refused installs accumulated unbounded candidates");}settingsWriteMode=0;need(assetBytes(installFile(source))==newPng,"bounded refusal set never recovered");});
  check("background install repeated lost ACK commits retain selected and backup candidates",[&](const auto& dir){settings["asset"]=good;put(fspath::path(assetRoot)/L"background.png",oldPng);const auto source=installSource(dir,newPng);std::set<std::string> names;settingsWriteMode=2;for(int i=0;i<10;i++){expectRefusal(source);const auto current=background_state();need(current["enabled"]==true&&assetBytes(current)==newPng,"lost ACK removed committed candidate");names.insert(current["file"].template get<std::string>());if(settingsBackup.contains("background")&&settingsBackup["background"].contains("asset")&&settingsBackup["background"]["asset"].contains("file"))need(fspath::is_regular_file(fspath::path(assetRoot)/U2W(settingsBackup["background"]["asset"]["file"].template get<std::string>())) ,"lost ACK deleted valid backup reference");need(managedFiles()<=3,"lost ACK commits accumulated unbounded candidates");}need(names.size()==10,"candidate generation pathname was reused");});
+ check("background install PNG with dynamic settings uses one lock per phase",[&](const auto& dir){const json dynamic={{"enabled",true},{"source","existing-dynamic"}};settings["dynamic"]=dynamic;const auto previous=background_state(true).at("selector");const auto source=installSource(dir,newPng);const auto state=fixtureInstallBackground({{"source",W2U(source.wstring())},{"expectedSelector",previous}});need(state["kind"]=="image"&&state["selector"]!=previous&&assetBytes(state)==newPng,"PNG was not selected and confirmed");need(settings["dynamic"]==dynamic&&settingsWriteCalls==1&&settingsLockAttempts==3,"install changed dynamic settings or reacquired the lock within a phase");});
  check("background install backup selector retains managed media",[&](const auto& dir){const auto source=installSource(dir,newPng);const auto first=installFile(source);const auto second=installFile(source);need(first["file"]!=second["file"]&&assetBytes(first)==newPng,"backup media changed during next install");settingsWriteMode=1;for(int i=0;i<5;i++)expectRefusal(source);need(assetBytes(first)==newPng&&assetBytes(second)==newPng,"proven main or backup media was reclaimed");});
  check("background install three protected slots refuse safely then explicit clear frees capacity",[&](const auto& dir){const auto source=installSource(dir,newPng);const auto a=installFile(source),b=installFile(source),c=installFile(source);put(background_config_path(),json{{"file",a["file"]},{"kind","image"}}.dump());expectRefusal(source);need(assetBytes(a)==newPng&&assetBytes(b)==newPng&&assetBytes(c)==newPng&&managedFiles()==3,"capacity refusal changed protected media");fixtureClearBackground(json::object());need(assetBytes(installFile(source))==newPng,"explicit selector release could not recover capacity");});
  check("background install unknown root selectors never authorize reclamation",[&](const auto& dir){const auto source=installSource(dir,newPng);installFile(source);settings["asset"]=good;settingsBackup=json();const auto unchanged=tree();const auto calls=settingsWriteCalls;selectorMainOverride=true;for(const auto& raw:std::vector<std::string>{"","{broken","[]","null","{\"schemaVersion\":2}","{\"schemaVersion\":1,\"configurationBaseline\":{\"id\":\"ymcc-settings\",\"revision\":2,\"legacyImported\":true}}","{\"schemaVersion\":1,\"background\":[]}","{\"schemaVersion\":1,\"background\":{\"asset\":false}}","{\"schemaVersion\":1,\"background\":{\"asset\":{\"schemaVersion\":2,\"file\":\"background.png\"}}}","{\"schemaVersion\":1,\"schemaVersi\\u006fn\":1}"}){selectorMainRaw=raw;expectRefusal(source);need(tree()==unchanged,"unknown selector authorized deletion or allocation");}selectorMainOverride=false;selectorMainFault=true;expectRefusal(source);selectorMainFault=false;selectorBackupFault=true;expectRefusal(source);selectorBackupFault=false;selectorBackupOverride=true;selectorBackupRaw="{\"schemaVersion\":2}";expectRefusal(source);selectorBackupOverride=false;need(settingsWriteCalls==calls&&tree()==unchanged,"unproved selectors reached commit");need(assetBytes(installFile(source))==newPng,"selector read recovery failed");});
@@ -372,5 +408,5 @@ int wmain(int argc,wchar_t** argv){try{
 `;
  const scopedCpp=cpp.replace('#include "json.hpp"','#include "json.hpp"\n#include "'+path.join(root,'native/settings_baseline.h').replaceAll('\\','/')+'"');
  fs.writeFileSync(path.join(out,'config-fixture.cpp'),scopedCpp);
- fs.writeFileSync(path.join(out,'config-source-identity.json'),JSON.stringify({mode:'generated-not-run',sourcePath,sourceSha256:createHash('sha256').update(fs.readFileSync(sourcePath)).digest('hex'),functions:names,functionHashes:Object.fromEntries(names.map(n=>[n,createHash('sha256').update(backgroundProductionFunction(n)).digest('hex')])),ipcHashes:{install:createHash('sha256').update(installBody).digest('hex'),clear:createHash('sha256').update(clearBody).digest('hex')},transactionSha256:transaction?createHash('sha256').update(transaction).digest('hex'):null,additionalInputs:[{path:path.join(root,'native/settings_baseline.h'),sha256:createHash('sha256').update(fs.readFileSync(path.join(root,'native/settings_baseline.h'))).digest('hex')}],ports:['declared main/backup settings snapshots under verified lock; patch false/throw/commit-then-false', 'owned assetRoot/default video directory','raw unified section JSON','actual Windows file API only under owned roots'],newDefaultOrParent:false},null,2));
+ fs.writeFileSync(path.join(out,'config-source-identity.json'),JSON.stringify({mode:'generated-not-run',sourcePath,sourceSha256:createHash('sha256').update(fs.readFileSync(sourcePath)).digest('hex'),functions:names,functionHashes:Object.fromEntries(names.map(n=>[n,createHash('sha256').update(backgroundProductionFunction(n)).digest('hex')])),ipcHashes:{install:createHash('sha256').update(installBody).digest('hex'),clear:createHash('sha256').update(clearBody).digest('hex')},transactionSha256:transaction?createHash('sha256').update(transaction).digest('hex'):null,additionalInputs:[{path:path.join(root,'native/settings_baseline.h'),sha256:createHash('sha256').update(fs.readFileSync(path.join(root,'native/settings_baseline.h'))).digest('hex')}],ports:['declared strict main/backup raw reads under verified non-recursive lock; patch false/throw/commit-then-false', 'owned assetRoot/default video directory','raw unified section JSON','actual Windows file API only under owned roots'],newDefaultOrParent:false},null,2));
 }

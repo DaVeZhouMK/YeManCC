@@ -11,9 +11,10 @@ const root=process.cwd();
 const args=process.argv.slice(2);
 const browserMode=args[0]==='--browser' && args.length===3;
 const nativeMode=args[0]==='--native-current' && args.length===1;
-const replayMode=args[0]==='--snapshot-replay' && args.length===1;
+const losslessGapReplay=args[0]==='--snapshot-lossless-gap' && args.length===1;
+const replayMode=losslessGapReplay || (args[0]==='--snapshot-replay' && args.length===1);
 if (!(args.length===1 && args[0]==='--model-only') && !browserMode && !nativeMode && !replayMode) {
-  throw Error('Use --model-only, --native-current, --snapshot-replay < NDJSON, or --browser <workspace Playwright entry> <workspace Chromium executable>');
+  throw Error('Use --model-only, --native-current, --snapshot-replay < NDJSON, --snapshot-lossless-gap < NDJSON, or --browser <workspace Playwright entry> <workspace Chromium executable>');
 }
 if (process.env.YMCC_CONTINUITY_OUT) throw Error('YMCC_CONTINUITY_OUT is retired; this fixture uses self-cleaning scratch');
 const workspace='G:/YeManCC-Work';
@@ -44,7 +45,7 @@ Object.assign(process.env,scopedEnv);
 try {
 const {build,stop:stopBuild}=require(esbuildPath);stop=stopBuild;
 function check(name,fn){fn();results.push({name,ok:true});}
-const exports=`export * from './src/bridge/monitorHudModel.ts';export * from './src/bridge/monitorHudFreshness.ts';export * from './src/bridge/monitorFrameTime.ts';export * from './src/bridge/monitorDisplayFeed.ts';export * from './src/bridge/monitorData.ts';export * from './src/bridge/monitorHudClock.ts';`;
+const exports=`export * from './src/bridge/monitorHudModel.ts';export * from './src/bridge/monitorHudFreshness.ts';export * from './src/bridge/monitorFrameTime.ts';export * from './src/bridge/monitorDisplayFeed.ts';export * from './src/bridge/monitorData.ts';export * from './src/bridge/monitorHudClock.ts';export * from './src/bridge/monitorControlFramerate.ts';`;
 const model=await build({stdin:{contents:exports,loader:'ts',resolveDir:root},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'inert',setup(b){b.onResolve({filter:/^\.\/(ipc|api)$/},a=>({path:a.path,namespace:'inert'}));b.onLoad({filter:/.*/,namespace:'inert'},a=>({contents:a.path==='./ipc'?'export async function invoke(){throw Error("No IO")}export const isNativeRuntime=false;export function on(){return()=>{}}':'export const fs={};export const windowApi={};',loader:'ts'}));}}]});fs.writeFileSync(path.join(out,'continuity-model.mjs'),model.outputFiles[0].text);const m=await import('file:///'+path.join(out,'continuity-model.mjs').replaceAll('\\','/'));
 const packet=(fps,at,hwDown=false,seq=1)=>({schema:1,available:true,session:1234,relayEpoch:0,generation:7,seq,collectedAt:at,heartbeatAt:at,hwinfoOkAt:hwDown?null:at,topActive:false,fpsActive:true,hwDown,top:null,fps:fps?JSON.stringify(fps):null});
 function admit(fps,at,down=false){const hub=m.createMonitorDataHub({now:()=>at,invoke:async()=>null,readTextFile:async()=>'',setTimer:()=>1,clearTimer:()=>{}});return hub.admitDisplayPublication(packet(fps,at,down));}
@@ -70,7 +71,32 @@ if(replayMode){
       assert.equal(view.fps?.fps,fps.fps);
       assert.equal(output,fps.fps);
     }
-    observations.push({seq:raw.seq,at,source:fps?.fpsSource??null,pid:fps?.pid??null,nativeFps:fps?.fps??null,admittedFps:view.fps?.fps??null,hudFps:output});
+    const observation={seq:raw.seq,at,source:fps?.fpsSource??null,pid:fps?.pid??null,nativeFps:fps?.fps??null,admittedFps:view.fps?.fps??null,hudFps:output};
+    if(losslessGapReplay){
+      assert.equal(row.writerPid,10144);
+      const foreign=raw.seq>=270?'foreign-target':'usable-row';
+      assert.equal(row.hwinfoFpsEvidence?.presented,foreign);
+      assert.equal(row.hwinfoFpsEvidence?.displayed,foreign);
+      if(raw.seq<272){
+        assert.equal(fps?.pid,3736);
+        assert.equal(fps.processCreated,'134412855446760100');
+        assert.equal(fps.fpsValidUntil,1796812104000);
+        assert(at<fps.fpsValidUntil && hud.frameTimes.length>0);
+      }else{
+        assert(at>=1796812104000);
+        assert.equal(raw.fps,null);
+        assert.equal(view.fps,null);
+        assert.equal(hud.values.fps1??null,null);
+        assert.equal(hud.values.frametime??null,null);
+        assert.deepEqual(hud.frameTimes,[]);
+      }
+    }
+    observations.push(observation);
+  }
+  if(losslessGapReplay){
+    assert.deepEqual(observations.map(({seq,hudFps})=>[seq,hudFps]),[[269,60],[270,60],[271,60],[272,null]]);
+    console.log(JSON.stringify({ok:true,observations}));
+    return;
   }
   assert(observations.some(row=>row.source==='rtss'),'Replay needs a negative RTSS control');
   assert(observations.some(row=>row.source==='hwinfo-presented' && row.hudFps!==null),'Replay needs a positive HWiNFO control');
@@ -131,6 +157,28 @@ check('Historical RTSS is rejected by unified admission and cannot revive deskto
   assert.equal(good.fpsSource,'rtss');assert.equal(good.fps,120);
   assert.equal(v.fps,null);assert(!m.monitorSnapshotHasFreshData(v,good.ts));assert.equal(m.presentedFrameTime(good),null);
   assert.equal(hud.values.fps,undefined);assert.equal(hud.values.frametime,null);assert.deepEqual(hud.frameTimes,[]);
+});
+check('Lossless FPS stays display-only, with independent HUD and control deadlines',()=>{
+  let at=now,seq=0;
+  const hub=m.createMonitorDataHub({now:()=>at,invoke:async()=>null,readTextFile:async()=>'',setTimer:()=>1,clearTimer:()=>{}});
+  const target={pid:3736,processCreated:'134412855446760100',game:'davethediver'};
+  const overlay={...target,ts:now,fps:198,fpsSource:'hwinfo-lossless-presented',fpsObservedAt:now,fpsValidUntil:now+6000,fpsPollPeriodMs:3000};
+  const control={...target,source:'hwinfo-displayed',fps:60,fps1:55,observedAt:now,validUntil:now+5000,pollPeriodMs:1000};
+  const feed=(fps,delta,receipt,expectedHud,expectedControl)=>{
+    at=now+delta;
+    const view=hub.admitDisplayPublication({...packet(fps,at,false,++seq),topActive:true,top:JSON.stringify({ts:at,hwDown:false,displayedFramerate:receipt})});
+    assert(view);
+    const hud=m.hudFromUniformSnapshot(view,at);
+    assert.equal(hud.values.fps??null,expectedHud);
+    assert.equal(hud.fpsSource,expectedHud===null?undefined:fps.fpsSource);
+    assert.equal(m.displayedFramerateForControl(view,at)?.fps??null,expectedControl);
+  };
+  feed(overlay,0,null,198,null);
+  feed(overlay,1,{...control,source:overlay.fpsSource,fps:overlay.fps},198,null);
+  feed(overlay,4999,control,198,60);
+  feed(overlay,5000,control,198,null);
+  feed(overlay,6000,control,null,null);
+  feed({...overlay,ts:now+6001,fps:60,fpsSource:'hwinfo-presented',fpsObservedAt:now+6001,fpsValidUntil:now+12001},6001,null,60,null);
 });
 check('Unknown/malformed/future observation proofs never buy grace',()=>{const good=fixture.packets.hardwareGood;assert(m.fpsDisplayFresh(good,good.ts,true));for(const change of [{fpsSource:'other'},{fpsObservedAt:good.ts+1},{fpsObservedAt:0},{fpsObservedAt:NaN},{pid:0},{fpsObservedAt:'1'}])assert(!m.fpsDisplayFresh({...good,...change},good.ts,true));});
 check('Legacy publisher remains compatible without fabricated fast frame data',()=>{const good=fixture.packets.hardwareGood,{fpsSource,fpsObservedAt,processCreated,...legacy}=good;assert(m.fpsDisplayFresh(legacy,legacy.ts,false));assert(!m.fpsDisplayFresh(legacy,legacy.ts,true));});

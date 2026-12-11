@@ -1,4 +1,4 @@
-import {fxSound} from './fxSound';
+import {fxSound,unknownFxSound} from './fxSound';
 import {gameSteamContext} from './gameSteamContext';
 import {startDeckyUpdaterHost} from './deckyUpdaterHost';
 import {createProfileMirrorActions,gameProfileRevision,gameProfileImportSource} from './deckyProfileActions';
@@ -25,7 +25,7 @@ import { VirtualStartProtectionView } from './virtualStartProtectionView';
 import { acceptVirtualOutputRuntime, virtualOutputPresentation, type VirtualOutputRuntimeState, type ExternalPriorityRuntimeState } from './virtualOutputStatus';
 import { invoke, on, getLastGamepadState } from './ipc';
 import { powerLifecycle, type PowerLifecycleState } from './api';
-import { beginSharedPowerLifecycleReadback,captureSharedPowerPublicationPermit,getSharedPowerLifecycle,onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
+import { beginSharedPowerLifecycleReadback,captureSharedPowerPublicationPermit,getSharedPowerAdmissionRevision,getSharedPowerLifecycle,onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
 import { powerSourceMode, refreshPowerSourceSnapshot } from './powerSource';
 import { readLosslessScaling, losslessField, setLosslessFromMirror, onLosslessScalingChanged, type LsDocument } from './losslessScaling';
 import {retainLosslessObservation,readLosslessProgram} from './losslessRuntimeState';
@@ -131,7 +131,7 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
     contextCurrent:context=>gameMirrorIdentity(getPolicyGame())===(context.gameIdentity??''),
     side:()=>powerSourceMode.value,read:readGlobal,power:readMutationPower,acquire:tryAcquireQuickAction,cas:compareAndSwapInputSettings,closeJoyxoff:closeJoyxoffIfRunning,finishInput,clearShortcut:()=>invoke('input.shortcutRuntime.clear',{observeProtection:true})});
   let performanceSource='',performanceRevision=0,profileSource='',profileRevision=0;
-  const profileActions=createProfileMirrorActions({allowed:gameTargetReady,game:getPolicyGame,label:gameLabel,settingsGeneration:getSettingsGeneration,power:readMutationPower,acquire:tryAcquireQuickAction,load:loadGameCustomConfig,schedule:loadPerformanceSchedule,currentSchedule:()=>schedule,snapshot:()=>getContinuousPerformanceSnapshot(),import:importGameCustomProfile,remove:removeGameCustomProfile,restore:ownsPowerRequest=>restorePerformanceScheduleIfConfigured(undefined,{ownsPowerRequest})});
+  const profileActions=createProfileMirrorActions({allowed:gameTargetReady,game:getPolicyGame,label:gameLabel,settingsGeneration:getSettingsGeneration,power:readMutationPower,acquire:tryAcquireQuickAction,load:loadGameCustomConfig,schedule:loadPerformanceSchedule,currentSchedule:()=>schedule,snapshot:()=>getContinuousPerformanceSnapshot('effective',undefined,undefined,'read-only'),import:importGameCustomProfile,captureProfilePower:captureSharedPowerPublicationPermit,remove:removeGameCustomProfile,restore:ownsPowerRequest=>restorePerformanceScheduleIfConfigured(undefined,{ownsPowerRequest})});
   const performanceActions=createPerformanceMirrorActions({allowed:gameTargetReady,read:()=>getContinuousPerformanceSnapshot(),update:updateContinuousPerformanceControls,power:readMutationPower,acquire:tryAcquireQuickAction,
     reportTdpSettled:detail=>invoke<boolean>('deckySidebar.mirrorDiagnostic',{event:'tdp-owner-settled',...detail},{timeoutMs:1000})});
   // Only this display can supply its captured profile. Ordinary action reads
@@ -155,7 +155,7 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
   };
   const frameActions=createFrameMirrorActions({allowed:gameTargetReady,game:getPolicyGame,side:()=>powerSourceMode.value,power:readMutationPower,
     acquire:tryAcquireQuickAction,read:()=>readFrames(),key:gamePolicyKey,label:gameLabel,gyro:readGameMirrorGyroDefaults,
-    save:saveGameCustomConfig,saveGlobal:saveGlobalFrameRate,apply:applyIndependentFrameRates});
+    save:saveGameCustomConfig,saveGlobal:(side,value,verify,expected)=>saveGlobalFrameRate(side,value,undefined,verify,expected),apply:applyIndependentFrameRates});
   const touchpadActions=createTouchpadMirrorActions({allowed:()=>hostReady&&!ended,read:readTouchpads,power:readMutationPower,set:screenTouchpadsSet});
   const monitorActions = createMonitorMirrorActions({allowed:()=>hostReady&&!ended,power:readMutationPower,
     read:readMonitorOutputPreferences,save:enabled=>saveSettingsSection('rtss',{monitorOutput:{enabled}}),
@@ -191,13 +191,14 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
     // A direct receipt cannot settle the shared source's newer readback scope.
     const before=getSharedPowerLifecycle();
     if(before?.scopeReadbackPending)return before;
+    const admissionAtStart=getSharedPowerAdmissionRevision();
     const receipt=await readObservedPower(()=>powerLifecycle.get());
     const current=getSharedPowerLifecycle();
     if(current&&(publicPowerAhead(current,receipt)||receipt.observedNotificationSequence!==undefined&&
       mirrorPowerScope(current)===mirrorPowerScope(receipt)&&!isSharedPowerLifecycleAdmitted(current)))return current;
-    // Native receipts have no renderer revision. Keep the revision at read start
-    // so IO spanning a revoke and readmit cannot match the new observation.
-    return {...receipt,admissionRevision:before?.admissionRevision??0};
+    // Keep the renderer revision at read start even before the shared source
+    // publishes its first snapshot after re-subscription.
+    return {...receipt,admissionRevision:admissionAtStart};
   };
   const losslessObserved=()=>{if(snapshotReadLease===null)relay.invalidate();};
   const losslessObservation=new DeckyLosslessObservation<LsDocument>(losslessObserved,losslessDiagnostic);
@@ -402,7 +403,7 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
           throw Error('MIRROR_SNAPSHOT_SOURCE_CHANGED');
         const monitor=monitorRead.status==='fulfilled'?monitorRead.value:null;
         const touchpads=touchpadRead.status==='fulfilled'?touchpadRead.value:null;
-        const audioOptimization=audio.ok?audio.value:undefined,fan=readFanView();
+        const audioOptimization=audio.ok&&fxSound.observationCurrent(audio.value)?audio.value:unknownFxSound(),fan=readFanView();
         const view:RelayReadSnapshot={generation:power.generation,ready:true,powerAdmission:mirrorPowerScope(power),provenance,steam:structuredClone(steam),
           game:game?{label:gameLabel(game),identity,fields:{}}:null,powerSource:side,
           controlAdmission:{audioOptimization:audioOptimization?JSON.stringify(audioOptimization):undefined,
@@ -464,7 +465,6 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
       const [frameRead,touchpadRead,globalRead,monitorRead,performanceRead]=await controls;
       const audio=await audioRead;
       if(!audio.ok)throw (audio as {ok:false;error:unknown}).error;
-      const audioOptimization=audio.value;
       const inputValue=await input.catch(()=>null);
       // A concurrent source event also invalidates the relay. This local fence
       // prevents old reads from resetting a newer observation key or publishing
@@ -506,6 +506,7 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
       const readyTrainer = game ? getReadyGameTrainer(gameLabel(game),game.path,game) : null;
       const trainer = trainerActions.view(game,readyTrainer);
       const fanView=readFanView();
+      const audioOptimization=fxSound.observationCurrent(audio.value)?audio.value:unknownFxSound();
       const gameSteam=optionalGameSteam(game,power.generation)?.value;
       const view:RelayReadSnapshot={ gameAdmission:game ? {...makeGameMirrorAdmission(entry,schedule!,lossless?.xml),speed:JSON.stringify(speedState),profile:freshProfileSource,profileSource:performance?gameProfileImportSource(performance):undefined} : undefined,steam:structuredClone(steam),gameSteam,generation:power.generation,ready:power.phase === 'ready' && power.hardwareWritesAllowed === true,
         powerAdmission:mirrorPowerScope(power),controlAdmission:{audioOptimization:JSON.stringify(audioOptimization),performance:performance?freshPerformanceSource:undefined,trainer:trainerMirrorSource(readyTrainer),frames:frames?.source,touchpads:touchpads?.source,global:global?.source,monitor:monitor?JSON.stringify(monitor):undefined},
@@ -735,7 +736,7 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
           power.suspendSerial!==serial||power.observedNotificationSequence!==sequence||
           power.publicationRevision!==permit.wire.powerPublicationRevision)throw Error('FXSOUND_POWER_NOT_READY');
         const current=await fxSound.read();context.checkpoint();
-        if(JSON.stringify(current)!==context.controlAdmission?.audioOptimization)throw Error('FXSOUND_SOURCE_CHANGED');
+        if(!fxSound.observationCurrent(current)||JSON.stringify(current)!==context.controlAdmission?.audioOptimization)throw Error('FXSOUND_SOURCE_CHANGED');
         // Bind this user intent to its admitted generation inside the original
         // native transaction; a read/IPC wait cannot move it across a wake.
         const result=await fxSound.setEnabled(args.enabled,context.generation,undefined,permit);context.checkpoint();

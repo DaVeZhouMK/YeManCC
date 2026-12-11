@@ -191,7 +191,7 @@ namespace YeMan.Setup {
     ValidateTarget(root);platform.ClosePrograms(root,Log);
     platform.BackupDirectory(Result.Backup);tx=new FileTransaction(Result.Backup,work);Result.Phase="applying";platform.Save(receipt,Result);
     Directory.CreateDirectory(root);SafeFiles.NoLinks(root);Directory.CreateDirectory(Path.Combine(root,".ymcc-setup"));
-    Log((existing?"正在覆盖安装 YMCC ":"正在安装 YMCC ")+version);tx.Tree(app,root,true,p=>mutableSettings.Contains(p),excludePath:p=>Config.IsUserSettingsPath(p,true));
+    Log((existing?"正在覆盖安装 YMCC ":"正在安装 YMCC ")+version);tx.Tree(app,root,true,p=>mutableSettings.Contains(p),excludePath:p=>Config.IsUserSettingsPath(p,true)||Config.IsMemReductIni(p));
     InstallComponent(tx,"HWiNFO",hwStage,hw,null);
     // The core release owns the YMCC bridge. The separately bundled RTSS
     // tree may carry an older bridge and a machine-specific native anchor.
@@ -222,6 +222,7 @@ namespace YeMan.Setup {
     // Driver removal is outside the committed program transaction and cannot roll it back.
     tx=null;
     int committedWarnings=Result.Warnings.Count;
+    SeedMemReductSettings(app,root);
     if(retireLegacyInput)RetireLegacyInputArchive(root);
     bool legacyQueued=Result.HidHide.Status=="LEGACY_UNINSTALL_QUEUED";
      try{platform.PublishMaintenance(app,version,mutableSettings,s=>{Result.Warnings.Add(s);TryLog(s);});}
@@ -253,6 +254,15 @@ namespace YeMan.Setup {
     if(Result.Phase=="completed"||Result.Phase=="reboot-required"||Result.Phase=="failed")Cleanup(work);
    }
    TryLog("记录与备份："+receipt);return Result;
+  }
+  void SeedMemReductSettings(string app,string root) {
+   // A settings consumer can create the INI while setup is running. No hash-only
+   // program journal can prove ownership of a matching concurrent first write.
+   foreach(string path in Config.MemReductIniPaths()) {
+    string source=Path.Combine(app,path), target=Path.Combine(root,path);
+    try{SafeFiles.SeedMissingFile(source,target);}
+    catch(Exception error){Result.Warnings.Add("未能补齐 Mem Reduct 配置（"+path+"）："+error.Message);TryLog(Result.Warnings[Result.Warnings.Count-1]);}
+   }
   }
   const string LegacyInputArchiveRelative=@"PowerControl\redist\ymcc-input-payload.zip";
   sealed class InputPayloadManifest {
@@ -330,7 +340,7 @@ namespace YeMan.Setup {
     var errors=new List<string>();string backup=Path.Combine(op,"backup");
     try{string journal=Path.Combine(backup,"file-journal.json");if(Directory.Exists(backup)){platform.AssertDirectory(backup);if(File.Exists(journal))platform.AssertFile(journal);}if(!File.Exists(journal)&&(receipt.Phase=="applying"||(Directory.Exists(backup)&&Directory.GetFileSystemEntries(backup).Length>0)))throw new IOException("本次恢复缺少文件事务日志，已保留原文件和备份："+op);FileTransaction.Recover(backup,target=>SafeFiles.Under(target,platform.Root)||SafeFiles.Under(target,platform.Hw)||SafeFiles.Under(target,platform.Rtss)||IsShortcutTarget(target,()=>platform.ShortcutFile)||IsShortcutTarget(target,()=>platform.StartMenuFile)||(receipt.RemovedHidHideDesktopShortcuts!=null&&receipt.RemovedHidHideDesktopShortcuts.Contains(target)&&DesktopShortcuts.IsHidHideDesktopPath(target,platform.Desktops)),targets=>{
      foreach(string root in new[]{platform.Root,platform.Hw,platform.Rtss})if(Array.Exists(targets,t=>SafeFiles.Under(t,root)))platform.ClosePrograms(root,s=>{try{progress(s);}catch{}});
-    }, target=>Config.IsUserSettingsTarget(platform.Root,target));}catch(Exception error){errors.Add(error.Message);}
+    }, target=>Config.IsUserSettingsTarget(platform.Root,target), target=>Config.IsMemReductIniTarget(platform.Root,target));}catch(Exception error){errors.Add(error.Message);}
     try{if(receipt.Defender!=null)new DefenderExclusions(platform.Defender,receipt.Defender,op,()=>platform.Save(path,receipt),s=>{try{progress(s);}catch{}}).Rollback();}catch(Exception error){errors.Add(error.Message);}
     receipt.Phase=errors.Count==0?"rolled-back":"repair-required";receipt.FinishedUtc=DateTime.UtcNow.ToString("o");if(errors.Count>0)receipt.Error=string.Join("；",errors);
     platform.Save(path,receipt);if(errors.Count>0)throw new IOException("先前安装恢复未完成，已保留现场："+receipt.Error);recovered++;

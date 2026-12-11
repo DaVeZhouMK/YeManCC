@@ -14,12 +14,13 @@ export const functions = [
   'legionMotionRegisterRawInput', 'gamepadRegisterRawInput', 'legionMotionDecodeReport',
   'legionMotionBoundSource', 'legionMotionSourceForSelectedLocked', 'legionMotionPublish', 'legionMotionSnapshot',
   'legionMotionSubmissionCurrent', 'inputCaptureControllerCalibrationSelectedKey', 'inputCaptureControllerCalibrationIntentCurrent', 'inputCaptureControllerCalibrationWaitingForSource', 'inputCaptureControllerCalibration',
-  'inputCaptureControllerCalibrationOps', 'inputCaptureControllerCalibrationSourceKey', 'inputCaptureControllerCalibrationOutcomeName', 'inputCaptureControllerCalibrationComplete', 'inputCaptureControllerCalibrationRequest', 'inputCaptureControllerCalibrationStatus', 'inputCaptureControllerCalibrationRestoreTrust', 'inputCaptureControllerCalibrationWriteAtomic', 'inputCaptureControllerCalibrationStore', 'inputCaptureControllerCalibrationAbort', 'inputCaptureControllerCalibrationAdvance',
+  'inputCaptureControllerCalibrationOps', 'inputCaptureControllerCalibrationSourceKey', 'inputCaptureControllerCalibrationOutcomeName', 'inputCaptureControllerCalibrationStamp', 'inputCaptureControllerCalibrationComplete', 'inputCaptureControllerCalibrationRequest', 'inputCaptureControllerCalibrationStatus', 'inputCaptureControllerCalibrationRestoreTrust', 'inputCaptureControllerCalibrationWriteAtomic', 'inputCaptureControllerCalibrationStore', 'inputCaptureControllerCalibrationAbort', 'inputCaptureControllerCalibrationAdvance',
   'inputCaptureLegionSelectionPending', 'inputCaptureLegionMotion',
   'inputHostWindowsMotionSubmissionCurrent', 'inputHostFrameSubmissionMayIssue', 'inputHostFrameSubmissionRequestCurrent',
 ];
 export const structures = ['HidHidePhysicalIdentity', 'InputFrameSubmission',
-  'LegionMotionSubmissionScope', 'InputFrameSubmissionScope', 'ControllerCalibrationRequest'];
+  'LegionMotionSubmissionScope', 'InputFrameSubmissionScope', 'ControllerCalibrationRequest', 'PowerWriteAdmissionRejected'];
+export const classes = ['PowerPolicyWriteScope'];
 function endBody(text, start) {
   let depth = 0, mode = 'code', rawEnd = '';
   for (let i = start; i < text.length; ++i) {
@@ -79,13 +80,14 @@ function functionBodyOpen(text, parameterOpen) {
 }
 export function extract(text, symbol, kind = 'function') {
   const regex = kind === 'function' ? new RegExp(`^static[^\\n;{]*\\b${symbol}\\s*\\(`, 'gm') :
+    kind === 'class' ? new RegExp(`^class ${symbol}\\s*(?::[^\\n{;]+)?\\{`, 'gm') :
     new RegExp(`^struct ${symbol}\\s*(?::[^\\n{;]+)?\\{`, 'gm');
   const found = [];
   for (const match of text.matchAll(regex)) {
     const open = kind === 'function' ? functionBodyOpen(text,match.index+match[0].lastIndexOf('(')) : text.indexOf('{', match.index);
     if (open < 0) continue;
     let end = endBody(text, open);
-    if (kind === 'struct') { assert.equal(text[end], ';'); ++end; }
+    if (kind === 'struct' || kind === 'class') { assert.equal(text[end], ';'); ++end; }
     const code = text.slice(match.index, end);
     found.push({symbol, kind, code, sha256: sha(code),
       startLine: text.slice(0, match.index).split('\n').length,
@@ -106,9 +108,10 @@ function extractWmInput(text) {
   return {symbol:'WM_INPUT',kind:'block',code,sha256:sha(code),startLine:text.slice(0,start).split('\n').length,
     endLine:text.slice(0,end).split('\n').length,startUtf8Byte:Buffer.byteLength(text.slice(0,start)),endUtf8ByteExclusive:Buffer.byteLength(text.slice(0,end))};
 }
-export function freeze(repo, out) {
+export function freeze(repo, out, options = {}) {
   const bytes = fs.readFileSync(path.join(repo, 'native/main.cpp')), text = bytes.toString('utf8');
-  const entries = [...functions.map(s => extract(text, s)), ...structures.map(s => extract(text, s, 'struct'))];
+  const selectedFunctions = options.functions || functions;
+  const entries = [...functions.map(s => extract(text, s)), ...structures.map(s => extract(text, s, 'struct')), ...classes.map(s => extract(text, s, 'class'))];
   const pidPattern = /^static const USHORT kLegionBackPids\[\] = \{[^}]+\};/gm;
   const pids = [...text.matchAll(pidPattern)]; assert.equal(pids.length, 1);
   const pidCode = pids[0][0];
@@ -227,15 +230,21 @@ export function freeze(repo, out) {
   const registry=text.slice(registryStart,registryEnd);
   entries.push({symbol:'controllerCalibrationRegistry',kind:'constant',code:registry,sha256:sha(registry),
     startUtf8Byte:Buffer.byteLength(text.slice(0,registryStart)),endUtf8ByteExclusive:Buffer.byteLength(text.slice(0,registryEnd))});
-  const types = entries.filter(e => e.kind === 'struct' && !e.symbol.endsWith('Scope')).map(e => e.code).join('\n\n');
-  const scopes = entries.filter(e => e.symbol.endsWith('Scope')).map(e => e.code).join('\n\n');
+  const powerPrototypes=['captureSharedPowerLifecycle','sharedPowerLifecycleCurrent','observeSharedPowerRevocation'].map(name=>{
+    const matches=[...text.matchAll(new RegExp(`^static[^\\n;]*\\b${name}\\s*\\([^;\\n]*;`,'gm'))];
+    assert.equal(matches.length,1,'Shared-power prototype '+name);return matches[0][0];
+  });
+  const types = entries.filter(e => e.symbol === 'PowerWriteAdmissionRejected').map(e => e.code).join('\n\n')+'\n\n'+powerPrototypes.join('\n')+'\n\nclass PowerPolicyWriteScope;\n\n'+entries.filter(e => e.kind === 'struct' && !e.symbol.endsWith('Scope') && !['PowerWriteAdmissionRejected','ControllerCalibrationRequest'].includes(e.symbol)).map(e => e.code).join('\n\n');
+  const scopes = entries.filter(e => e.kind !== 'class' && e.symbol.endsWith('Scope')).map(e => e.code).join('\n\n');
   const motionBinding=snapshotControllerMotionFixture(repo,path.join(out,'controller-motion'));
-  const generated = motionBinding.preamble + registry + '\n'+abortDeclaration[0]+'\n' + epochDeclaration[0] + '\n' + timer[0] + '\n' + sPid[0] + '\n' + pidCode + '\n' + side[0] + '\n\n' + functions.map(s => get(s)).join('\n\n') + '\n';
+  const powerPolicy=entries.find(e=>e.symbol==='PowerPolicyWriteScope').code;
+  const calibrationRequestType=entries.find(e=>e.symbol==='ControllerCalibrationRequest').code;
+  const generated = motionBinding.preamble + powerPolicy + '\n\n' + calibrationRequestType + '\n\n' + registry + '\n'+abortDeclaration[0]+'\n' + epochDeclaration[0] + '\n' + timer[0] + '\n' + sPid[0] + '\n' + pidCode + '\n' + side[0] + '\n\n' + selectedFunctions.map(s => get(s)).join('\n\n') + '\n';
   fs.writeFileSync(path.join(out, 'main.cpp.snapshot'), bytes);
   fs.writeFileSync(path.join(out, 'production_types.generated.h'), types + '\n');
   fs.writeFileSync(path.join(out, 'production_scopes.generated.h'), scopes + '\n');
   fs.writeFileSync(path.join(out, 'production_functions.generated.h'), generated);
-  fs.mkdirSync(path.join(out, 'source-anchors'));
+  fs.mkdirSync(path.join(out, 'source-anchors'),{recursive:true});
   for (const e of anchors) fs.writeFileSync(path.join(out, 'source-anchors', e.symbol + '.cpp.txt'), e.code);
   const binding = {controllerMotionInputs:motionBinding.inputs,source: 'native/main.cpp', sourceSha256: sha(bytes), sourceBytes: bytes.length,
     functionsAndTypes: entries.map(({code, ...e}) => e), anchors: anchors.map(({code, ...e}) => e), checks,

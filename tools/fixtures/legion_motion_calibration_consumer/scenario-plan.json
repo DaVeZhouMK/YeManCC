@@ -19,6 +19,11 @@
       "status": "planned-not-executed"
     },
     {
+      "name": "request-power-publication-scope",
+      "expectation": "The actual request admits a current publication scope, rejects an absent publication and a revoked registration before creating a request, then accepts a fresh publication.",
+      "status": "planned-not-executed"
+    },
+    {
       "name": "request-exact-model-scope",
       "expectation": "Only the four exact routes are admitted; no Windows calibration marker changes on any route.",
       "status": "planned-not-executed"

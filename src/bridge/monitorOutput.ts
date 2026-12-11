@@ -5,8 +5,9 @@ import { captureBootPreferenceWrite, assertBootPreferenceOwner, bootStartupRecei
 import { normalizeBootStartupResult } from './bootModeModel';
 import { equalSettingsDocuments } from './settingsBaseline';
 import { steamSettings, type SteamMonitorState } from './steamSettings';
-import { rtssRunning, toggleRtss, readOverlayLayout, setOverlayLayout, readRtssZoom, monitorOn } from './yeman';
+import { rtssRunning, toggleRtss, readOverlayLayout, setOverlayLayout, readRtssZoom, readRtssMonitorState } from './yeman';
 import { createMonitorOutputCoordinator, type AppliedMonitorOutput, type OutputAck, type MonitorOutputCurrent } from './monitorOutputCoordinator';
+import { captureRtssOsdIntent } from './rtssOsdIntent';
 import { normalizeMonitorOutput, switchMonitorHudTemplate, type HudTemplateId, selectableMonitorOutput, type RtssMonitorTemplate, type MonitorOutputPreferences } from './monitorHudModel';
 import { applyMonitorHudChoice, matchesMonitorHudChoice, monitorEditorContext, monitorHudChoiceContext, MonitorUnderlayChanged, type MonitorHudChoice } from './monitorHudModel';
 export interface YmccHudOutputAdapter {
@@ -72,9 +73,11 @@ export interface MonitorEditorChange {
 }
 /** Apply only the controls that were edited, after acquiring the settings queue. */
 export async function saveMonitorEditorChanges(submitted: ReadonlyMap<string, MonitorEditorChange>, power?: MonitorTemplatePower) {
+  const rtssIntent = captureRtssOsdIntent();
   // The same submitted controls must govern the queued write and the receipt.
   const changes = new Map([...submitted].map(([key, change]) => [key, { ...change }] as const));
   let context: string | undefined;
+  let retireRtss = false;
   const changed = new Set<string>();
   class Unchanged extends Error { constructor(readonly saved: MonitorOutputPreferences) { super(); } }
   const confirms = (saved: MonitorOutputPreferences) => monitorEditorContext(saved) === context &&
@@ -84,6 +87,7 @@ export async function saveMonitorEditorChanges(submitted: ReadonlyMap<string, Mo
     saved = await updateMonitorEditorWithReceipt(settings => {
       const raw = settings.rtss.monitorOutput;
       const current = selectableMonitorOutput(raw);
+      const wasRtss = current.output === 'rtss' && current.enabled;
       const initial = monitorEditorContext(current);
       // Check every intent against the same preimage before editing any field.
       for (const change of changes.values()) {
@@ -96,6 +100,7 @@ export async function saveMonitorEditorChanges(submitted: ReadonlyMap<string, Mo
       }
       if (!changed.size) throw new Unchanged(current);
       const requested = normalizeMonitorOutput(current);
+      retireRtss = wasRtss && requested.output === 'ymcc';
       context = monitorEditorContext(requested);
       settings.rtss.monitorOutput = mergeMonitorPreferences(raw, requested);
     }, settings => selectableMonitorOutput(settings.rtss.monitorOutput), confirms, power);
@@ -104,17 +109,21 @@ export async function saveMonitorEditorChanges(submitted: ReadonlyMap<string, Mo
     throw error;
   }
   power?.check();
+  if (retireRtss && rtssIntent()) outputCoordinator.rememberRtssOutput();
   for (const listener of preferenceListeners) { try { listener(saved, { origin: 'ordinary' }); } catch {} }
   return { saved, changed };
 }
 
 export async function saveMonitorOutputPreferences(prefs: MonitorOutputPreferences, options: BootPreferenceWrite = {}): Promise<MonitorOutputPreferences> {
+  const rtssIntent = captureRtssOsdIntent();
   const submitted=captureBootPreferenceWrite(options);
   // Existing repository merges this nested display-only section. Frame limits,
   // startup choices, RTSS files and Steam account settings are not overwritten.
   let normalized=normalizeMonitorOutput(prefs);
+  let retireRtss=false;
   await updateSettings(settings=>{
     const saved=normalizeMonitorOutput(settings.rtss.monitorOutput);
+    retireRtss=saved.output==='rtss'&&saved.enabled&&normalized.output==='ymcc';
     // Save only the edited bank; queued work must not restore an old active
     // template or overwrite edits to the other bank.
     const edited=normalized.ymccTemplate??'A';
@@ -138,6 +147,7 @@ export async function saveMonitorOutputPreferences(prefs: MonitorOutputPreferenc
     settings.rtss.monitorOutput=mergeMonitorPreferences(settings.rtss.monitorOutput,normalized);
   }, submitted);
   if(submitted.bootContext)assertBootPreferenceOwner(await loadSettings(),submitted);
+  if(retireRtss&&rtssIntent())outputCoordinator.rememberRtssOutput();
   for(const listener of preferenceListeners){try{listener(normalized,captureBootPreferenceWrite(submitted));}catch{}}
   return normalized;
 }
@@ -237,42 +247,53 @@ export async function saveMonitorHudTemplate(template: HudTemplateId, revision: 
   if (published) for (const listener of preferenceListeners) { try { listener(published, { origin: 'ordinary' }); } catch {} }
   return receipt ? selectableMonitorOutput(receipt) : undefined;
 }
+async function usesGlobalDesktop(prefs:MonitorOutputPreferences,owner:YmccHudOutputAdapter|null):Promise<boolean>{
+  if(prefs.output!=='ymcc')return false;
+  // The explicit desktop choice stays local even if its window is unavailable.
+  if(prefs.ymccCarrier==='desktop')return true;
+  return owner?.globalFor?await owner.globalFor(prefs):owner?.global===true;
+}
 export async function readMonitorOutputRuntime(preferences?: MonitorOutputPreferences): Promise<{ applied: AppliedMonitorOutput; backend: boolean | null; ymccAvailable: boolean; rtssScale: number | null; rtssTemplate: RtssMonitorTemplate | null; steam: SteamMonitorState }> {
   const prefs=preferences ? normalizeMonitorOutput(preferences) : await readMonitorOutputPreferences();
   const owner=adapter;
-  const globalScope=prefs.output==='ymcc'&&(
-    (prefs.ymccCarrier==='desktop'&&(!owner||owner.global===true))||
-    (owner?.globalFor?await owner.globalFor(prefs):owner?.global===true));
   const readVisibility=async()=>owner?.state?await owner.state():owner&&await owner.visible()?'shown':'hidden';
   const unavailableSteam=(reason:string):SteamMonitorState=>({ok:false,available:false,pending:false,liveConfirmed:false,reason,position:0,detail:1,scale:1,saturation:1,opacity:1});
-  if(globalScope){
-    // Status of a standalone window cannot depend on another backend's
-    // installation or editor config. Null means those fields were not read.
-    const [available,visibility]=await Promise.all([owner?.available(prefs)??false,readVisibility()]);
+  if(prefs.output==='ymcc'){
+    // Read the actual carrier, not a fresh routing decision or another OSD.
+    const [available,visibility]=await Promise.all([
+      Promise.resolve().then(()=>owner?.available(prefs)??false).catch(()=>false),
+      readVisibility().catch(()=>'unknown' as const),
+    ]);
     const current=owner!==null&&owner===adapter;
     return {applied:!current||visibility==='unknown'?'unknown':visibility==='shown'||visibility==='armed'?'ymcc':'off',
-      backend:null,ymccAvailable:current&&available,rtssScale:null,rtssTemplate:null,steam:unavailableSteam('global-desktop-scope')};
+      backend:null,ymccAvailable:current&&available,rtssScale:null,rtssTemplate:null,steam:unavailableSteam('ymcc-output-scope')};
   }
   const usesSteam=prefs.output!=='rtss';
-  const [steam, layout, backend, zoom, ymccAvailable] = await Promise.all([
-    usesSteam?steamSettings.get<SteamMonitorState>('monitor'):Promise.resolve(unavailableSteam('rtss-output-scope')), readOverlayLayout(), rtssRunning(), readRtssZoom(), prefs.output==='rtss'?false:owner?.available(prefs) ?? false,
+  const templateFor = (layout: string): RtssMonitorTemplate | null => layout === 'YeManOBS-W-1.ovl' ? 'W' : layout === 'YeManOBS-L-1.ovl' ? 'L' : layout === 'YeManOBS-JJ-1.ovl' ? 'J' : null;
+  const processSample = rtssRunning();
+  const [steam, {layout, visible: rtssVisible}, backend, zoom, ymccAvailable] = await Promise.all([
+    usesSteam?steamSettings.get<SteamMonitorState>('monitor'):Promise.resolve(unavailableSteam('rtss-output-scope')),
+    processSample.then(running => readRtssMonitorState(layout => running && templateFor(layout) !== null)),
+    processSample, readRtssZoom(), prefs.output==='rtss'?false:owner?.available(prefs) ?? false,
   ]);
-  const visibility=await readVisibility();
+  const visibility=usesSteam?await readVisibility():'hidden';
   const visible=visibility==='shown';
-  const rtssTemplate: RtssMonitorTemplate | null = layout === 'YeManOBS-W-1.ovl' ? 'W' : layout === 'YeManOBS-L-1.ovl' ? 'L' : layout === 'YeManOBS-JJ-1.ovl' ? 'J' : null;
+  const rtssTemplate = templateFor(layout);
   const outputs: AppliedMonitorOutput[] = [];
   const session=usesSteam?await deckySidebar.get().catch(()=>null):null;
   const steamAbsent=session?.steamKnown===true&&session.steamRunning===false;
-  if (owner!==adapter||visibility==='unknown'||usesSteam&&!steamAbsent&&(!steam.available || !steam.ok || steam.via!=='live' || steam.liveConfirmed!==true)) return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
+  if (usesSteam&&(owner!==adapter||visibility==='unknown'||!steamAbsent&&(!steam.available || !steam.ok || steam.via!=='live' || steam.liveConfirmed!==true))) return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
   if (usesSteam&&!steamAbsent&&steam.position !== 0) outputs.push('steam');
+  // Recheck even when the layout or visibility cannot establish an output.
+  if (!usesSteam && await rtssRunning().catch(() => null) !== backend)
+    return { applied: 'unknown', backend: null, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
   // Empty.ovl is an explicit no-output layout. Missing or foreign config
   // on a running RTSS is not proof that its managed output is off.
   if (prefs.output==='rtss' && backend && !rtssTemplate && layout!=='Empty.ovl')
     return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
   if (backend && rtssTemplate) {
-    const visible = await monitorOn(layout, true).catch(() => null);
-    if (visible === null) return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
-    if (visible) outputs.push('rtss');
+    if (rtssVisible === null) return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
+    if (rtssVisible) outputs.push('rtss');
   }
   if (visible || visibility === 'armed') outputs.push('ymcc');
   return { applied: outputs.length === 1 ? outputs[0] : outputs.length ? 'unknown' : 'off', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
@@ -280,9 +301,14 @@ export async function readMonitorOutputRuntime(preferences?: MonitorOutputPrefer
 async function requireMonitorCurrent(current?:MonitorOutputCurrent){if(current&&!await current())throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');}
 const outputCoordinator = createMonitorOutputCoordinator({
   ownsYmcc:()=>adapter!==null,
+  reportRtssRetirementFailure(reason){ console.warn('旧 RTSS 监控 OSD 关闭未确认：'+reason); },
   async capabilities(prefs) {
-    if(prefs.output==='rtss')return {steam:false,ymcc:false,ymccOwned:adapter!==null};
-    if(prefs.output==='ymcc'&&adapter&&(adapter.globalFor?await adapter.globalFor(prefs):adapter.global===true))return {steam:false,ymccGlobal:true,ymccOwned:true,ymcc:await adapter.available(prefs)};
+    const owner=adapter;
+    if(prefs.output==='rtss')return {steam:false,ymcc:false,ymccOwned:owner!==null};
+    if(await usesGlobalDesktop(prefs,owner)){
+      const available=prefs.enabled&&owner ? await Promise.resolve().then(()=>owner.available(prefs)).catch(()=>false) : false;
+      return {steam:false,ymccGlobal:true,ymccOwned:owner!==null,ymcc:adapter===owner&&available};
+    }
     const [state,session]=await Promise.all([steamSettings.get<SteamMonitorState>('monitor').catch(()=>null),deckySidebar.get().catch(()=>null)]);
     const steamAbsent=session?.steamKnown===true&&session.steamRunning===false;
     return { steamAbsent,ymccOwned:!!adapter,steam: state?.ok === true && state.available === true && state.via === 'live' && state.liveConfirmed === true, ymcc: await (adapter?.available(prefs) ?? false) };
@@ -301,11 +327,14 @@ const outputCoordinator = createMonitorOutputCoordinator({
       reason: state.pending ? 'Steam 设置仍排队，需先确认实时应用；未启用另一路。' : 'Steam 未回执实时目标位置。' };
   },
   async setRtss(show, prefs,current) {
-    if(current)await requireMonitorCurrent(current);
+    // setOverlayLayout admits `current` inside the serialized RTSS write.
+    // Do not yield before submitting and let a later OSD action overtake it.
+    const visibilityOnly=!show&&prefs.output==='ymcc';
     const layout = show ? prefs.rtssTemplate : 'off';
     const state = await setOverlayLayout(layout, show ? Math.round(prefs.rtssScale / 20) : undefined, current, undefined,
-      !show && prefs.output === 'ymcc' ? { visibilityOnly: true } : undefined);
+      visibilityOnly ? { visibilityOnly: true } : undefined);
     if(current)await requireMonitorCurrent(current);
+    if(visibilityOnly)return {confirmed:state.mode==='hidden'||state.mode==='absent',reason:'RTSS 游戏 OSD 关闭未确认。'};
     const target = show ? ({ W: 'YeManOBS-W-1.ovl', L: 'YeManOBS-L-1.ovl', J: 'YeManOBS-JJ-1.ovl' })[prefs.rtssTemplate] : 'Empty.ovl';
     // A stopped RTSS cannot draw; its OFF setting was saved and checked for
     // the next start. Showing an output still requires a live template ACK.

@@ -53,23 +53,38 @@ export function sharedPowerWriteScope(power: SharedPowerLifecycleSnapshot | null
   return [generation, suspendSerial, observedNotificationSequence];
 }
 
+function formatPowerOperationKey(scope: SharedPowerWriteScope, admissionRevision: number): string {
+  return `${scope[0]}:${scope[1]}:${scope[2]}:${admissionRevision}`;
+}
+
 /** Local operation identity; keep the Native write scope unchanged on the wire. */
 export function sharedPowerOperationKey(power: SharedPowerLifecycleSnapshot | null): string | undefined {
   const scope = sharedPowerWriteScope(power);
-  return scope ? [...scope, power?.admissionRevision ?? 0].join(':') : undefined;
+  return scope ? formatPowerOperationKey(scope, power?.admissionRevision ?? 0) : undefined;
 }
 
 export function captureSharedPowerPublicationPermit(read = getSharedPowerLifecycle) {
   const power = read();
-  const powerScope = sharedPowerWriteScope(power), key = sharedPowerOperationKey(power);
+  const powerScope = sharedPowerWriteScope(power);
   const powerPublicationRevision = power?.publicationRevision;
-  if (!powerScope || !key || power?.known !== true || power.scopeReadbackPending ||
+  if (!powerScope || power?.known !== true || power.scopeReadbackPending ||
       typeof powerPublicationRevision !== 'number' || !Number.isSafeInteger(powerPublicationRevision) || powerPublicationRevision < 0) return null;
-  return { wire: { powerScope, powerPublicationRevision }, current: () => {
+  // Keep the operation key and its wire scope bound to the same snapshot.
+  const operationKey = formatPowerOperationKey(powerScope, power.admissionRevision ?? 0);
+  return { operationKey, wire: { powerScope, powerPublicationRevision }, current: () => {
     const live = read();
     return live?.known === true && !live.scopeReadbackPending && live.publicationRevision === powerPublicationRevision &&
-      sharedPowerOperationKey(live) === key;
+      sharedPowerOperationKey(live) === operationKey;
   } };
+}
+
+/** Delivery can prove only that an existing Ready scope matches the producer. */
+export function gyroTelemetryReceiptCurrent(receipt: unknown, power: SharedPowerLifecycleSnapshot | null): boolean {
+  if (!receipt || typeof receipt !== 'object' || !isUiPowerReady(power)) return false;
+  const scope = sharedPowerWriteScope(power);
+  const original = (receipt as { inputReceiptPowerScope?: unknown }).inputReceiptPowerScope;
+  return !!scope && Array.isArray(original) && original.length === 3 &&
+    original[0] === scope[0] && original[1] === scope[1] && original[2] === scope[2];
 }
 
 type Listener=(state:SharedPowerLifecycleSnapshot)=>void;
@@ -1177,7 +1192,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     // but only the power owner's current snapshot can grant it again.
     observe('consumer-scope','ready',{generation,readbackScope:{suspendSerial,notificationSequence}},true);
   }
-  return {onSharedPowerLifecycle,requestSharedPowerLifecycleReconcile,requestSharedPowerLifecycleScopedReadback,requestSharedPowerLifecycleReadyConfirmation,beginSharedPowerLifecycleReadback,getSharedPowerLifecycle:copy,isSharedFanSuspendSuperseded,getSharedPowerLifecycleDiagnostics,sharedPowerWriteScope};
+  return {onSharedPowerLifecycle,requestSharedPowerLifecycleReconcile,requestSharedPowerLifecycleScopedReadback,requestSharedPowerLifecycleReadyConfirmation,beginSharedPowerLifecycleReadback,getSharedPowerLifecycle:copy,getSharedPowerAdmissionRevision:()=>admissionRevision,isSharedFanSuspendSuperseded,getSharedPowerLifecycleDiagnostics,sharedPowerWriteScope};
 }
 
 const shared=createSharedPowerLifecycleSource({
@@ -1192,3 +1207,4 @@ export const getSharedPowerLifecycle=shared.getSharedPowerLifecycle;
 export const isSharedFanSuspendSuperseded=shared.isSharedFanSuspendSuperseded;
 export const getSharedPowerLifecycleDiagnostics=shared.getSharedPowerLifecycleDiagnostics;
 export const beginSharedPowerLifecycleReadback=shared.beginSharedPowerLifecycleReadback;
+export const getSharedPowerAdmissionRevision=shared.getSharedPowerAdmissionRevision;

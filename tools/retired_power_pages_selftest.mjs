@@ -382,14 +382,16 @@ function runNativeCcdLifecycleFixture(out){
  const blocks=[
   extractNative(source,'static std::atomic<int>       g_ccdMode{0};','static void ccdEnsureSelfIdentity() {'),
   extractNative(source,'static void ccdEnsureSelfIdentity() {','static void ccdForgetProcess(DWORD pid) {'),
+  extractNative(source,'static bool ccdSkipProcessValue(DWORD pid','static bool ccdGenerationMatches('),
   extractNative(source,'static bool ccdGenerationMatches(unsigned long long sweepGeneration,','static bool ccdGenerationCurrent(unsigned long long generation) {'),
   extractNative(source,'static bool ccdGenerationCurrent(unsigned long long generation) {','static ULONGLONG ccdProcessCreated(HANDLE process) {'),
   extractNative(source,'static ULONGLONG ccdProcessCreated(HANDLE process) {','static bool ccdApplyToPid(DWORD pid,'),
-  extractNative(source,'static bool ccdApplyToPid(DWORD pid,','static CcdSweepResult ccdApplyMode(int mode,'),
+  extractNative(source,'static bool ccdApplyToPid(DWORD pid,','static bool ccdRestoreAllowed('),
   extractNative(source,'static bool ccdRestoreAllowed(const CcdRestoreRecord& record,','struct CcdRestoreResult {'),
-  extractNative(source,'static bool ccdStartWorker() {','static void ccdShutdown() {'),
+  extractNative(source,'static DWORD WINAPI ccdWorker(','static void ccdShutdown() {'),
   extractNative(source,'static void ccdShutdown() {','// SMT 开关的真正实现'),
  ];
+ const handler=extractNative(source,'    ipc_on("cpu.setCcdMode"','    static ymcc::shellcleanup::Completions');
  const stamp=new Date().toISOString().replace(/[:.]/g,'-')+'-'+process.pid+'-'+Math.random().toString(16).slice(2);
  const workDir=path.join(out,'native-lifecycle-'+stamp);
  fs.mkdirSync(workDir,{recursive:true});
@@ -399,14 +401,15 @@ function runNativeCcdLifecycleFixture(out){
  const compileLog=path.join(workDir,'ccd-native-lifecycle-compile.log');
  const runLog=path.join(workDir,'ccd-native-lifecycle-run.log');
  const body=[
-  '#include <algorithm>','#include <atomic>','#include <cctype>','#include <cwchar>','#include <cwctype>','#include <filesystem>','#include <iostream>','#include <mutex>','#include <string>','#include <unordered_map>','#include <unordered_set>','#include <vector>',
+  '#include <algorithm>','#include <atomic>','#include <cctype>','#include <cwchar>','#include <cwctype>','#include <filesystem>','#include <functional>','#include <iostream>','#include <mutex>','#include <string>','#include <unordered_map>','#include <unordered_set>','#include <vector>','#include '+JSON.stringify(path.join(root,'deps/json/json.hpp').replaceAll('\\','/')),
   'using DWORD = unsigned long;','using ULONGLONG = unsigned long long;','using ULONG_PTR = unsigned long long;','using DWORD_PTR = unsigned long long;','using HANDLE = void*;','using BOOL = int;','using LPVOID = void*;',
-  '#define FALSE 0','#define TRUE 1','#define MAX_PATH 260','#define PROCESS_SET_INFORMATION 0x0200','#define PROCESS_QUERY_INFORMATION 0x0400','#define PROCESS_QUERY_LIMITED_INFORMATION 0x1000','#define WAIT_OBJECT_0 0','#define WAIT_TIMEOUT 258',
+  '#define WINAPI','#define FALSE 0','#define TRUE 1','#define MAX_PATH 260','#define PROCESS_SET_INFORMATION 0x0200','#define PROCESS_QUERY_INFORMATION 0x0400','#define PROCESS_QUERY_LIMITED_INFORMATION 0x1000','#define WAIT_OBJECT_0 0','#define WAIT_TIMEOUT 258',
   'struct FILETIME { DWORD dwLowDateTime=0; DWORD dwHighDateTime=0; };',
   'struct FakeProc { DWORD pid=0; ULONGLONG created=0; DWORD_PTR affinity=0; };',
   'static std::vector<FakeProc> g_fakeProcs;',
   'static int g_fakeWrites=0; static int g_fakeWarn=0; static int g_fakeRestore=0; static bool g_fakeCreateFail=false; static DWORD g_fakeWait=WAIT_OBJECT_0;',
-  'static bool g_fakeTakeover=false; static DWORD g_fakeTakeoverPid=0;',
+  'static unsigned g_powerEpoch=1; static bool g_revokeInTopology=false; static int g_inventoryReads=0; static std::function<void()> g_onSleep;',
+  'static bool g_fakeTakeover=false; static bool g_powerCurrent=true,g_revokeOnRead=false; static DWORD g_fakeTakeoverPid=0;',
   'static std::atomic<DWORD> g_gameCorePolicyPid{0}; static std::mutex g_gameCorePolicyMutex;',
   'static FakeProc* fakeProc(DWORD pid){for(auto& p:g_fakeProcs)if(p.pid==pid)return &p;return nullptr;}',
   'static DWORD GetCurrentProcessId(){return 42;}',
@@ -414,21 +417,46 @@ function runNativeCcdLifecycleFixture(out){
   'static HANDLE OpenProcess(DWORD,DWORD,DWORD pid){if(!fakeProc(pid))return nullptr;if(g_fakeTakeover&&pid==g_fakeTakeoverPid)g_gameCorePolicyPid.store(pid);return (HANDLE)(ULONG_PTR)pid;}',
   'static BOOL CloseHandle(HANDLE){return TRUE;}',
   'static BOOL GetProcessTimes(HANDLE h,FILETIME* c,FILETIME*,FILETIME*,FILETIME*){auto* p=fakeProc((DWORD)(ULONG_PTR)h);if(!p)return FALSE;c->dwLowDateTime=(DWORD)p->created;c->dwHighDateTime=(DWORD)(p->created>>32);return TRUE;}',
-  'static BOOL GetProcessAffinityMask(HANDLE h,DWORD_PTR* cur,DWORD_PTR* sys){auto* p=fakeProc((DWORD)(ULONG_PTR)h);if(!p)return FALSE;*cur=p->affinity;*sys=0xffff;return TRUE;}',
+  'static BOOL GetProcessAffinityMask(HANDLE h,DWORD_PTR* cur,DWORD_PTR* sys){auto* p=fakeProc((DWORD)(ULONG_PTR)h);if(!p)return FALSE;*cur=p->affinity;*sys=0xffff;if(g_revokeOnRead)g_powerCurrent=false;return TRUE;}',
   'static BOOL SetProcessAffinityMask(HANDLE h,DWORD_PTR mask){auto* p=fakeProc((DWORD)(ULONG_PTR)h);if(!p)return FALSE;p->affinity=mask;++g_fakeWrites;return TRUE;}',
   'static HANDLE CreateThread(void*,size_t,DWORD(*)(LPVOID),void*,DWORD,DWORD*){return g_fakeCreateFail?nullptr:(HANDLE)(ULONG_PTR)1;}',
   'static DWORD WaitForSingleObject(HANDLE,DWORD){return g_fakeWait;}',
-  'static void Sleep(DWORD){}',
+  'static void Sleep(DWORD){if(g_onSleep)g_onSleep();}',
   'static void writeLog(const std::string&,const std::string&){++g_fakeWarn;}',
   'static ULONGLONG focusFileTimeTicks(FILETIME t){return ((ULONGLONG)t.dwHighDateTime<<32)|t.dwLowDateTime;}',
-  'static DWORD ccdWorker(LPVOID){return 0;}',
+  'namespace ymcc::sleeppower {struct SharedPowerV1{unsigned epoch=0;};}',
+  'static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& p){p.epoch=g_powerEpoch;return g_powerCurrent;}',
+  'static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& p){return g_powerCurrent&&p.epoch==g_powerEpoch;}',
+  'struct Revocation {unsigned epoch; explicit operator bool()const{return epoch!=0;} bool cancelled()const{return epoch!=g_powerEpoch;}};',
+  'static Revocation observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& p){return {p.epoch};}',
+  'namespace ymcc::processInventory {enum class Status {Complete}; struct Row{DWORD pid;std::wstring name;}; struct View{Status status=Status::Complete;std::vector<Row> rows;};',
+  'static int resolveQuery(){return 0;} static int currentTime=0; static auto read(int,int,int){++g_inventoryReads;auto r=std::make_shared<View>();for(auto& p:g_fakeProcs)r->rows.push_back({p.pid,L"fixture.exe"});return r;} }',
+  'namespace ymcc::capabilities::tdp {constexpr auto ccdOperation="process_affinity",ccdEffectScope="test",ccdMechanism="fixture";constexpr bool ccdPhysicalPowerOff=false;}',
+  'using json=nlohmann::json;struct PowerWriteAdmissionRejected:std::runtime_error{using std::runtime_error::runtime_error;};',
+  'struct PowerPolicyWriteScope{unsigned epoch;explicit PowerPolicyWriteScope(const json& a):epoch(a.at("powerScope").at(0).get<unsigned>()){check();}bool current()const{return g_powerCurrent&&epoch==g_powerEpoch;}void check()const{if(!current())throw PowerWriteAdmissionRejected("retired");}};',
+  'struct CcdTopology{std::vector<std::string> ccdMasks;}; static CcdTopology detectCcdTopology(const std::function<bool()>&){if(g_revokeInTopology)g_powerCurrent=false;return {{"00ff","ff00"}};}',
+  'static bool ccdTopologySupported(const CcdTopology&){return true;}static std::string toHexU(ULONG_PTR value){return std::to_string(value);}static ULONGLONG GetTickCount64(){return 10;}',
+  'static std::function<json(const json&)> ccdHandler; static void ipc_on(const char*,std::function<json(const json&)> cb){ccdHandler=std::move(cb);}',
   'static void ccdRestoreOriginals(){++g_fakeRestore;}',
   ...blocks,
-  'int main(){int failed=0;auto check=[&](const char* name,bool ok){std::cout<<name<<(ok?"=PASS":"=FAIL")<<"\\n";if(!ok)++failed;};',
-  'auto reset=[&](){g_fakeProcs={{100,5,0xff00},{200,6,0xff00}};g_fakeWrites=0;g_fakeWarn=0;g_fakeRestore=0;g_fakeCreateFail=false;g_fakeWait=WAIT_OBJECT_0;g_fakeTakeover=false;g_fakeTakeoverPid=0;std::lock_guard<std::mutex> lk(g_ccdMutex);g_ccdOriginal.clear();g_ccdLease={true,7,1};g_ccdThread=nullptr;g_ccdRunning.store(false);g_ccdStop.store(false);g_ccdMode.store(0);g_gameCorePolicyPid.store(0);};',
-  'reset();CcdSweepResult a;bool ok=ccdApplyToPid(100,0x00ff,7,a);check("apply_verified",ok&&a.verified==1&&g_fakeWrites==1&&fakeProc(100)->affinity==0x00ff);',
-  'reset();g_fakeTakeover=true;g_fakeTakeoverPid=100;fakeProc(100)->affinity=0xff00;CcdSweepResult b;bool okb=ccdApplyToPid(100,0x00ff,7,b);check("game_takeover_zero_write",!okb&&b.ownerChanged==1&&g_fakeWrites==0&&fakeProc(100)->affinity==0xff00);',
-  'reset();g_ccdLease.generation=8;CcdSweepResult c;bool okc=ccdApplyToPid(100,0x00ff,7,c);check("stale_generation_zero_write",!okc&&c.staleAborted==1&&g_fakeWrites==0);',
+  'static void bindCcd(){',handler,'}',
+  'int main(){const std::function<bool()> current=[] {return g_powerCurrent;};int failed=0;auto check=[&](const char* name,bool ok){std::cout<<name<<(ok?"=PASS":"=FAIL")<<"\\n";if(!ok)++failed;};',
+  'auto reset=[&](){g_fakeProcs={{100,5,0xff00},{200,6,0xff00}};g_fakeWrites=0;g_fakeWarn=0;g_fakeRestore=0;g_fakeCreateFail=false;g_fakeWait=WAIT_OBJECT_0;g_fakeTakeover=false;g_fakeTakeoverPid=0;g_powerCurrent=true;g_revokeOnRead=false;g_powerEpoch=1;g_inventoryReads=0;g_revokeInTopology=false;g_onSleep={};std::lock_guard<std::mutex> lk(g_ccdMutex);g_ccdOriginal.clear();g_ccdLease={true,7,1};g_ccdThread=nullptr;g_ccdRunning.store(false);g_ccdStop.store(false);g_ccdNeedsFull.store(false);g_ccdSeen.clear();g_ccdMasks={0x00ff};g_ccdMode.store(0);g_gameCorePolicyPid.store(0);};',
+  'reset();CcdSweepResult a;bool ok=ccdApplyToPid(100,0x00ff,7,a,current);check("apply_verified",ok&&a.verified==1&&g_fakeWrites==1&&fakeProc(100)->affinity==0x00ff);',
+  'reset();g_fakeTakeover=true;g_fakeTakeoverPid=100;fakeProc(100)->affinity=0xff00;CcdSweepResult b;bool okb=ccdApplyToPid(100,0x00ff,7,b,current);check("game_takeover_zero_write",!okb&&b.ownerChanged==1&&g_fakeWrites==0&&fakeProc(100)->affinity==0xff00);',
+  'reset();g_ccdLease.generation=8;CcdSweepResult c;bool okc=ccdApplyToPid(100,0x00ff,7,c,current);check("stale_generation_zero_write",!okc&&c.staleAborted==1&&g_fakeWrites==0);',
+  'reset();g_revokeOnRead=true;CcdSweepResult revoked;bool wrote=ccdApplyToPid(100,0x00ff,7,revoked,current);check("ccd_revoke_after_original_capture",!wrote&&revoked.staleAborted==1&&g_fakeWrites==0&&!ccdRestoreAllowed(g_ccdOriginal.at(100),5,0x00ff));',
+  'g_revokeOnRead=false;g_powerCurrent=true;fakeProc(100)->affinity=0xf000;CcdSweepResult fresh;check("ccd_never_written_record_refreshes_original",ccdApplyToPid(100,0x00ff,7,fresh,current)&&g_ccdOriginal.at(100).originalMask==0xf000);',
+  'bindCcd();const json req={{"mode",1},{"powerScope",json::array({1,0,0})},{"powerPublicationRevision",1}};',
+  'auto denied=[](const json& request){try{(void)ccdHandler(request);return false;}catch(const PowerWriteAdmissionRejected&){return true;}};',
+  'reset();check("ccd_unscoped_ipc_denied",denied({{"mode",1}})&&g_ccdLease.generation==7&&g_fakeWrites==0);',
+  'reset();g_powerEpoch=2;check("ccd_queued_old_ipc_cannot_reuse_new_ready",denied(req)&&g_ccdLease.generation==7&&g_fakeWrites==0);',
+  'reset();g_revokeInTopology=true;check("ccd_topology_revoke_preserves_committed_lease",denied(req)&&g_ccdLease.generation==7&&g_ccdMasks.size()==1&&g_fakeWrites==0);',
+  'reset();auto receipt=ccdHandler(req);check("ccd_current_ipc_commits_and_verifies",receipt.at("applied")==true&&g_ccdLease.generation==8&&g_fakeWrites==2&&!g_ccdNeedsFull.load());',
+  'reset();g_revokeOnRead=true;check("ccd_committed_but_retired_ipc_has_no_success_receipt",denied(req)&&g_ccdLease.generation==8&&g_fakeWrites==0&&g_ccdNeedsFull.load());',
+  'int ticks=0;bool stoppedWhileDenied=false;g_onSleep=[&]{if(++ticks==1){stoppedWhileDenied=g_inventoryReads==1&&g_fakeWrites==0;g_revokeOnRead=false;g_powerCurrent=true;++g_powerEpoch;}else g_ccdStop.store(true);};ccdWorker(nullptr);check("ccd_worker_resumes_only_committed_policy_in_a_fresh_scope",stoppedWhileDenied&&g_inventoryReads==2&&g_fakeWrites==2&&!g_ccdNeedsFull.load());',
+  'reset();ticks=0;g_ccdNeedsFull.store(true);g_revokeOnRead=true;g_onSleep=[&]{if(++ticks==1){g_revokeOnRead=false;g_powerCurrent=true;++g_powerEpoch;}else g_ccdStop.store(true);};ccdWorker(nullptr);check("ccd_mode_zero_interrupted_sweep_retries_without_losing_seen_targets",g_inventoryReads==2&&g_fakeWrites==2&&!g_ccdNeedsFull.load());',
+  'reset();g_ccdLease.active=false;g_ccdNeedsFull.store(true);g_onSleep=[] {g_ccdStop.store(true);};ccdWorker(nullptr);check("ccd_worker_cannot_create_a_lease_after_ready",g_inventoryReads==0&&g_fakeWrites==0&&!g_ccdNeedsFull.load());',
   'reset();g_ccdThread=nullptr;g_ccdRunning.store(false);g_ccdOriginal[100]={100,5,0xff00,0x00ff};ccdShutdown();check("no_worker_quiet_restore",g_fakeRestore==1&&g_fakeWarn==0&&g_ccdThread==nullptr);',
   'reset();g_fakeCreateFail=true;bool started=ccdStartWorker();check("create_thread_fail_reported",!started&&!g_ccdRunning.load()&&g_ccdThread==nullptr);g_ccdOriginal[100]={100,5,0xff00,0x00ff};g_fakeRestore=0;ccdShutdown();check("sync_record_restore_after_create_fail",g_fakeRestore==1);',
   'reset();g_ccdThread=(HANDLE)(ULONG_PTR)1;g_ccdRunning.store(true);g_fakeWait=WAIT_TIMEOUT;g_ccdOriginal[100]={100,5,0xff00,0x00ff};ccdShutdown();check("timeout_keeps_handle_and_skips_restore",g_ccdThread==(HANDLE)(ULONG_PTR)1&&g_fakeRestore==0&&g_fakeWarn>=1);g_fakeWait=WAIT_OBJECT_0;ccdShutdown();check("later_confirmation_restores",g_ccdThread==nullptr&&g_fakeRestore==1);',
@@ -528,8 +556,35 @@ await check('CCD probe carries the original publication and rejects a retired re
   assert.equal((await pending).reason,'power-transition');assert.deepEqual(normalize(calls.native.at(-1)),['cpu.topology',ccdReadWire]);
  }finally{ccdReadAdmitted=ccdReadCurrent=true;}
 });
-await check('future gated CCD implementation retains validation and wire command',async()=>{assert.equal((await retained.probeCcd()).supported,true);const n=calls.native.length;assert.equal((await retained.setCcdMode(-1)).ok,false);assert.equal(calls.native.length,n);assert.equal((await retained.setCcdMode(2)).ok,true);assert.deepEqual(normalize(calls.native.at(-1)),['cpu.setCcdMode',{mode:2}]);});
+await check('future gated CCD implementation retains validation and wire command',async()=>{assert.equal((await retained.probeCcd()).supported,true);const n=calls.native.length;assert.equal((await retained.setCcdMode(-1)).ok,false);assert.equal(calls.native.length,n);assert.equal((await retained.setCcdMode(2)).ok,true);assert.deepEqual(normalize(calls.native.at(-1)),['cpu.setCcdMode',{mode:2,...ccdReadWire}]);});
 await check('future gated UV implementation retains probe and set receipt arguments',async()=>{for(const value of [1,20,60]){const shellCount=calls.shell.length,nativeCount=calls.native.length;const r=await retained.setUndervolt(value);assert.equal(r.ok,false);assert.equal(r.accepted,false);assert.match(r.msg,/仅允许降压/);assert.equal(calls.shell.length,shellCount,'positive offsets cannot start a helper');assert.equal(calls.native.length,nativeCount,'positive offsets cannot dispatch native IPC');}assert.equal((await retained.probeUndervolt()).supported,true);assert.equal((await retained.setUndervolt(-75)).ok,true);assert.deepEqual(normalize(calls.shell.at(-1)[1]),['uv','set','-75','--receipt']);});
+await check('CCD write cannot dispatch or acknowledge after its power publication retires',async()=>{
+ const before=calls.native.length;
+ try{
+  ccdReadAdmitted=false;assert.equal((await retained.setCcdMode(2)).ok,false);assert.equal(calls.native.length,before);
+  ccdReadAdmitted=true;ccdReadCurrent=false;
+  assert.equal((await retained.setCcdMode(2)).ok,false);assert.equal(calls.native.length,before);
+  ccdReadCurrent=true;const pending=retained.setCcdMode(2);ccdReadCurrent=false;
+  assert.equal((await pending).ok,false);assert.deepEqual(normalize(calls.native.at(-1)),['cpu.setCcdMode',{mode:2,...ccdReadWire}]);
+ }finally{ccdReadAdmitted=ccdReadCurrent=true;}
+});
+await check('CCD quick action waiting behind the panel probe cannot borrow a later Ready',async()=>{
+ let finishProbe;
+ const admitted={wire:ccdReadWire,current:()=>ccdReadCurrent};
+ const ui=evaluate('src/bridge/ccdRuntime.ts',{
+  'vue':require('vue'),'@/robust/frontendDiagnostics':{reportFrontendTrace(){}},
+  './powerLifecycleState':{captureSharedPowerPublicationPermit:()=>admitted},
+  './settingsRepository':{getSettingsGeneration:()=>1},
+  './cpuctl':{probeCcd:()=>new Promise(resolve=>{finishProbe=resolve;}),setCcdMode(){assert.fail('old selection dispatched after losing its scope');}}
+ });
+ const probe=ui.refreshCcdRuntime();
+ const pending=ui.selectCcdMode(1);
+ ccdReadCurrent=false;
+ try{
+  finishProbe({supported:true,available:true,performanceSupported:true,domains:[{index:1,logical:8}]});
+  await probe;assert.equal(await pending,false);
+ }finally{ccdReadCurrent=true;}
+});
 await check('CCD accepted pending receipt is not promoted to applied',async()=>{ccdReply=ccdReceipt({applicationState:'pending',applied:false,reason:'no_current_process_targets'});const r=await retained.setCcdMode(2);assert.equal(r.ok,true);assert.equal(r.receipt.applicationState,'pending');assert.equal(r.receipt.applied,false);assert.equal(r.receipt.observed,null);ccdReply=ccdReceipt();});
 await check('CCD receipt rejects physical power-off, missing identity, invalid state and not-accepted claims',async()=>{for(const reply of [ccdReceipt({physicalCcdPowerOff:true}),ccdReceipt({requestId:''}),ccdReceipt({operation:'firmware_power_off'}),ccdReceipt({applicationState:'inline',applied:false}),ccdReceipt({accepted:false}),ccdReceipt({generation:0})]){ccdReply=reply;assert.equal((await retained.setCcdMode(2)).ok,false,JSON.stringify(reply));}ccdReply=ccdReceipt();});
 await check('CCD runtime native refusal cannot be promoted by otherwise valid library-domain masks',async()=>{

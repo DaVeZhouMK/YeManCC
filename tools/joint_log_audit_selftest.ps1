@@ -170,8 +170,24 @@ function Assert-NativeFanHandoff([scriptblock] $Python) {
     }
 }
 
-Invoke-YmccWorkspaceFixture -Prefix 'ymcc-joint-audit' -OutputDirectory $OutputDirectory -ToolsDirectory $PSScriptRoot -Action {
+Invoke-YmccWorkspaceFixture -Prefix 'ymcc-joint-audit' -SingleScratch -OutputDirectory $OutputDirectory -ToolsDirectory $PSScriptRoot -Action {
     param($root)
+    if (!$OutputDirectory) {
+        foreach ($probe in @(
+            @{ Path = ''; Reason = 'Fixture scratch slot is already occupied' },
+            @{ Path = $root; Reason = 'Explicit evidence cannot use the reserved fixture scratch slot' },
+            @{ Path = (Join-Path $root 'nested'); Reason = 'Explicit evidence cannot use the reserved fixture scratch slot' }
+        )) {
+            $message = $null
+            try {
+                Invoke-YmccWorkspaceFixture -Prefix 'ymcc-joint-audit' -SingleScratch -OutputDirectory $probe.Path -ToolsDirectory $PSScriptRoot -Action {
+                    throw 'Unexpected second scratch action'
+                }
+            } catch { $message = $_.Exception.Message }
+            Assert-Equal ($message -like ($probe.Reason + '*')) $true 'Occupied slot/explicit overlap refused before a second action'
+        }
+        Assert-Equal @(Get-ChildItem -LiteralPath $root -Force).Count 0 'Rejected launches leave the owned slot untouched'
+    }
     $first = New-TestZip 'first [literal].zip' "{}`n"
     $second = New-TestZip 'second with spaces.zip' "{}`n{}`n"
     $partial = New-TestZip 'partial.zip' "{}`n{bad}`n"
@@ -179,6 +195,21 @@ Invoke-YmccWorkspaceFixture -Prefix 'ymcc-joint-audit' -OutputDirectory $OutputD
     $partialOut = Join-Path $root 'partial output'
     Assert-Run $completeOut @($second, $first) 0 'verified'
     Assert-Run $partialOut @($first, $partial, $first) 1 'verified-incomplete'
+
+    $aclOp = '{"schema":1,"id":"37-400-1","writerPid":37,"writerProcessCreation100ns":"10","ordinal":"1","startedTickMs":"400","scope":"admitted-ordinary-log-export;diagnostic-correlation-only"}'
+    $aclRow = '{"event":"fan-session-acl-refused","object":"fan-directory","reason":"FAN_SESSION_ACL_FOREIGN_OWNER","pid":37,"writerProcessCreation100ns":"10"}'
+    $aclZip = New-TestZip 'acl.zip' "$aclRow`n" "processId=37`nexportOperation=$aclOp`n" 'fan-lifecycle.log.1'
+    $aclOut = Join-Path $root 'fan acl output'
+    Assert-Run $aclOut @($aclZip, $first) 0 'verified'
+    $acl = (Get-Content -LiteralPath (Join-Path $aclOut 'ai-handoff.json') -Raw | ConvertFrom-Json -AsHashtable).lane.fanAclRefusalsV1
+    $aclHash = (Get-FileHash -LiteralPath $aclZip).Hash.ToLowerInvariant()
+    Assert-Equal $acl.state 'verified' 'Fan ACL replay in joint handoff'
+    $aclMatch = $acl.byArchiveSha256[$aclHash]
+    Assert-Equal $aclMatch.writerRelations.'export-writer' 1 'Fan ACL same manifest writer count'
+    $aclLocator = $aclMatch.members[0].exportWriterWitnessesV1.rows[0].rawLineLocationV1
+    Assert-Equal $aclLocator.member 'fan-lifecycle.log.1' 'Fan ACL rotation locator'
+    $aclLineHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("$aclRow`n"))).ToLowerInvariant()
+    Assert-Equal $aclLocator.rawLineSha256 $aclLineHash 'Fan ACL locator preserves original LF bytes'
 
     $focusZips = @(foreach ($tick in 400, 500) {
         $enabled = $tick -eq 500

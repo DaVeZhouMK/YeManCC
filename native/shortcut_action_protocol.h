@@ -30,8 +30,12 @@ inline bool shortcutActionDeliveryCurrent(std::string_view event,const ShortcutA
     const bool tdp=event=="gamepad.tdp-delta";
     const bool feedback=event=="input.shortcutFeedback";
     const bool exactFeedback=feedback&&data.contains("powerPublicationRevision");
-    if(!tdp&&event!="input.shortcutAction"&&event!="gamepad.brightness"&&
-        !exactFeedback&&!(feedback&&data.contains("powerScope")))return true;
+    if(!tdp&&!feedback&&event!="input.shortcutAction"&&event!="gamepad.brightness")return true;
+    if(feedback){
+        const auto scope=data.find("powerScope"),generation=data.find("powerGeneration");
+        if(scope==data.end()||!scope->is_array()||scope->size()!=3||generation==data.end()||
+            !generation->is_number_unsigned()||*generation!=(*scope)[0])return false;
+    }
     return shortcutDeliveryPowerMatches(data,reader,tdp||exactFeedback);
 }
 inline bool shortcutUiAction(const std::string& id) {
@@ -88,7 +92,7 @@ private:
 public:
     explicit ShortcutActionMailbox(std::string session):session_(std::move(session)){}
 private:
-    ShortcutActionJson issueNormalized(const std::string& action,ShortcutActionJson params,PowerScope power,uint64_t revision,uint64_t tick,int64_t unixMs,std::function<bool()> current,bool publishPowerScope) {
+    ShortcutActionJson issueNormalized(const std::string& action,ShortcutActionJson params,PowerScope power,uint64_t revision,uint64_t tick,int64_t unixMs,std::function<bool()> current,bool publishPowerScope,uint64_t publicationRevision=0) {
         std::lock_guard<std::mutex> lock(mutex_);
         if(power!=power_) {
             // An older issuer that passed its guard before the boundary must
@@ -104,6 +108,7 @@ private:
         ShortcutActionJson wire={{"schemaVersion",1},{"id",id},{"actionId",action},{"params",std::move(params)},
             {"powerGeneration",power.generation},{"inputRevision",revision},{"issuedAtUnixMs",unixMs},{"expiresAtUnixMs",unixMs+30000}};
         if(publishPowerScope)wire["powerScope"]=ShortcutActionJson::array({power.generation,power.suspendSerial,power.notificationSequence});
+        if(publicationRevision)wire["powerPublicationRevision"]=publicationRevision;
         pending_.emplace(id,Entry{wire,tick+30000,std::move(current),false});return wire;
     }
     ShortcutActionJson issueUi(const std::string& action,const ShortcutActionJson& raw,PowerScope power,uint64_t revision,uint64_t tick,int64_t unixMs,std::function<bool()> current,bool publishPowerScope) {
@@ -117,9 +122,9 @@ public:
     ShortcutActionJson issue(const std::string& action,const ShortcutActionJson& raw,uint64_t generation,uint64_t revision,uint64_t tick,int64_t unixMs,std::function<bool()> current) {
         return issueUi(action,raw,PowerScope{generation},revision,tick,unixMs,std::move(current),false);
     }
-    ShortcutActionJson issueResultTicket(const std::string& action,PowerScope power,uint64_t revision,uint64_t tick,int64_t unixMs,std::function<bool()> current) {
+    ShortcutActionJson issueResultTicket(const std::string& action,PowerScope power,uint64_t revision,uint64_t tick,int64_t unixMs,std::function<bool()> current,uint64_t publicationRevision=0) {
         if(action!="power.tdpAdjust")return {};
-        return issueNormalized(action,ShortcutActionJson::object(),power,revision,tick,unixMs,std::move(current),true);
+        return issueNormalized(action,ShortcutActionJson::object(),power,revision,tick,unixMs,std::move(current),true,publicationRevision);
     }
     ShortcutActionJson claim(const std::string& id,uint64_t tick) {
         std::function<bool()> current;
@@ -140,6 +145,8 @@ public:
             {"state",state},{"title",outcome["title"]},{"message",outcome["message"]},{"occurredAtUnixMs",unixMs},
             {"expiresAtUnixMs",unixMs+(state=="failed"?5000:2500)},{"powerGeneration",entry.wire["powerGeneration"]},
             {"presentation",{{"fullscreen",true},{"leftMonitor",true}}}};
+        for(const auto* field:{"powerScope","powerPublicationRevision"})
+            if(const auto at=entry.wire.find(field);at!=entry.wire.end())feedback[field]=*at;
         if(outcome.contains("value")&&outcome["value"].is_object()&&outcome["value"].contains("text")&&shortcutFeedbackText(outcome["value"]["text"],288)) {
             const auto& raw=outcome["value"];ShortcutActionJson value={{"text",raw["text"]}};
             if(raw.contains("number")&&raw["number"].is_number())value["number"]=raw["number"];

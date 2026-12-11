@@ -3,7 +3,7 @@ import fs from 'node:fs';import path from 'node:path';import crypto from 'node:c
 const root=path.resolve(import.meta.dirname,'..'),out=process.argv[2]&&path.resolve(process.argv[2]);
 if(!out)throw Error('Evidence JSON path required');
 const require=createRequire(path.join(root,'package.json')),{build}=require('esbuild'),sha=file=>crypto.createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex');
-const sources=['src/radial/model.ts','src/radial/geometry.ts','src/radial/presentation.ts','src/icons.ts','src/icons.json','tools/radial_contract_selftest.ts','tools/radial_geometry_selftest.mjs'];
+const sources=['src/radial/model.ts','src/radial/geometry.ts','src/radial/levels.ts','src/radial/presentation.ts','src/icons.ts','src/icons.json','tools/radial_contract_selftest.ts','tools/radial_geometry_selftest.mjs'];
 const sourceHashes=Object.fromEntries(sources.map(file=>[file,sha(file)]));
 const compiled=await build({entryPoints:[path.join(root,'tools/radial_contract_selftest.ts')],bundle:true,write:false,platform:'node',format:'cjs'}),lines=[];
 new Function('require','console',compiled.outputFiles[0].text)(require,{...console,log:line=>lines.push(line)});

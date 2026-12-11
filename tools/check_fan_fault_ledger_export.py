@@ -70,8 +70,11 @@ def _audit_members(archive, result):
     manifest, = names[MANIFEST]
     if manifest.file_size > 2 * 1024 * 1024:
         return dict(result, state='manifest-over-reader-limit')
+    manifest_data = archive.read(manifest)
+    if len(manifest_data) != manifest.file_size:
+        raise BadZipFile('Manifest size differs from bytes read')
     fields = defaultdict(list)
-    for line in archive.read(manifest).decode('utf-8-sig').splitlines():
+    for line in manifest_data.decode('utf-8-sig').splitlines():
         key, sep, value = line.partition('=')
         if sep and key in FIELDS:
             fields[key].append(value)
@@ -80,12 +83,18 @@ def _audit_members(archive, result):
     status, packed, size, digest = (fields.get(key, [None])[0] for key in FIELDS)
     if names[LEDGER]:
         member, = names[LEDGER]
+        hasher = hashlib.sha256()
+        member_bytes = 0
         with archive.open(member) as stream:
-            actual_hash = hashlib.file_digest(stream, 'sha256').hexdigest()
+            while chunk := stream.read(256 * 1024):
+                member_bytes += len(chunk)
+                hasher.update(chunk)
+        if member_bytes != member.file_size:
+            raise BadZipFile('Ledger size differs from bytes read')
         budget = result['budgetBytes']
-        result.update(memberBytes=member.file_size, compressedMemberBytes=member.compress_size,
-                      memberSha256=actual_hash, budgetState='over' if member.file_size > budget else 'within',
-                      bytesOverBudget=max(0, member.file_size - budget))
+        result.update(memberBytes=member_bytes, compressedMemberBytes=member.compress_size,
+                      memberSha256=hasher.hexdigest(), budgetState='over' if member_bytes > budget else 'within',
+                      bytesOverBudget=max(0, member_bytes - budget))
     if status is None:
         return dict(result, state='receipt-not-reported')
     if status == 'missing' or status.startswith('missing ('):

@@ -46,7 +46,7 @@ const sources={baseline:load(opts.baseline),current:load(opts.current)},extracte
 assert(!extracted.baseline.hasRefresh,'Baseline already contains adoption; provide frozen old source');assert(extracted.current.hasRefresh,'Current actual source does not yet contain dirty/boundary identity refresh');
 for(const key of ['ADMISSION','SELECTION','MSI_FALLBACK','LIVE_OR_NEUTRAL','FEEDBACK_TICKET'])assert(extracted.baseline.parts[key]===extracted.current.parts[key],'Related member also changed outside adoption: '+key);
 const fixture=load(path.join(repo,'tools/fixtures/xinput_identity_publication_lifecycle_fixture.cpp'));
-const deps=[load(path.join(repo,'deps/json/json.hpp')),load(path.join(repo,'native/touch_haptic_dispatch.h')),load(path.join(repo,'native/xinput_identity_refresh_policy.h'))];
+const deps=[load(path.join(repo,'deps/json/json.hpp')),load(path.join(repo,'native/touch_haptic_dispatch.h')),load(path.join(repo,'native/sleep_power_state.h')),load(path.join(repo,'native/xinput_identity_refresh_policy.h'))];
 for(const name of ["HcControllerFeedbackCapabilityCatalog.h","HcControllerFeedbackCapabilityCatalog.generated.h"])deps.push(load(path.join(repo,'capabilities',name)));
 const frozenDir=path.join(run,'extracted');fs.mkdirSync(frozenDir,{recursive:true});for(const d of deps)fs.writeFileSync(path.join(frozenDir,path.basename(d.file)),d.bytes);
 for(const [variant,x]of Object.entries(extracted))for(const r of x.ranges)fs.writeFileSync(path.join(frozenDir,variant+'-'+r.name.replace(/[^a-zA-Z0-9_-]/g,'_')+'.txt'),r.code);

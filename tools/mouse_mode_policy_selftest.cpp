@@ -60,6 +60,7 @@ static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest&){r
 static auto nativeDesktopMouseStartCandidate(const std::shared_ptr<const NativeDesktopMouseRequest>&,std::uint64_t){
  struct Candidate{std::uint64_t ticket;};return std::shared_ptr<const Candidate>{};
 }
+static auto nativeDesktopMouseCandidate(std::uint64_t power){return nativeDesktopMouseStartCandidate({},power);}
 static std::string inputHostConfiguredPersona(){return "disabled";}
 static struct {auto state(std::uint64_t,std::uint64_t,std::uint64_t*)const{return ymcc::desktopMouse::DeckState::Unknown;}} g_desktopMouseDeckProof;
 static std::uint64_t desktopMouseDeckPower(const ymcc::sleeppower::SharedPowerV1& p){return p.generation;}
@@ -68,7 +69,8 @@ static void desktopMouseRefreshDeckProof(const ymcc::sleeppower::SharedPowerV1&)
 namespace ymcc::mousePolicy {struct ForegroundImageIdentity {std::wstring decoded;};}
 static std::shared_ptr<const ymcc::mousePolicy::ForegroundImageIdentity> applicationImageIdentity;
 static auto desktopMouseObserveIdentity(std::uint64_t,std::uint64_t,bool,ymcc::mousePolicy::Mode,
- std::shared_ptr<const ymcc::mousePolicy::ForegroundImageIdentity>& identity){
+ std::shared_ptr<const ymcc::mousePolicy::ForegroundImageIdentity>& identity,
+ const ymcc::sleeppower::SharedPowerV1& = {},std::uint64_t = 0){
  identity=applicationImageIdentity;
  return ymcc::mousePolicy::observeForeground(false);
 }

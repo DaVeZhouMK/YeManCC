@@ -172,17 +172,17 @@ static int retiredHealthReplyCase(){
 
 // Explicit timing diagnostic only. The original default ladder suite is not
 // lengthened; this uses its real evidence cadence without a manual recovery wake.
-static int healthObservationTimerCase(unsigned startupReadTarget=1){
+static int healthObservationTimerCase(unsigned startupReadTarget=1,bool missedPeerEvent=false,bool notifyPeerLoss=false){
  using namespace ymcc::deckysidebar;using Json=nlohmann::json;
  std::mutex mutex;std::condition_variable changed;
  bool setupReleased=false;
- std::atomic<unsigned> phase{0},reads{0},completedRead{0},loops{0},preflights{0},uiSteps{0};
+ std::atomic<unsigned> phase{missedPeerEvent?3u:0u},reads{0},completedRead{0},loops{0},preflights{0},uiSteps{0};
  std::atomic<bool> connected{false};Json records=Json::array();
  struct ThreadObservation {HANDLE handle=nullptr;DWORD id=0;~ThreadObservation(){if(handle)CloseHandle(handle);}} thread;
  Runtime runtime; // Destroy before captured callback storage, including on failure.
  Config config;config.executable=L"NEVER-LAUNCH.exe";config.home=L"NEVER-CREATE-DIRECTORY";
  config.preflight=[&]{++preflights;return std::string("fixture-no-launch");};
- config.launchAdmission=[](){return LaunchAdmission{false,"fixture-observation-only",false};};
+ config.launchAdmission=[=](){return LaunchAdmission{false,missedPeerEvent?"decky-context-already-loaded":"fixture-observation-only",false};};
  config.connectionHealth=[&]()->ConnectionHealth{
 #ifdef YMCC_DECKY_HEALTH_REPORT_MEMORY_FIXTURE
   healthReportMemoryProbe::Scope optionalLogMemory(phase.load());
@@ -192,7 +192,7 @@ static int healthObservationTimerCase(unsigned startupReadTarget=1){
    thread.id=GetCurrentThreadId();
   }
   ++reads;if(phase.load()==1)throw std::runtime_error("private-timed-read-fault");
-  ConnectionHealth health;health.required=true;health.connected=phase.load()==3;health.identity="fixture-steam:account:ready1";health.reason=health.connected?"fixture-connected":"fixture-disconnected";return health;
+  ConnectionHealth health;health.required=true;health.connected=phase.load()==3;health.identity="fixture-steam:account:ready1";health.reason=missedPeerEvent?(health.connected?"decky-channels-connected":"authenticated-peer-missing"):(health.connected?"fixture-connected":"fixture-disconnected");health.transportConnected=missedPeerEvent&&health.connected;return health;
  };
  config.connectionStep=[&](auto){++uiSteps;return Json{{"ok",false},{"mutated",false}};};
  config.connectionRecovery=[&]{
@@ -210,14 +210,18 @@ static int healthObservationTimerCase(unsigned startupReadTarget=1){
  const auto awaitRead=[&](unsigned count,DWORD window){std::unique_lock lock(mutex);return changed.wait_for(lock,std::chrono::milliseconds(window),[&]{return completedRead.load()>=count;});};
  const auto cpu=[&](){FILETIME birth{},exit{},kernel{},user{};check(thread.handle&&GetThreadTimes(thread.handle,&birth,&exit,&kernel,&user),"exact Runtime worker CPU counter available");const auto value=[](const FILETIME& x){return (ULONGLONG(x.dwHighDateTime)<<32)|x.dwLowDateTime;};return value(kernel)+value(user);};
  runtime.initialize(std::move(config));runtime.observeSteam(1,true);check(runtime.setEnabled(true)&&awaitRead(startupReadTarget,2000),"actual Runtime startup observation completed");
- phase=1;const auto startupReads=reads.load(),firstFault=startupReads+1;const bool wake=runtime.requestTransportRecovery();
+ phase=missedPeerEvent?2u:1u;const auto startupReads=reads.load(),firstFault=startupReads+1;const bool wake=missedPeerEvent||runtime.requestTransportRecovery();
  {std::lock_guard lock(mutex);setupReleased=true;}changed.notify_all();
- check(wake&&awaitRead(firstFault,2000),"single explicit fault setup reaches original worker");
- // No requestTransportRecovery, requestConnectionCheck or observer notification
- // occurs from this point until shutdown. Only the production wait may retry.
+ if(!missedPeerEvent)check(wake&&awaitRead(firstFault,2000),"single explicit fault setup reaches original worker");
+ // Except for the optional single broker-style health hint, only the
+ // production wait may read health from this point until shutdown.
  const auto measuredAt=GetTickCount64(),cpuBefore=cpu();const auto loopsBefore=loops.load();
  const DWORD window=ConnectionRecoveryWindow::evidenceIntervalMs+1500;
- const bool automaticFaultRead=awaitRead(firstFault+1,window);const auto retryAt=GetTickCount64();
+ const DWORD faultWindow=notifyPeerLoss?2000:missedPeerEvent?ConnectionRecoveryWindow::intervalMs+3000:window;
+ // Model the broker callback's health hint, not an explicit repair or page operation.
+ const auto hintState=runtime.snapshot();
+ const bool peerHintAccepted=notifyPeerLoss&&runtime.requestConnectionCheck();
+ const bool automaticFaultRead=awaitRead(missedPeerEvent?firstFault:firstFault+1,faultWindow);const auto retryAt=GetTickCount64();
  bool automaticConnected=false;
  if(automaticFaultRead){phase=3;std::unique_lock lock(mutex);automaticConnected=changed.wait_for(lock,std::chrono::milliseconds(window),[&]{return connected.load();});}
  const auto measuredUntil=GetTickCount64(),cpuAfter=cpu();runtime.shutdown();
@@ -228,10 +232,11 @@ static int healthObservationTimerCase(unsigned startupReadTarget=1){
   if(row.value("scope",std::string{})=="global-connection"&&row.value("stage",std::string{})=="reconnect")reconnects.push_back(row.at("recoveryEpisode"));
   if(row.value("scope",std::string{})=="global-connection"&&row.value("recoveryPhase",std::string{})=="connected")recovered.push_back(row.at("recoveryEpisode"));
  }
- const Json evidence{{"kind","actual-runtime-automatic-observation-timer"},{"automaticFaultRead",automaticFaultRead},{"automaticConnected",automaticConnected},{"firstAutomaticReadMs",retryAt-measuredAt},{"measurementMs",measuredUntil-measuredAt},{"originalEvidenceIntervalMs",ConnectionRecoveryWindow::evidenceIntervalMs},{"readObservationWindowMs",window},{"workerThreadId",thread.id},{"workerCpu100ns",cpuAfter-cpuBefore},{"workerCpuMs",double(cpuAfter-cpuBefore)/10000.0},{"cpuZeroMayReflectCounterGranularity",true},{"loopsDuringMeasurement",loops.load()-loopsBefore},{"totalLoops",loops.load()},{"reads",reads.load()},{"reconnectEpisodes",reconnects},{"recoveredEpisodes",recovered},{"healthEdges",edges},{"workerExitObservedOnHeldHandle",workerExited},{"pidAfterStop",stopped.pid},{"enabledAfterStop",stopped.enabled},{"preflights",preflights.load()},{"uiSteps",uiSteps.load()},{"manualWakeAfterFaultSetup",false},{"realSteamActions",0}};
+ Json evidence{{"kind",notifyPeerLoss?"actual-runtime-peer-event":missedPeerEvent?"actual-runtime-missed-peer-event":"actual-runtime-automatic-observation-timer"},{"automaticFaultRead",automaticFaultRead},{"automaticConnected",automaticConnected},{"firstAutomaticReadMs",retryAt-measuredAt},{"measurementMs",measuredUntil-measuredAt},{"originalEvidenceIntervalMs",ConnectionRecoveryWindow::evidenceIntervalMs},{"readObservationWindowMs",faultWindow},{"workerThreadId",thread.id},{"workerCpu100ns",cpuAfter-cpuBefore},{"workerCpuMs",double(cpuAfter-cpuBefore)/10000.0},{"cpuZeroMayReflectCounterGranularity",true},{"loopsDuringMeasurement",loops.load()-loopsBefore},{"totalLoops",loops.load()},{"reads",reads.load()},{"reconnectEpisodes",reconnects},{"recoveredEpisodes",recovered},{"healthEdges",edges},{"workerExitObservedOnHeldHandle",workerExited},{"pidAfterStop",stopped.pid},{"enabledAfterStop",stopped.enabled},{"preflights",preflights.load()},{"uiSteps",uiSteps.load()},{"manualWakeAfterFaultSetup",false},{"realSteamActions",0}};
+ if(notifyPeerLoss){evidence["peerHintAccepted"]=peerHintAccepted;evidence["peerHintPhase"]=hintState.phase;evidence["peerHintReason"]=hintState.reason;}
  std::cout<<"HEALTH_TIMER_EVIDENCE "<<evidence.dump()<<'\n';
  std::cout<<"HEALTH_TIMER_STARTUP_READS "<<startupReads<<'\n';
- check(automaticFaultRead,"health observation did not retry on original evidence cadence");
+ check(automaticFaultRead,"health observation did not run within the selected timer window");
  check(automaticConnected,"actual connected health did not resume without a manual wake");
  check(reconnects==Json::array({1})&&recovered==Json::array({1}),"automatic observation must preserve original recovery episode");
  check(loops.load()-loopsBefore<=3&&reads.load()<=4,"existing timed observation must wait rather than spin");
@@ -240,7 +245,12 @@ static int healthObservationTimerCase(unsigned startupReadTarget=1){
  else
 #endif
  {
- check(edges.size()==2&&edges[0].value("bootstrapStage",std::string{})=="health-read-unavailable"&&edges[1].value("bootstrapStage",std::string{})=="health-read-returned","repeated automatic read fault coalesces to two diagnostic edges");
+ if(missedPeerEvent){
+  check(edges.empty(),"peer disconnect is conclusive, not a health reader exception");
+  if(notifyPeerLoss)check(peerHintAccepted&&retryAt-measuredAt<ConnectionRecoveryWindow::intervalMs-1000,"peer health hint must skip the idle timer");
+  else check(retryAt-measuredAt>=ConnectionRecoveryWindow::intervalMs-1000,"missed-peer detection must use the idle timer, not an early wake");
+  check(std::any_of(records.begin(),records.end(),[](const Json& row){return row.value("scope",std::string{})=="global-connection"&&row.value("stage",std::string{})=="reconnect"&&row.value("reason",std::string{})=="authenticated-peer-missing";}),"reconnect must be attributed to missing authenticated peer");
+ }else check(edges.size()==2&&edges[0].value("bootstrapStage",std::string{})=="health-read-unavailable"&&edges[1].value("bootstrapStage",std::string{})=="health-read-returned","repeated automatic read fault coalesces to two diagnostic edges");
  }
  check(workerExited&&stopped.pid==0&&!stopped.enabled&&preflights==0&&uiSteps==0,"normal stop returns actual worker without granting an action");
  std::cout<<"Runtime automatic health observation tests passed: 6; realSteam=0; loader=0; hardware=0\n";return 0;
@@ -603,6 +613,7 @@ int main(int argc,char** argv){
 if(argc==2&&(std::string_view(argv[1])=="--binding-identity-wait"||std::string_view(argv[1])=="--binding-identity-wait-before")){
     try{return bindingIdentityWaitCases(std::string_view(argv[1])=="--binding-identity-wait-before");}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
+if(argc==2&&(std::string_view(argv[1])=="--missed-peer-event"||std::string_view(argv[1])=="--peer-event")){try{return healthObservationTimerCase(1,true,std::string_view(argv[1])=="--peer-event");}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
 if(argc==2&&std::string_view(argv[1])=="--retained-loader-handoff"){try{return retainedLoaderHandoffCases();}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
 if(argc==2&&std::string_view(argv[1])=="--bigpicture-recovery"){bigPictureRecoveryCases();return 0;}
 if(argc==3&&std::string_view(argv[1])=="--health-observation-timer"&&std::string_view(argv[2])=="--control-extra-startup-read"){
@@ -763,6 +774,17 @@ if(argc==2&&std::string(argv[1])=="--health-observation-timer"){try{return healt
  Fallback pendingAfterIdle;assert(pendingAfterIdle.observe(now,{false,false,"session-initializing"})==Action::none);
  assert(pendingAfterIdle.timeout(now)==30000);auto initialPending=missing;initialPending.paused=true;
  assert(pendingAfterIdle.observe(now+1,initialPending)==Action::none&&pendingAfterIdle.timeout(now+1)==5000); // Idle30s cannot hide newly pending proof.
+ Fallback reusedHealth;
+ auto healthy=missing;healthy.connected=true;
+ assert(reusedHealth.observe(now,healthy)==Action::none&&reusedHealth.timeout(now)==Fallback::intervalMs);
+ const auto readAt=now-1000,publicationDue=readAt+Fallback::intervalMs;
+ healthy.healthyReadDue=publicationDue;
+ for(ULONGLONG hint=now+1;hint<=now+100;++hint)
+  assert(reusedHealth.observe(hint,healthy)==Action::none&&reusedHealth.timeout(hint)==publicationDue-hint);
+ healthy.healthyReadDue=now+10+Fallback::intervalMs;
+ assert(reusedHealth.observe(now+200,healthy)==Action::none&&reusedHealth.timeout(now+200)==publicationDue-now-200);
+ assert(reusedHealth.timeout(publicationDue)==0);
+ assert(reusedHealth.observe(publicationDue,healthy)==Action::none&&reusedHealth.timeout(publicationDue)==healthy.healthyReadDue-publicationDue);
  Fallback paused;assert(paused.observe(now,missing)==Action::reconnect);
  auto pending=missing;pending.required=false;pending.paused=true;
  assert(paused.observe(now+20000,pending)==Action::none&&paused.timeout(now+20000)>0);

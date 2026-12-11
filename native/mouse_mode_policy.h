@@ -258,7 +258,7 @@ class Runtime {
  std::atomic<std::uint64_t> focusRevision{1};
  std::atomic<std::uint64_t> backendEpoch{1};
  NoticePowerScope lastPublishedNoticePower{}; // Policy worker only.
- std::atomic<bool> forced{false};bool dirty=true,sample=false;std::uint64_t settled=0,sequence=0,lastPublicationRevision=0;Json last=Json::object(),history=Json::array();
+ std::atomic<bool> forced{false};bool dirty=true,sample=false;std::uint64_t settled=0,sequence=0,lastPublicationRevision=0;Json last=Json::object(),history=Json::array();std::size_t historyStart=0;
  static std::uint64_t wall(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();}
  static bool confirmedReceipt(const Json& value){
   return value.value("ok",false)&&value.value("stateKnown",false)&&
@@ -408,6 +408,15 @@ class Runtime {
    first=false;focusRetry=false;previous=context;priorMode=m;
    // Use the current classification; revalidate ownership at provider IO.
    const auto d=decide(m,context);
+   // Retain the Ready proof taken before foreground classification. A new
+   // Ready with the same phase does not authorize an old provider enable.
+   bool enablePowerRetired=false;
+   const auto enablePowerCurrent=[&]{
+    if(!d.on||!deps.captureNoticePower)return true; // OFF/return must still run.
+    if(!enablePowerRetired)enablePowerRetired=!noticePower[0]||deps.captureNoticePower()!=noticePower;
+    return !enablePowerRetired;
+   };
+   if(!enablePowerCurrent()){first=true;continue;}
    // A confirmed stop still applies if another observation proves the same
    // owner needs to stop, even if the HWND has changed.
     const auto focusFence=(m!=Mode::Auto||context.virtualStopPending||(d.on&&context.desktopOnly)||
@@ -443,7 +452,7 @@ class Runtime {
    // Window and diagnostic changes do not require another provider command
    // when the admitted ON/OFF decision and provider are unchanged.
    const auto focusCurrent=[&]{return !stopping.load()&&revision.load()==rev&&selected.load()==m&&
-       focusFresh()&&backendEpoch.load()==confirmedStateEpoch;};
+       focusFresh()&&backendEpoch.load()==confirmedStateEpoch&&enablePowerCurrent();};
    bool retain=false,rebound=false;
    if(!refresh&&!context.steam&&!confirmedState.empty()&&
       confirmedState.value("desktopVirtualBlocked",false)==context.virtualController){
@@ -453,11 +462,12 @@ class Runtime {
     if(!retain&&d.on&&context.desktopOnly&&!guard&&confirmedState.value("backend",std::string{})=="ymcc"&&deps.desktopFocus){
      const auto rebind=focusCurrent()?deps.desktopFocus(context,focusCurrent):FocusRebind::Rejected;
      if(rebind==FocusRebind::Busy){focusRetry=true;continue;}
-     if(!focusCurrent()){focusRetry=true;desktopProviderAvailable();continue;}
+     if(!focusCurrent()){focusRetry=true;if(enablePowerCurrent())desktopProviderAvailable();continue;}
      retain=rebound=rebind==FocusRebind::Rebound;
     }
    }
    if(retain){
+    if(!enablePowerCurrent()){first=true;continue;}
     if(revision.load()!=rev){first=true;wake();continue;}
      clearMigration();
     auto retained=confirmedState;retained["backendReadbackFresh"]=false;
@@ -472,7 +482,7 @@ class Runtime {
    const auto revisionCurrent=[&]{return !stopping.load()&&revision.load()==rev&&selected.load()==m&&focusFresh();};
    bool explicitOffFocusChanged=false;
    const auto current=[&](Context* latest=nullptr){
-    if(!revisionCurrent())return false;
+    if(!revisionCurrent()||!enablePowerCurrent())return false;
     auto live=deps.observe();
     // Visibility return wakes the next decision, but cannot revoke the
     // foreground authorization of a JoyXoff launch already in progress.
@@ -488,7 +498,7 @@ class Runtime {
        if((m!=Mode::On&&!context.desktopOnly)||!sameForegroundReleaseOwner(context,live)||!decide(m,live).on)return false;
       }else if(!sameYmccPause(context,live)&&!sameConfirmedFocusRelease(m,context,live))return false;
     }
-    if((guard&&!guard->valid())||!revisionCurrent())return false;
+    if((guard&&!guard->valid())||!revisionCurrent()||!enablePowerCurrent())return false;
     if(latest){
      if(explicitOffFocusChanged){live.window=0;live.pid=0;live.created=0;live.foregroundImage.clear();live.foregroundClass.clear();}
      *latest=std::move(live);
@@ -497,7 +507,7 @@ class Runtime {
    };
    auto valid=[&]{return current();};
    Json result;const auto readEpoch=backendEpoch.load();
-   if(!current()||backendEpoch.load()!=readEpoch){if(guard&&guard->expired.load()){expired();continue;}first=true;wake();continue;}
+   if(!current()||backendEpoch.load()!=readEpoch){if(guard&&guard->expired.load()){expired();continue;}first=true;if(enablePowerCurrent())wake();continue;}
    try {result=(context.steam||context.virtualStopPending)?deps.release():deps.apply(d.on,valid);}catch(const std::exception& e){result={{"ok",false},{"on",false},{"stateKnown",false},{"error",e.what()}};}
    const auto unchanged=result.find("joyEnableUnchanged");
    const bool unchangedJoy=m==Mode::Auto&&unchanged!=result.end()&&*unchanged==true;
@@ -520,26 +530,26 @@ class Runtime {
     expired(std::move(result));continue;
    }
    const auto sameRequest=[&]{return !stopping.load()&&revision.load()==rev&&selected.load()==m&&backendEpoch.load()==readEpoch;};
-   if(!stillCurrent&&submittedDesktop&&!guard&&sameRequest()&&confirmedReceipt(result)&&result.value("on",false)&&
+   if(!stillCurrent&&submittedDesktop&&!guard&&enablePowerCurrent()&&sameRequest()&&confirmedReceipt(result)&&result.value("on",false)&&
       result.value("backend",std::string{})=="ymcc"&&result.value("provider",std::string{})=="ymcc"&&
       !result.value("desktopVirtualBlocked",false)&&deps.retainConfirmedState){
     const auto live=deps.observe();
     // A newly armed feed still owns the pad across a focus-only change.
     // Let the next decision stop it through the normal pre-action fence.
-    if(sameRequest()&&sameForegroundProviderOwner(context,live)&&
+    if(sameRequest()&&enablePowerCurrent()&&sameForegroundProviderOwner(context,live)&&
        (decide(m,live).on||hasConfirmedFocusRelease(m,live))&&deps.retainConfirmedState(result)){
      confirmedState=std::move(result);confirmedStateEpoch=readEpoch;joyHoldOnly=false;
      first=true;desktopProviderAvailable();continue;
     }
    }
    const bool confirmedJoyLaunch=submittedJoy&&confirmedReceipt(result)&&result.value("on",false);
-   if(!stillCurrent&&submittedJoy&&!guard&&sameRequest()&&(confirmedJoyLaunch||!result.value("stateKnown",false))&&
+   if(!stillCurrent&&submittedJoy&&!guard&&enablePowerCurrent()&&sameRequest()&&(confirmedJoyLaunch||!result.value("stateKnown",false))&&
       result.value("backend",std::string{})=="joyxoff"&&result.value("provider",std::string{})=="ymcc"&&
       result.value("controlAllowed",false)&&!result.value("desktopVirtualBlocked",false)){
     const auto live=deps.observe();
     // A focus-based stop must go through apply's last pre-action check, not
     // the unfenced stale-enable release used for a revoked provider owner.
-    if(sameRequest()&&sameForegroundProviderOwner(context,live)&&
+    if(sameRequest()&&enablePowerCurrent()&&sameForegroundProviderOwner(context,live)&&
        (awaitForeground(m,live)||decide(m,live).on||hasConfirmedFocusRelease(m,live))){
      // An unreadable final probe is not permission to close a just-started
      // process, nor is it a confirmed running receipt.
@@ -611,7 +621,7 @@ class Runtime {
   std::uint64_t publishedEpoch=0;
   {std::lock_guard lock(mx);if(backendEpoch.load()!=expectedEpoch)return 0;
    if(revision.load()!=rev||selected.load()!=m||(expectedFocus&&focusRevision.load()!=expectedFocus))return 0;
-   if(fresh)backendEpoch.fetch_add(1);publishedEpoch=backendEpoch.load();result["sequence"]=++sequence;last=result;lastPublicationRevision=rev;settled=rev;history.push_back({{"at",result["observedAt"]},{"mode",name(m)},{"scene",d.scene},{"reason",d.reason},{"ok",result.value("ok",false)},{"on",result.value("on",false)},{"sequence",sequence}});if(history.size()>64)history.erase(history.begin());cv.notify_all();}
+   if(fresh)backendEpoch.fetch_add(1);publishedEpoch=backendEpoch.load();result["sequence"]=++sequence;last=result;lastPublicationRevision=rev;settled=rev;Json next={{"at",result["observedAt"]},{"mode",name(m)},{"scene",d.scene},{"reason",d.reason},{"ok",result.value("ok",false)},{"on",result.value("on",false)},{"sequence",sequence}};if(history.size()<64)history.push_back(std::move(next));else{history[historyStart]=std::move(next);historyStart=(historyStart+1)%64;}cv.notify_all();}
   lastPublishedNoticePower=noticePower;
   if(deps.publish)deps.publish(result);
   return publishedEpoch;
@@ -700,7 +710,7 @@ public:
   backendEpoch.fetch_add(1);last=observed;lastPublicationRevision=0;return observed;
  }
  Json state(){std::lock_guard lock(mx);auto out=last;out["mode"]=name(selected.load());out["pending"]=settled<revision.load();return out;}
- Json records(){std::lock_guard lock(mx);return history;}
+ Json records(){std::lock_guard lock(mx);auto out=history;if(historyStart){auto first=out.begin();std::rotate(first,first+static_cast<Json::difference_type>(historyStart),out.end());}return out;}
  Mode current()const{return selected.load();}
  void requestStop(){
   {std::lock_guard lock(mx);stopping.store(true);}

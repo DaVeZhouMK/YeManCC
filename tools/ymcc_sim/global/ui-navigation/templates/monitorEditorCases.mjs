@@ -85,11 +85,21 @@ export async function monitorEditorCases({f,height,command,press,actionCase,stat
   await press(f,modal.getByRole('button',{name:bank+'模板',exact:true}));
   await f.waitForFunction(bank=>document.querySelector('[data-monitor-template=\"'+bank+'\"]').getAttribute('aria-pressed')==='true',bank);
   await press(f,modal.locator('[data-settings-section="fields"]'));
-  const tabs=modal.locator('.monitor-field-tab');
-  await actionCase('Monitor '+bank+' category row follows left/right neighbours and Down reaches preset',height,async()=>{
-   await f.evaluate(()=>{const a=window.__gamepadAudit,tabs=[...document.querySelectorAll('.monitor-field-tab')],preset=document.querySelector('.monitor-data-preset-slider input[type=range]');for(let i=0;i<tabs.length;i++){for(const [direction,index] of [['nav-left',i-1],['nav-right',i+1]]){if(index<0)continue;a.focus(tabs[i]);a.command(direction);if(document.activeElement!==tabs[Math.min(tabs.length-1,index)])throw Error('Category row skipped neighbour at '+i+' '+direction);}a.focus(tabs[i]);a.command('nav-down');if(document.activeElement!==preset)throw Error('Category Down did not reach preset at '+i);}});
+  const levels=modal.locator('.monitor-data-level');
+  await actionCase('Monitor '+bank+' level row follows neighbours and Down reaches the metric grid',height,async()=>{
+   assert.equal(await levels.count(),4);
+   await f.evaluate(()=>{
+    const a=window.__gamepadAudit, levels=[...document.querySelectorAll('.monitor-data-level')];
+    for(let i=0;i<levels.length;i++){
+     for(const [direction,index] of [['nav-left',Math.max(0,i-1)],['nav-right',Math.min(levels.length-1,i+1)]]){
+      a.focus(levels[i]);a.command(direction);
+      if(document.activeElement!==levels[index])throw Error('Level row skipped neighbour at '+i+' '+direction);
+     }
+     a.focus(levels[i]);a.command('nav-down');
+     if(!document.activeElement?.matches('.monitor-metric-chip'))throw Error('Level Down did not reach a metric at '+i);
+    }
+   });
   });
-  for(let i=0;i<await tabs.count();i++){await press(f,tabs.nth(i));const label=(await tabs.nth(i).textContent()).trim();await state(f,'monitor/'+bank+'/fields/'+label,height,'.monitor-editor-window');}
   await actionCase('Monitor '+bank+' reset and hide controls identify active bank',height,async()=>{assert.equal(await modal.getByRole('button',{name:'重置模板'+bank,exact:true}).count(),1);assert.ok((await modal.locator('[data-settings-section="fields"]').textContent()).includes(bank+'模板'));});
   await actionCase('Monitor '+bank+' reset restores the full current template through controller A and preserves the other bank',height,async()=>{
    const before=await f.evaluate(async()=>{
@@ -107,7 +117,7 @@ export async function monitorEditorCases({f,height,command,press,actionCase,stat
   });
   await press(f,modal.locator('[data-settings-section="appearance"]'));
   await state(f,bank==='A'?'monitor/appearance-expanded':'monitor/B/appearance',height,'.monitor-editor-window');
-  await actionCase('Monitor '+bank+' text range supports 400 percent and saves 200 percent',height,async()=>{const slider=modal.getByRole('slider',{name:'监控文字倍率',exact:true});assert.equal(await slider.getAttribute('max'),'400');await slider.evaluate(el=>{el.value='200';el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));});await f.waitForFunction(()=>window.__monitorPreview.preferences.ymcc.textScale===2);assert.equal(await modal.locator('.monitor-refinements summary').count(),0);assert.ok(await modal.getByRole('slider',{name:'圆角',exact:true}).isVisible());});
+  await actionCase('Monitor '+bank+' text range supports 400 percent and saves 200 percent',height,async()=>{const slider=modal.getByRole('slider',{name:'监控文字倍率',exact:true});assert.equal(await slider.getAttribute('max'),'400');await press(f,slider);await slider.evaluate(el=>{el.value='200';el.dispatchEvent(new Event('input',{bubbles:true}));});await command(f,'confirm');await f.waitForFunction(()=>window.__monitorPreview.preferences.ymcc.textScale===2);assert.equal(await modal.locator('.monitor-refinements summary').count(),0);assert.ok(await modal.getByRole('slider',{name:'圆角',exact:true}).isVisible());});
   await actionCase('Monitor '+bank+' header Down enters picture editor and Up returns to selected bank',height,async()=>{
    await press(f,modal.getByRole('button',{name:bank+'模板',exact:true}));
    await command(f,'nav-down');await f.waitForFunction(()=>document.activeElement?.matches('.monitor-image-underlay--top .dd-trigger'));
@@ -118,11 +128,25 @@ export async function monitorEditorCases({f,height,command,press,actionCase,stat
   await actionCase('Monitor '+bank+' all data controls fit one page',height,async()=>{
    await f.evaluate(async()=>{const p=window.__monitorPreview.preferences,fields=Object.fromEntries(Object.keys(p.ymcc.fields).map(id=>[id,true]));await window.__monitorSetPreferences({...p,ymccTemplateRevision:(p.ymccTemplateRevision||0)+1,ymcc:{...p.ymcc,dataPreset:'detailed',fields,dataPresetFields:{...p.ymcc.dataPresetFields,detailed:fields}}});});
    await press(f,modal.locator('[data-settings-section="fields"]'));
-   const tabs=modal.locator('.monitor-field-tab');for(let i=0;i<await tabs.count();i++){
-    await press(f,tabs.nth(i));await state(f,'monitor/'+bank+'/all-fields/'+i,height,'.monitor-editor-window');
-    const geometry=await modal.locator('.settings-section-panel:not([hidden])').evaluate(el=>{const tabs=[...el.querySelectorAll('.monitor-field-tab')].map(e=>e.getBoundingClientRect()),preset=el.querySelector('.monitor-fields-head').getBoundingClientRect();return {scroll:el.scrollHeight-el.clientHeight,horizontal:el.scrollWidth-el.clientWidth,categoryRow:tabs.every(r=>Math.abs(r.top-tabs[0].top)<1),abovePreset:tabs.every(r=>r.bottom<=preset.top),equalWidths:tabs.every(r=>Math.abs(r.width-tabs[0].width)<1)};});
-    assert.ok(geometry.scroll<=1&&geometry.horizontal<=1&&geometry.categoryRow&&geometry.abovePreset&&geometry.equalWidths,JSON.stringify(geometry));
+   await state(f,'monitor/'+bank+'/all-fields',height,'.monitor-editor-window');
+   const chips=modal.locator('.monitor-metric-chip');
+   const ids=await chips.evaluateAll(nodes=>nodes.map(el=>el.dataset.field));
+   assert.equal(ids.length,40);
+   for(const preset of ['minimal','simple','standard','detailed']){
+    await press(f,modal.locator(`[data-data-preset="${preset}"]`));
+    await f.waitForFunction(preset=>document.querySelector(`[data-data-preset="${preset}"][aria-pressed=true]`),preset);
+    assert.equal(await modal.locator('.monitor-data-level[aria-pressed=true]').count(),1);
+    assert.deepEqual(await chips.evaluateAll(nodes=>nodes.map(el=>el.dataset.field)),ids);
+    const lit=await chips.evaluateAll(nodes=>Object.fromEntries(nodes.map(el=>[el.dataset.field,el.getAttribute('aria-checked')==='true'])));
+    assert.deepEqual(lit,await f.evaluate(()=>window.__monitorPreview.preferences.ymcc.fields));
    }
+   const geometry=await modal.locator('.monitor-data-editor').evaluate(el=>{
+    const panel=el.closest('.settings-section-panel'), grid=el.querySelector('.monitor-metric-grid').getBoundingClientRect();
+    const levels=[...el.querySelectorAll('.monitor-data-level')].map(e=>e.getBoundingClientRect());
+    return {scroll:panel.scrollHeight-panel.clientHeight,horizontal:panel.scrollWidth-panel.clientWidth,
+      oneRow:levels.every(r=>Math.abs(r.top-levels[0].top)<1),aboveMetrics:levels.every(r=>r.bottom<=grid.top),equalWidths:levels.every(r=>Math.abs(r.width-levels[0].width)<1)};
+   });
+   assert.ok(geometry.scroll<=1&&geometry.horizontal<=1&&geometry.oneRow&&geometry.aboveMetrics&&geometry.equalWidths,JSON.stringify(geometry));
   });
  }
  await press(f,modal.getByRole('button',{name:'A模板',exact:true}));

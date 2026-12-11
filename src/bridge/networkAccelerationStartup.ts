@@ -93,10 +93,11 @@ type NetworkMaintenanceReceipt = {
 };
 
 /** Explicit maintenance only. Never called from startup defaults, readback or Ready. */
-export async function maintainNetworkAccelerationStartup(operation: NetworkMaintenanceOperation, slot: NetworkMaintenanceSlot, signal?: AbortSignal): Promise<NetworkMaintenanceReceipt> {
+export async function maintainNetworkAccelerationStartup(operation: NetworkMaintenanceOperation, slot: NetworkMaintenanceSlot, signal?: AbortSignal,
+    origin = getSharedPowerLifecycle()): Promise<NetworkMaintenanceReceipt> {
     if ((operation !== 'migrate' && operation !== 'rollback') || (slot !== 0 && slot !== 1))
         throw new Error('网络加速维护操作或任务无效');
-    const power = captureBootTaskPower(getSharedPowerLifecycle(), signal);
+    const power = captureBootTaskPower(origin, signal);
     if (!power) throw retired();
     return serialized(async () => {
         try {

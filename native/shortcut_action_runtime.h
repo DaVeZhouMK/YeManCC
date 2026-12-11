@@ -33,17 +33,18 @@ static bool nativeShortcutUiDispatch(const NativeKeyboardShortcutRule& rule,uint
     };
     return nativeYmccShortcutSubmit([action,params,power,revision,actionRevision,current] {
         if(!current())return;
+        const auto scope=json::array({power.generation,power.suspendSerial,power.observedNotificationSequence});
         const auto request=g_shortcutActionMailbox.issue(action,params,
             {power.generation,power.suspendSerial,power.observedNotificationSequence},static_cast<uint64_t>(revision),
             GetTickCount64(),nativeShortcutUnixMs(),current);
         if(request.empty()) {
             appendNativeLifecycleLog("shortcut-action-request",{{"actionId",action},{"status","not-issued"}});
-            if(current())nativeShortcutFeedback(action,"failed","快捷动作","当前未能提交快捷动作。",json::object(),power.generation,actionRevision);
+            if(current())nativeShortcutFeedback(action,"failed","快捷动作","当前未能提交快捷动作。",json::object(),power.generation,actionRevision,&scope);
             return;
         }
         const bool posted=gamepadSerialTryPostEvent("input.shortcutAction",request,power.generation,actionRevision);
         appendNativeLifecycleLog("shortcut-action-request",{{"id",request["id"]},{"actionId",action},{"status",posted?"issued":"not-posted"}});
-        if(!posted&&current())nativeShortcutFeedback(action,"failed","快捷动作","当前未能发送快捷动作。",json::object(),power.generation,actionRevision);
+        if(!posted&&current())nativeShortcutFeedback(action,"failed","快捷动作","当前未能发送快捷动作。",json::object(),power.generation,actionRevision,&scope);
     },SerialJobKind::YmccOwn,sourceEpoch,wmiGeneration,wmiSequence,keyboardWmiFallback,producerTokens);
 }
 static json nativeShortcutTdpEvent(int delta,const ymcc::sleeppower::SharedPowerV1& power) {
@@ -60,7 +61,7 @@ static json nativeShortcutTdpEvent(int delta,const ymcc::sleeppower::SharedPower
     if(!powerCurrent())return {{"delta",0}};
     const auto ticket=g_shortcutActionMailbox.issueResultTicket("power.tdpAdjust",
         {power.generation,power.suspendSerial,power.observedNotificationSequence},static_cast<uint64_t>(revision),
-        GetTickCount64(),nativeShortcutUnixMs(),current);
+        GetTickCount64(),nativeShortcutUnixMs(),current,power.publicationRevision);
     if(!ticket.empty()) {
         event["feedbackId"]=ticket["id"];
         event["powerScope"]=ticket["powerScope"];

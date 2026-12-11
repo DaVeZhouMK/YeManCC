@@ -549,6 +549,9 @@ static int __cdecl fixtureSharedPowerRead(ymcc::sleeppower::SharedPowerV1* outpu
     if (value.phase == 0 && !g_exitRequested.load(std::memory_order_acquire)) value.flags |= ymcc::sleeppower::kHardwareAllowed;
     *output = value; return 1;
 }
+static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* output,uint32_t bytes) noexcept {
+    return fixtureSharedPowerRead(output,bytes);
+}
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& output) noexcept {
     return ymcc::sleeppower::capturePower(fixtureSharedPowerRead, output);
 }

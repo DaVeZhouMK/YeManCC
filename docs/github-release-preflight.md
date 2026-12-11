@@ -1,5 +1,7 @@
 # GitHub 发布前检查与正式发布
 
+下次模拟先走 [Git 模拟发布规程](git-release-rehearsal.md)：从本地新主线冻结，先做干净 Git 检出的完整本地构建，再按授权跑同一提交的托管完整准备与下载回读。
+
 普通快速发布不跑完整产品夹具，`fixtureValidation=NOT_RUN`；风扇另有定向发布检查。旧 FullAcceptance 结果及历史失败保留。
 
 准备与正式工作流共用 `.github/actions/release-build/action.yml`，正式仅匹配版本tag触发，prepare没有Release、tag或main写入步骤。
@@ -22,7 +24,7 @@
 & tools/github-release-preflight.ps1 -ProjectRoot <固定候选Git目录> -Mode prepare -Repository DaVeZhouMK/YeManCC -ExpectedCommit <提交SHA> -EvidencePath <仓库外回执路径>
 ```
 
-主线仍为已发布0.0.37时，原样检查应报告VERSION_TAG_OCCUPIED/RELEASE_ALREADY_EXISTS；不能把版本已占用写成通过。下一版本和正式说明先在候选确定，本工具不涨版本、不移动旧tag。
+候选版本已有标签或 Release 时，原样检查应报告 VERSION_TAG_OCCUPIED / RELEASE_ALREADY_EXISTS；不能把版本已占用写成通过。下一版本和正式说明先在候选确定，本工具不涨版本、不移动旧tag。
 
 ### 打标签前核对风扇输入
 
@@ -55,10 +57,10 @@ main删除、禁止强推、线性历史规则本身不阻止正常单文件提�
 ## 正式发布后交付 ZIP 与安装包
 
 1. 在主线准备同版 `package.json`、`version.json` 与版本说明，走原 GitHub 发布门。ZIP 可公开回下载且校验通过后，工作流才将生成的发布清单写回 main，并校验 main 上两份版本声明。
-2. 同步本机 main 到上一步已核对的提交。把同一个 GitHub Release 的 `YeManCC.zip`、`version.json` 和 `SHA256SUMS.txt` 下载到新目录并核对散列。用 `tools/sync-quick-export-release.ps1 -WorkspaceRoot <工作根> -ProgramZip <下载ZIP> -ReleaseManifest <下载version.json> -PublishedMainCommit <读回SHA>` 更新本机快速导出基线。该命令只更新本地基线；不修改源码版本、不发布、不回退基线。旧快照须重新抓取。
+2. 把同一个 GitHub Release 的 `YeManCC.zip`、`version.json` 和 `SHA256SUMS.txt` 下载到新目录并核对散列，然后同步本地新主线的 `package.json`、`version.json` 与快速导出基线。新主线有并行编辑时，以已核验的远端版本为准，仅同步版本字段和基线，备份并比较同步前内容，不合并或重置整棵主线。在此工作区使用 `Environment/Bootstrap/Sync-YmccQuickExportVersion.ps1 -Version <已核验版本> -Apply`；读回两份版本及基线所绑定的远端 SHA。若本地 main 已精确处于发布清单回写提交且版本文件干净，`tools/sync-quick-export-release.ps1 -WorkspaceRoot <工作根> -ProgramZip <下载ZIP> -ReleaseManifest <下载version.json> -PublishedMainCommit <读回SHA>` 可用已下载文件校验并只更新基线。旧快照须重新抓取。
 3. 用 `installer/build.ps1 -ProgramZip <同一下载ZIP> -ReleaseManifest <同一下载version.json>` 构建安装包，确认安装器内 `program.zip` 与下载 ZIP 的 SHA-256 相同，做隔离验收后再单独发布安装器。交付原始 `YeManCC.zip` 与同版本安装包；不能用本地快速导出的同版本 ZIP 替换已发布 ZIP。
 
-本地模拟使用独立目录与独立 Git 仓；不刷新正式基线，不推送或上传，也不替代真机安装验收。
+纯本地模拟使用独立目录与独立 Git 仓，不推送或上传；获准的托管模拟只允许推隔离准备分支和生成 Actions 准备附件。两者均不刷新正式基线、不打正式标签、不创建 Release，也不替代真机安装验收。
 
 ## 历史入口
 

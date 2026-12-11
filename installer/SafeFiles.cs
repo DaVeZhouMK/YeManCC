@@ -31,6 +31,27 @@ namespace YeMan.Setup {
     complete=true;return digest;
    }finally{if(created&&!complete)File.Delete(IoPath(to));}
   }
+  internal static void SeedMissingFile(string source,string target) {
+   NoLinks(source);
+   if(!File.Exists(source))return;
+   NoLinks(target);
+   if(File.Exists(target)||Directory.Exists(target))return;
+   string parent=Path.GetDirectoryName(target);
+   Directory.CreateDirectory(parent);
+   string temp=Path.Combine(parent,".ymcc-seed-"+Guid.NewGuid().ToString("N")+".tmp");
+   bool staged=false;
+   try {
+    string expected=Hash(source);
+    string copied=CopyDurableHash(source,temp);staged=true;
+    if(copied!=expected)throw new IOException("配置模板在复制期间改变："+source);
+    // Only the no-replace move can settle a concurrent first write safely.
+    SharingIo(()=>{
+     NoLinks(temp);NoLinks(target);
+     try{File.Move(IoPath(temp),IoPath(target));staged=false;}
+     catch(IOException){if(!File.Exists(target)&&!Directory.Exists(target))throw;}
+    });
+   }finally{if(staged)File.Delete(IoPath(temp));}
+  }
   public static string Hash(Stream s) { using (var sha = SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(s)).Replace("-", "").ToLowerInvariant(); }
   public static string Hash(string p) {return Sharing(()=>HashOnce(p));}
   internal static string HashOnce(string p) {using(var stream=File.OpenRead(p))return Hash(stream);}
@@ -242,7 +263,7 @@ namespace YeMan.Setup {
    }else if(File.Exists(c.Target))File.Delete(c.Target);
   }
   static void ValidateStaging(Change c){if(c.Staging==null)return;if(!Path.IsPathRooted(c.Staging)||!string.Equals(Path.GetDirectoryName(Path.GetFullPath(c.Staging)),Path.GetDirectoryName(Path.GetFullPath(c.Target)),StringComparison.OrdinalIgnoreCase)||!System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(c.Staging),@"^\.ymcc-[0-9a-f]{32}\.tmp$"))throw new IOException("恢复临时路径无效");}
-  public static void Recover(string storage,Predicate<string> permittedTarget=null,Action<string[]> beforeRestore=null,Predicate<string> preserveTarget=null) {
+  public static void Recover(string storage,Predicate<string> permittedTarget=null,Action<string[]> beforeRestore=null,Predicate<string> preserveTarget=null,Predicate<string> retainOptionalSeed=null) {
    SafeFiles.NoLinks(storage);string p=Path.Combine(storage,"file-journal.json");if(!File.Exists(p))return;
    var items=Json.Read<Change[]>(File.ReadAllText(p));
    if(items==null)throw new IOException("恢复记录为空");
@@ -261,13 +282,20 @@ namespace YeMan.Setup {
    foreach(var c in items)if(c==null||!SafeFiles.Under(c.Backup,storage)||c.Target==null||!Path.IsPathRooted(c.Target)||(permittedTarget!=null&&!permittedTarget(c.Target)))throw new IOException("恢复记录不安全或超出安装范围");
    foreach(var c in items)ValidateStaging(c);
    var errors=new List<string>();
+   var retained=new List<string>();
+   // Obsolete seed rows never grant ownership. Retain them as evidence without
+   // turning them into repair debt that would block the next installer run.
+   if(retainOptionalSeed!=null)items=Array.FindAll(items,c=>{
+    if(!retainOptionalSeed(c.Target))return true;
+    retained.Add(c.Target);return false;
+   });
    if(preserveTarget!=null)items=Array.FindAll(items,c=>{
     if(!preserveTarget(c.Target))return true;
     errors.Add(c.Target+"：用户配置已保留，旧事务需人工检查");return false;
    });
    if(beforeRestore!=null)beforeRestore(Array.ConvertAll(items,c=>c.Target));
    var locks=new LockBudget();for(int i=items.Length-1;i>=0;--i)try{RestoreWithRetry(items[i],locks);}catch(Exception e){errors.Add(items[i].Target+"："+e.Message);}
-   Json.Save(Path.Combine(storage,"rollback.json"),new {Complete=errors.Count==0,Errors=errors,RecoveryUtc=DateTime.UtcNow.ToString("o")});
+   Json.Save(Path.Combine(storage,"rollback.json"),new {Complete=errors.Count==0,Errors=errors,RetainedOptionalSeeds=retained,RecoveryUtc=DateTime.UtcNow.ToString("o")});
    if(errors.Count>0)throw new IOException("回滚尚未完成；已继续恢复其他文件："+string.Join("；",errors));
   }
   public void Rollback() {

@@ -51,8 +51,12 @@ parser._option_string_actions['--broadcast-consumer-case'].choices.extend(['clas
 parser._option_string_actions['--broadcast-consumer-case'].choices.extend(['display-only-no-power-transition','receipt-time-provenance','suspend-confirmed-receipt-gap','suspend-confirmed-intervening-wake','suspend-confirmed-following-wake','suspend-steam-cross-sleep','suspend-steam-no-wake'])
 parser._option_string_actions['--broadcast-consumer-case'].choices.extend(['suspend-queue-original-witness','suspend-queue-resume-clock-regressed'])
 parser._option_string_actions['--broadcast-consumer-case'].choices.extend(['suspend-policy-bare','suspend-policy-query','suspend-nonsleep-bare','suspend-nonsleep-query','suspend-unknown-bare','suspend-unknown-query'])
+confirmed_suspend_cases = ['suspend-confirmed-suspended-gap', 'suspend-confirmed-suspended-intervening-wake',
+                           'suspend-confirmed-suspended-following-wake']
+parser._option_string_actions['--broadcast-consumer-case'].choices.extend(confirmed_suspend_cases)
 broadcast_cases = tuple(parser._option_string_actions['--broadcast-consumer-case'].choices)
 broadcast_families = {
+    'confirmed-suspend': [case for case in broadcast_cases if case.startswith('suspend-confirmed-')],
     'gate': [case for case in broadcast_cases if case.startswith('gate-query-')],
     'marker': [case for case in broadcast_cases if case.endswith('-marker-allocation')],
     's4': [case for case in broadcast_cases if case.startswith('common-s4-')],
@@ -672,7 +676,7 @@ static unsigned notificationPostCalls=0;
 static unsigned notificationRedeliveryArms=0;
 static void sleepPowerArmRedelivery(HWND){++notificationRedeliveryArms;}
 static unsigned fixtureWakeReadbackHints=0;
-[[maybe_unused]] static void sgProbeMissingKernelWake() noexcept {++fixtureWakeReadbackHints;} // Separate source-readback boundary.
+[[maybe_unused]] static void sgProbeMissingKernelWake(ULONGLONG=0,bool=false) noexcept {++fixtureWakeReadbackHints;} // Separate source-readback boundary.
 void inputCaptureSignalSensorPowerPause(){g_sensorSuspendCallbackActive.store(true);}
 BOOL notificationPostMessage(HWND hwnd,UINT message,WPARAM type,LPARAM value){
  assert(hwnd==g_hwnd&&message==kSleepPowerForwardMessage&&value>0&&ymcc::sleepnotifications::Evidence::index(static_cast<ULONG>(type))>=0);
@@ -764,11 +768,12 @@ static void sgAbnormalOwnedRetryResult(ULONGLONG human,ULONGLONG request,bool){a
 static void sleepRecoveryAutoArm(unsigned long long){} // automatic owner separately tested; this fixture keeps opt-in off
 bool sgBeginWakeGameRecovery(ULONGLONG g,const SgWorkItem* =nullptr){(void)sgResumeSleepTarget(g,true);return true;}
 static bool sgKernelPowerWakePredatesLatestEntry(int,ULONGLONG,ULONGLONG*);
-SgSystemSleepRequestResult sgRequestSystemSleep(ymcc::sleeprequest::Mode=ymcc::sleeprequest::Mode::ModernStandby,ymcc::sleeprequest::Mode=ymcc::sleeprequest::Mode::Sleep,bool=false,const ymcc::sleeppower::SharedPowerV1* =nullptr,std::uint64_t=0,std::uint64_t=0,ULONGLONG=0,const std::function<bool()>& =nullptr){
+SgSystemSleepRequestResult sgRequestSystemSleep(ymcc::sleeprequest::Mode route=ymcc::sleeprequest::Mode::ModernStandby,ymcc::sleeprequest::Mode=ymcc::sleeprequest::Mode::Sleep,bool=false,const ymcc::sleeppower::SharedPowerV1* =nullptr,std::uint64_t=0,std::uint64_t=0,ULONGLONG=0,const std::function<bool()>& =nullptr){
  if(requestVetoed){successfulExit=nowFile;return {false,true,0,ERROR_CANCELLED};}
  ++requestCount;if(requestAccepted)timerDue=0;
  SgSystemSleepRequestResult result{requestAccepted,true,0,requestAccepted?0UL:5UL};
- result.apiCalls[static_cast<unsigned>(result.target)]={true,requestAccepted,static_cast<std::uint64_t>(requestCount),generation,g_sleepPowerDispatch.observedSequence()};
+ result.target=route;
+ result.apiCalls[static_cast<unsigned>(route)]={true,requestAccepted,static_cast<std::uint64_t>(requestCount),generation,g_sleepPowerDispatch.observedSequence()};
  return result;
 } // mockSleepSenderEnd
 json sgSleepEnvironmentSnapshot(){return json::object();}
@@ -2255,6 +2260,7 @@ elif args.broadcast_consumer_only:
     if not args.broadcast_consumer_case:
         cases.append('ordered-distinct-wakes-with-window-backlog')
         cases.extend(['classic-fallback-stale-interactive','classic-interactive-original-cutoff','critical-resume-original-cutoff','modern-interactive-original-cutoff','handheld-interactive-original-cutoff','receipt-time-provenance','suspend-confirmed-receipt-gap','suspend-confirmed-intervening-wake','suspend-confirmed-following-wake'])
+        cases.extend(confirmed_suspend_cases)
         cases.extend(['suspend-steam-cross-sleep','suspend-steam-no-wake','suspend-queue-original-witness','suspend-queue-resume-clock-regressed'])
     if args.broadcast_consumer_family:
         cases = broadcast_families[args.broadcast_consumer_family]

@@ -1,6 +1,7 @@
 // Measurement freshness, separate from transport/HWND leases. Pure consumption.
 import type { HudData, HudScalarId } from './monitorHudModel';
 import { hudFpsDisplayFresh } from './monitorFrameTime';
+import { monitorFpsLimitFresh } from './monitorSnapshotSignals';
 export const HUD_FRESH_FAMILIES = ['hardware','cpuUsage','fps','fps1','cores','batteryStatus','batteryPower','batteryTime','fpsLimit','fan','fileSystem','gpu','frametime'] as const;
 export type HudFreshFamily = typeof HUD_FRESH_FAMILIES[number];
 export type HudFreshUntil = Partial<Record<HudFreshFamily, number>>;
@@ -114,8 +115,7 @@ function computeMonitorSnapshotHasFreshData(view: import('./monitorData').Monito
   if (fresh(top?.coreUsageTs) && Array.isArray(top?.coreUsage)) {
     for (let i=0; i<Math.min(16,top.coreUsage.length); ++i) if (typeof top.coreUsage[i] === 'number' && Number.isFinite(top.coreUsage[i]) && top.coreUsage[i]! >= 0 && top.coreUsage[i]! <= 100) return true;
   }
-  if (top?.fpsLimitValid === true && top.fpsLimitSource === 'rtss-global' && typeof top.fpsLimit === 'number'
-    && Number.isFinite(top.fpsLimit) && top.fpsLimit >= 0 && top.fpsLimit <= 1000000 && fresh(top.fpsLimitTs)) return true;
+  if (monitorFpsLimitFresh(top, now)) return true;
   if (top?.fileSystemSource==='windows-filesystem-disk-activity' && fresh(top.fileSystemTs) && [top.fileReadMBps,top.fileWriteMBps].some(v=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=1e6))return true;
   if (top?.fanEnabled === true && top.fanSpeedValid === true && top.fanSpeedSource === 'ymcc-fan-target' && typeof top.fanSpeedPercent === 'number'
     && Number.isFinite(top.fanSpeedPercent) && top.fanSpeedPercent >= 0 && top.fanSpeedPercent <= 100 && fresh(top.fanSpeedTs)) return true;

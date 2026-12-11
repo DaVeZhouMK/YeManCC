@@ -70,6 +70,19 @@ const extra=['capture','quick','touchpad','microphone'].map(code=>{
  tile(markup(node,{fill:fillColor}),control.box);
  return index;
 });
+const padCodes=persona==='steamdeck'?['leftTouchpad','rightTouchpad']:persona==='ps5'?['touchpad']:[];
+const pads=padCodes.map(code=>{
+ const control=model.controls.find(c=>c.code===code);
+ if(!control)throw Error('Missing pad bounds: '+code);
+ let sprite=extra[2];
+ if(persona==='steamdeck'){
+  const group=nodes.find(n=>n.children?.some(child=>child.fillFor?.includes(code)));
+  if(!group)throw Error('Missing pad artwork: '+code);
+  sprite=tiles.length;
+  tile(markup(group,{},group.children.map(child=>markup(child,child.fillFor?.includes(code)?{fill:child.activeFill??fillColor}:{})).join('')),control.box);
+ }
+ return [sprite,...control.box.map(n=>Math.round(n*scale))];
+});
 const travel=nodes.find(n=>n.stick===0).travel.map(v=>v*scale);
 const layer=(x,y,w,h,view,contents)=>'<svg x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" viewBox="'+view+'" preserveAspectRatio="none">'+contents+'</svg>';
 const atlasH=row+rowHeight+1;
@@ -77,7 +90,7 @@ const svg='<svg xmlns="http://www.w3.org/2000/svg" width="'+atlasW+'" height="'+
  +layer(0,0,size,Math.ceil(height*scale),'0 0 '+width+' '+(Math.ceil(height*scale)/scale),neutral)
  +tiles.map(t=>layer(t.tx,t.ty,t.tw,t.th,[t.x,t.y,t.tw,t.th].map(n=>n/scale).join(' '),t.paint)).join('')+'</svg>';
 const meta=tiles.map(t=>'    {'+[t.tx,t.ty,t.tw,t.th,t.x,t.y].join(',')+'}').join(',\n');
-const body='inline constexpr int width='+size+', height='+Math.ceil(height*scale)+';\ninline constexpr double travelX='+travel[0].toFixed(4)+', travelY='+travel[1].toFixed(4)+';\ninline constexpr int extra[]{'+extra.join(',')+'};\ninline constexpr Sprite sprites[]{\n'+meta+'\n};\n';
+const body='inline constexpr int width='+size+', height='+Math.ceil(height*scale)+';\ninline constexpr double travelX='+travel[0].toFixed(4)+', travelY='+travel[1].toFixed(4)+';\ninline constexpr int extra[]{'+extra.join(',')+'};\n'+(pads.length?'inline constexpr int touch[][5]{'+pads.map(p=>'{'+p.join(',')+'}').join(',')+'};\n':'')+'inline constexpr Sprite sprites[]{\n'+meta+'\n};\n';
 for(const t of tiles)if(t.tx<0||t.ty<Math.ceil(height*scale)||t.tw<=0||t.th<=0||t.tx+t.tw>atlasW||t.ty+t.th>atlasH)
  throw Error('Sprite outside atlas: '+persona);
 return {persona,svg,atlasW,atlasH,body,sprites:tiles.length};
@@ -112,14 +125,15 @@ const args=process.argv.slice(2);
 const verifyRaster=args.length===1&&args[0]==='--verify-raster';
 const checkOnly=args.length===1&&args[0]==='--check';
 const legionOnly=args.length===1&&args[0]==='--legion-go-s-only';
-if(args.length&&!checkOnly&&!verifyRaster&&!legionOnly)throw Error('Usage: generate-monitor-gamepad-artwork.mjs [--check | --verify-raster | --legion-go-s-only]');
+const deckOnly=args.length===1&&args[0]==='--steamdeck-only';
+if(args.length&&!checkOnly&&!verifyRaster&&!legionOnly&&!deckOnly)throw Error('Usage: generate-monitor-gamepad-artwork.mjs [--check | --verify-raster | --legion-go-s-only | --steamdeck-only]');
 if((checkOnly||verifyRaster)&&fs.readFileSync(headerPath,'utf8').replaceAll('\r\n','\n')!==header)
  throw Error('Generated sprite metadata does not match source geometry');
 const result=[];
 for(const {persona,svg,atlasW,atlasH,sprites} of outputs){
  const pngPath=path.join(dest,'monitor_gamepad_'+persona+'.png');
  verifyOutput(pngPath);
- if(checkOnly||(legionOnly&&persona!=='legion_go_s')){
+ if(checkOnly||(legionOnly&&persona!=='legion_go_s')||(deckOnly&&persona!=='steamdeck')){
   const image=fs.readFileSync(pngPath);verifyPng(image,atlasW,atlasH);
   result.push({persona,width:atlasW,height:atlasH,sprites,pngSha256:createHash('sha256').update(image).digest('hex')});
   continue;

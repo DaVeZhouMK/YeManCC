@@ -23,7 +23,7 @@ const CONFIRMED_CONTROL_LABELS: ReadonlySet<string> = new Set([
 export function compactFanStatus(detail: string): string {
   const message = detail.trim();
   if (Object.prototype.hasOwnProperty.call(LONG_STATUS_LABELS, message)) return LONG_STATUS_LABELS[message];
-  if (/会话令牌\s*ACL/i.test(message)) return '风扇会话权限异常';
+  if (/\bFAN_SESSION_ACL_[A-Z_]+\b|会话令牌\s*ACL/i.test(message)) return '风扇会话权限异常';
   if (/设备类型.*不在/i.test(message)) return '机型暂未适配';
   if (/FAN_UNSUPPORTED|风扇不支持/i.test(message)) return '机型暂不支持';
   if (/REAL_WRITE_AUTH_REQUIRED|写入.*未.*验证|能力待确认|写入.*恢复验证尚未完成/i.test(message)) return '控制能力待确认';

@@ -90,10 +90,14 @@ static void runRequestSharedPowerCases(Checks& c){
   c.check(!accepted&&fake::writes==1&&fake::reads==1&&commandSequence==1&&faultBranches==0,"issued write still drains read, actual final-current block syncs wire only");
   c.check(reply.value("status","")=="power-context-retired"&&reply.value("wireSequenceSynchronized",false),"actual receipt helper records late wire sync without business success");
  });
- struct ReceiptVariant{const char* name;const char* status;const char* detail;bool consumed;};
+ struct ReceiptVariant{const char* name;const char* status;const char* detail;bool consumed;const char* command="HELLO";bool reportsSequence=false;};
  static constexpr ReceiptVariant receipts[]={
   {"success","fixture-ok","",true},{"business-rejected","operation-failed","device-busy",true},
-  {"asset-mismatch","asset-mismatch","",false},{"sequence-stale-or-gap","protocol-error","sequence-stale-or-gap",false},
+  {"asset-mismatch","asset-mismatch","",false},
+  {"frame-guard-retired","power-context-retired","input-command-power-retired",true,"SUBMIT_FRAME"},
+  {"frame-binding-unavailable","power-context-retired","input-power-binding-unavailable",true,"SUBMIT_FRAME"},
+  {"hello-binding-unavailable-unconsumed","power-context-retired","input-power-binding-unavailable",false,"HELLO",true},
+  {"sequence-stale-or-gap","protocol-error","sequence-stale-or-gap",false},
   {"tuple-mismatch","protocol-error","tuple-mismatch",false},{"hello-required","protocol-error","hello-required",false},
   {"hello-already-received","protocol-error","hello-already-received",false},
   {"startup-nonce-mismatch","protocol-error","startup-nonce-mismatch",false},
@@ -101,9 +105,11 @@ static void runRequestSharedPowerCases(Checks& c){
   {"other-protocol-error","protocol-error","other-rejection-after-gate",true}};
  for(const auto& row:receipts)for(const bool advance:{true,false})run(std::string("post-validation/")+row.name+(advance?"/advance":"/probe"),[&]{
   auto old=scope();InputHostRequestPowerScope outer(old);revoke();json reply;
-  const json response={{"status",row.status},{"detail",row.detail}};
-  const bool accepted=fixtureValidatedReceiptEntry("HELLO",response,advance,9,&reply);
+  json response={{"status",row.status},{"detail",row.detail}};
+  if(row.reportsSequence)response["powerSequenceConsumed"]=row.consumed;
+  const bool accepted=fixtureValidatedReceiptEntry(row.command,response,advance,9,&reply);
   c.check(!accepted&&fixtureBusinessConsumers==0,"actual r6 pre-business block rejects stale success/rejection before successor consumers");
+  c.check(reply.value("status","")=="power-context-retired"&&reply.value("command","")==row.command,"rejected receipt preserves the command on the local power-retirement result");
   c.check(commandSequence==(advance&&row.consumed?9u:0u)&&reply.value("wireSequenceSynchronized",!row.consumed)==row.consumed,"actual original sequence-gate helper distinguishes consumed and pre-gate rejection");
   c.check(faultBranches==0&&!g_inputHostTransportFault,"scope retirement alone does not claim a broken transport");
  });

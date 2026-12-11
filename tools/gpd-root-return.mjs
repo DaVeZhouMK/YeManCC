@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
-export function runGpdRootReturn({repo,args,output,extract,calibrationToolchainPreamble,runnerPath}){
+export function runGpdRootReturn({repo,args,output,extract,calibrationToolchainPreamble,childEnvironment,runnerPath}){
  const started=Date.now(),directory=path.dirname(fileURLToPath(import.meta.url));
  const allowed=new Set(['--case','--output','--variant','--runtime-source','--diagnostic-source','--baseline-runtime','--baseline-diagnostic']);
  const values=new Map();let prepareOnly=false;
@@ -101,7 +101,7 @@ export function runGpdRootReturn({repo,args,output,extract,calibrationToolchainP
    if(prepareOnly)continue;
    const invoke=(program,argv,cap,phase)=>{
     const begin=Date.now(),timeout=remaining(cap);
-    const raw=spawnSync(program,argv,{cwd:d,encoding:'utf8',windowsHide:true,timeout,maxBuffer:32*1024*1024});
+    const raw=spawnSync(program,argv,{cwd:d,env:childEnvironment,encoding:'utf8',windowsHide:true,timeout,maxBuffer:32*1024*1024});
     write(path.join(d,phase+'.log'),(raw.stdout||'')+(raw.stderr||''));
     write(path.join(d,phase+'.json'),JSON.stringify({program,argv,startedAt:new Date(begin).toISOString(),elapsedMs:Date.now()-begin,
      timeoutMs:timeout,exitCode:raw.status,signal:raw.signal,error:raw.error?{code:raw.error.code,message:raw.error.message}:null},null,2)+'\n');

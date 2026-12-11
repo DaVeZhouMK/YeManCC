@@ -12,7 +12,7 @@
                    },
                    {
                        "name":  "ModulePayloadBootstrap.cs",
-                       "sha256":  "68A7156E01DE4D8CB8A2008469A7D45DD6FA45864E3D7DC97B07F38452F18171"
+                       "sha256":  "E07A0CA58707C38F8554401AEED8E9D97AB0DE4F4BF2FBB6F6AE3E7330CB8C7E"
                    },
                    {
                        "name":  "HidMaestroPackagePreparation.cs",
@@ -47,12 +47,12 @@
                   {
                       "name":  "HIDMaestroSetup.exe",
                       "bytes":  162304,
-                      "sha256":  "0AD34A5B4E3C528B0B4F59B1E04B98A51067B62151F805BCC8E475306CF55C96"
+                      "sha256":  "5B3FD436E284DD627892E77FD764CBE4B32B2F23CAF81664F438B557B1ABA40B"
                   },
                   {
                       "name":  "HIDMaestroSetup.dll",
                       "bytes":  365056,
-                      "sha256":  "B06F7C7D553FAF0B224D85A30E6F5689690E4DDDEA2B5D5823EBF3D582D01E5A"
+                      "sha256":  "F172B8D6DFAB645DFD0409FE812D5ED6E7D67C791C947033B7A7A6F4FFD8FF71"
                   },
                   {
                       "name":  "HIDMaestroSetup.deps.json",

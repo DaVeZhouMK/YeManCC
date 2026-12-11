@@ -175,6 +175,53 @@ if ($UserSettingsOnly) {
     Need ([IO.File]::ReadAllText((Join-Path $pcDir 'settings-defaults-v1.json')) -ceq 'pre-update defaults') 'legacy replay failed to restore managed defaults'
     Need ([IO.File]::ReadAllText($historicalChild) -ceq 'user background before interrupted update') 'legacy replay did not restore the displaced configuration directory'
     Need (@(Get-ChildItem -LiteralPath $ordinaryUndoRoot -Filter '*.json').Count -eq 8) 'legacy replay removed recovery evidence'
+    # A bundled INI is a fresh-install seed, not a managed preference update.
+    $pcDir=Join-Path $root 'mem-reduct-seed'; $ordinaryFileLedger.Clear(); $ordinaryUndoRoot=$null
+    $ini='MG-AUTO/memreduct.ini'; $iniSource=Put $sourceDir $ini 'factory configuration'
+    $iniTarget=Put $pcDir $ini 'user configuration'
+    $iniLock=[IO.File]::Open($iniTarget,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
+    try { Copy-YmccManagedFile $iniSource $pcDir $ini 'PowerControl' } finally { $iniLock.Dispose() }
+    Need ([IO.File]::ReadAllText($iniTarget) -ceq 'user configuration' -and !$ordinaryFileLedger.Count) 'bundled INI overwrote or enrolled user configuration'
+    [IO.File]::Delete($iniTarget)
+    Copy-YmccManagedFile $iniSource $pcDir $ini 'PowerControl'
+    Need ([IO.File]::ReadAllText($iniTarget) -ceq 'factory configuration' -and $ordinaryFileLedger.Count -eq 1) 'bundled INI failed to seed missing configuration'
+    Restore-OrdinaryFiles
+    Need (![IO.File]::Exists($iniTarget)) 'INI seed did not roll back'
+    [IO.Directory]::CreateDirectory($iniTarget) | Out-Null
+    $null=Put $iniTarget 'keep.txt' 'unexpected directory with user data'
+    $ordinaryFileLedger.Clear()
+    Copy-YmccManagedFile $iniSource $pcDir $ini 'PowerControl'
+    Need ([IO.File]::Exists((Join-Path $iniTarget 'keep.txt')) -and !$ordinaryFileLedger.Count) 'bundled INI displaced an occupied path'
+    Write-Output 'PASS: bundled Mem Reduct INI preserves locked existing settings and occupied directories, seeds missing files and rolls back the seed'
+    $pcDir=Join-Path $root 'mem-reduct-durable'; $ordinaryFileLedger.Clear()
+    $ordinaryUndoRoot=New-YmccOrdinaryUndoRoot ([guid]::NewGuid().ToString('N'))
+    $iniTarget=Join-Path $pcDir $ini
+    $copyBody=(Get-Item Function:\Copy-YmccManagedFile).ScriptBlock.ToString()
+    $moveAnchor='try { [IO.File]::Move($temporary,$target) }'
+    Need ([regex]::Matches($copyBody,[regex]::Escape($moveAnchor)).Count -eq 1) 'late writer fault anchor is not unique'
+    $copyBody=$copyBody.Replace($moveAnchor,'[IO.File]::Copy($Source,$target,$false); '+$moveAnchor)
+    & ([scriptblock]::Create($copyBody)) $iniSource $pcDir $ini 'PowerControl'
+    Need ([IO.File]::ReadAllText($iniTarget) -ceq 'factory configuration' -and !$ordinaryFileLedger[0].written) 'identical late writer was not the source of the file'
+    $replay=Recover-YmccOrdinaryUndo $ordinaryUndoRoot
+    Need ([IO.File]::Exists($iniTarget) -and [IO.File]::ReadAllText($iniTarget) -ceq 'factory configuration') 'durable recovery deleted the competing INI with identical template bytes'
+    Need (!$replay.conflicts -and !$replay.blocked.Count -and !$replay.pending.Count -and !@(Get-ChildItem -LiteralPath $ordinaryUndoRoot -Filter '*.json').Count) 'optional user seed still enrolled in durable recovery'
+    [IO.File]::Delete($iniTarget); $ordinaryFileLedger.Clear()
+    Copy-YmccManagedFile $iniSource $pcDir $ini 'PowerControl'
+    Need ($ordinaryFileLedger[0].written -and [IO.File]::ReadAllText($iniTarget) -ceq 'factory configuration' -and !@(Get-ChildItem -LiteralPath $ordinaryUndoRoot -Filter '*.json').Count) 'successful seed not published outside durable recovery'
+    $oldIniRow=[pscustomobject]@{undoKey=('0001-'+[guid]::NewGuid().ToString('N'));backupHash='';expected=(Get-YmccOrdinaryFileHash $iniTarget);readOnly=$false}
+    Write-YmccOrdinaryUndoRecord $ordinaryUndoRoot $iniTarget $oldIniRow
+    $legacyIniRelative='PowerControl/'+$ini
+    $oldLegacyIni=Put $exeDir $legacyIniRelative 'legacy preferences'
+    Copy-YmccManagedFile $iniSource $exeDir $legacyIniRelative 'YeManCC'
+    Need ([IO.File]::ReadAllText($oldLegacyIni) -ceq 'legacy preferences') 'legacy program subtree overwrote existing Mem Reduct preferences'
+    [IO.File]::Delete($oldLegacyIni)
+    Copy-YmccManagedFile $iniSource $exeDir $legacyIniRelative 'YeManCC'
+    Need ([IO.File]::ReadAllText($oldLegacyIni) -ceq 'factory configuration' -and @(Get-ChildItem -LiteralPath $ordinaryUndoRoot -Filter '*.json').Count -eq 1) 'legacy INI was not seeded outside durable recovery'
+    $oldIniRow.undoKey=('0002-'+[guid]::NewGuid().ToString('N'))
+    Write-YmccOrdinaryUndoRecord $ordinaryUndoRoot $oldLegacyIni $oldIniRow
+    $replay=Recover-YmccOrdinaryUndo $ordinaryUndoRoot
+    Need ($replay.conflicts -eq 2 -and !$replay.blocked.Count -and !$replay.pending.Count -and ([IO.File]::ReadAllText($iniTarget) -ceq 'factory configuration') -and ([IO.File]::ReadAllText($oldLegacyIni) -ceq 'factory configuration')) 'obsolete INI records still authorize deleting matching user bytes'
+    Write-Output 'PASS: durable recovery preserves an identical late INI writer, does not enroll new seeds, and skips old INI rows in both layouts'
     Write-Output ('PASS: emitted updater preserved '+(2+$owned.Count)+' canonical user paths and legacy primary/backup; '+($contractPaths.Count*12)+' contract comparisons; six old user undo rows skipped, managed defaults and historical directory restored')
     return
 }

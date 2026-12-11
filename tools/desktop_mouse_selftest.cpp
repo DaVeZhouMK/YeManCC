@@ -140,6 +140,17 @@ int main(int argc,char** argv){
         verify(arrowMapper.frame(arrowFrame,arrowProfile,pointerOnly,record),"arrow frame dispatch succeeds");
     };
     const auto key=[&](E::Kind kind,int action){return trace==std::vector<KeyEvent>{{kind,action}};};
+    const auto arrowRightAt=[&](SHORT x,SHORT y){
+        Mapper mapper;Profile profile=defaults();profile.left=Arrows;profile.right=Disabled;
+        Frame frame{{},{12,1,Xbox},0,1,true};std::vector<int> actions;
+        const auto send=[&](const Event& event){if(event.kind==E::Down)actions.push_back(event.action);return 1;};
+        verify(mapper.frame(frame,profile,false,send),"arrow threshold neutral arm");
+        frame.tick=1;frame.pad.sThumbLX=x;frame.pad.sThumbLY=y;
+        verify(mapper.frame(frame,profile,false,send),"arrow threshold sample");
+        return std::find(actions.begin(),actions.end(),Right)!=actions.end();
+    };
+    verify(arrowRightAt(3292,6533),"arrow threshold just above 0.45 remains active");
+    verify(!arrowRightAt(3292,6534),"arrow threshold just below 0.45 remains inactive");
     constexpr std::array<unsigned,4> initial{0,450,330,250},interval{0,150,90,55};
     for(int rate=0;rate<=3;++rate){
         arrowProfile.arrowRepeat=rate;

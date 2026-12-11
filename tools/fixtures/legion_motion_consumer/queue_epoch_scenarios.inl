@@ -96,6 +96,7 @@ static void sideSwitchQueueCutover() {
         receipt=queueReceipt(cutover+11,static_cast<std::uint32_t>(cutover+11));if(receipt)CHECK(consume(sample(*receipt)).has_value());else CHECK(false);
     }
 }
+#ifndef YMCC_CALIBRATION_ONLY
 static void registrationQueueCutover() {
     const auto target=reinterpret_cast<HWND>(static_cast<std::uintptr_t>(0x44440000));
     clockMs=6000;const auto before=epoch();CHECK(legionMotionRegisterRawInput(target));
@@ -112,6 +113,7 @@ static void registrationQueueCutover() {
     receipt=queueReceipt(6205,6200);if(receipt){CHECK(!publish(sample(*receipt)));CHECK(!legionMotionSubmissionCurrent(sample(*receipt),clockMs));}else CHECK(false);
     receipt=queueReceipt(6205,6201);if(receipt)CHECK(consume(sample(*receipt)).has_value());else CHECK(false);
 }
+#endif
 static void queueCutoverAcross32Wrap() {
     const std::uint64_t ring=std::uint64_t{1}<<32;
     clockMs=ring-2;legionMotionRevoke();CHECK(g_legionMotionEpochStartedAt.load()==ring-2);

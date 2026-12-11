@@ -13,7 +13,6 @@ static std::wstring U2W(const std::string& s){return std::wstring(s.begin(),s.en
 static std::mutex g_sensorThreadMx;static HANDLE g_sensorThread=reinterpret_cast<void*>(1),g_sensorThreadWake=reinterpret_cast<void*>(2);
 static bool fixtureThreadAlive=true,fixtureWakeSuccess=true,g_inputCaptureReady=true;
 enum class PowerLifecycle{Ready,Suspended};static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
-struct Machine {std::string deviceClass="fixture-model";};static Machine g_machineIdentity;
 static DWORD WaitForSingleObject(HANDLE,DWORD){return fixtureThreadAlive?WAIT_TIMEOUT:WAIT_OBJECT_0;}static bool SetEvent(HANDLE){return fixtureWakeSuccess;}
 static unsigned openCalls=0,subscribeCalls=0,unsubscribeCalls=0,pumpCalls=0,currentReads=0,intervalWrites=0,fixtureReportInterval=16;
 static std::int32_t fixtureReadingTransform=0;static bool fixtureFrameFailure=false;
@@ -73,10 +72,13 @@ static std::wstring yemancc_data_dir(){return L"fixture";}static std::string nat
 static bool sgWriteFileAtomic(const std::wstring& p,const std::string& body){++fixtureWrites;fixtureLastError=99;if(!fixtureWriteOk)return false;fixtureFiles[p]=body;return true;}
 // @@SOURCE@@
 static unsigned fixturePublication=1;
+static unsigned fixtureRevocation=1;
 static bool fixtureAdmitted=true;
 struct PowerPolicyWriteScope {
  unsigned publication=fixturePublication;
- bool publicationCurrent()const{return fixtureAdmitted&&publication==fixturePublication;}
+ unsigned revocation=fixtureRevocation;
+ bool current()const{return fixtureAdmitted&&revocation==fixtureRevocation;}
+ bool publicationCurrent()const{return current()&&publication==fixturePublication;}
 };
 // @@PROBE@@
 static json inputCaptureWindowsSourceProbeRequest(){return inputCaptureWindowsSourceProbeRequest(PowerPolicyWriteScope{});}
@@ -96,6 +98,19 @@ static void purePolicy(){namespace pr=ymcc::sensors::probe;
  auto changed=scope;changed.power++;check(!c.observe(0,1,{1,2,3,105,1006},changed),"power change refuses callback");auto other=std::make_shared<Sink>();changed.binding=ymcc::windows_motion::retain(other,73);changed.power=scope.power;check(!c.observe(0,1,{1,2,3,105,1006},changed),"different owner with equal counters refuses callback");g_inputCaptureSink->activeBindingGeneration=74;check(!c.observe(0,1,{1,2,3,105,1006},scope),"retired owner binding refuses callback");g_inputCaptureSink->activeBindingGeneration=73;c.finish();check(!c.observe(0,1,{1,2,3,105,1006},scope),"late event after close refused");
 }
 int main(int argc,char**argv){try{
+ prepareProbe();++fixtureInventoryRevocation;
+ check(inputCaptureWindowsSourceProbeRequest()["reason"]=="inventory-not-current"&&openCalls==0,"same-generation Ready cannot use the pre-withdrawal WinRT census to start a probe");
+ prepareProbe();const auto completed=runProbe();const auto completedHistory=completed["lastObservation"];
+ ++fixturePublication;
+ check(inputCaptureWindowsSourceProbeStatus()["currentPairEvidence"][0]["rawPairCurrent"]==true,"metadata-only publication refresh preserves completed raw evidence");
+ fixtureAdmitted=false;++fixtureRevocation;
+ auto expired=inputCaptureWindowsSourceProbeStatus();
+ check(expired["contextCurrent"]==false&&expired["observationState"]=="source-retired"&&expired["currentPairEvidence"][0]["rawPairCurrent"]==false&&expired["currentPairEvidence"][0]["parts"][0]["rawSourceCurrent"]==false&&expired["lastObservation"]==completedHistory,"notification withdrawal invalidates live evidence but preserves recorded samples");
+ fixtureAdmitted=true;++fixturePublication;
+ expired=inputCaptureWindowsSourceProbeStatus();
+ check(expired["contextCurrent"]==false&&expired["currentPairEvidence"][0]["rawPairCurrent"]==false&&expired["lastObservation"]==completedHistory,"same-generation Ready does not requalify previous probe");
+ const auto renewed=runProbe();
+ check(renewed["contextCurrent"]==true&&renewed["currentPairEvidence"][0]["rawPairCurrent"]==true&&renewed["lastObservation"]["requestId"]!=completedHistory["requestId"],"fresh probe after Ready requalifies only its own samples");
  prepareProbe();purePolicy();prepareProbe();auto status=runProbe();check(status["observationState"]=="complete"&&status["currentPairEvidence"].size()==2,"two real composition pairs complete");for(const auto& pair:status["currentPairEvidence"])check(pair["rawPairCurrent"]==true&&pair["transformQualified"]==false&&pair["eligibleForOutputSelection"]==false,"raw advancement never grants transform or output permission");const auto first=status["lastObservation"]["pairs"][0];check(first["parts"][0]["first"]["x"]==11&&first["parts"][1]["last"]["x"]==14,"actual raw gyro and accel callbacks preserved without matrix");check(first["parts"][0]["distinctTimestamps"]==2&&first["parts"][1]["distinctTimestamps"]==2,"two advancing event timestamps required per kind");const auto opens=openCalls;for(unsigned i=0;i<8;++i)(void)inputCaptureWindowsSourceProbeStatus();check(openCalls==opens&&g_inputCaptureSink->samples==0,"query never opens sensors or submits input");const auto history=status["lastObservation"];fixtureTick+=1501;status=inputCaptureWindowsSourceProbeStatus();check(status["currentPairEvidence"][0]["rawPairCurrent"]==false&&status["lastObservation"]==history,"history retained while current raw evidence expires");
  prepareProbe();fixtureEnumerate=[](auto kind,auto,const auto&){return kind==inv::Kind::Gyro?listing({device(g1),device("ACPI#IMUA#1#{GYRO-SECOND}")}):listing({device(a1)});};inputCaptureObserveWindowsInventory(ticket());status=runProbe();unsigned rawGyros=0,rawAccels=0;for(const auto& entry:status["currentPairEvidence"]){check(entry["rawPairCurrent"]==false,"ambiguous streams never acquire an invented pair");for(const auto& part:entry["parts"])if(part["rawSourceCurrent"]==true){if(part["kind"]=="gyro")++rawGyros;else ++rawAccels;}}check(openCalls==3&&rawGyros==2&&rawAccels==1&&status["observationState"]=="complete","same-provider two gyros and one accel all observed independently");
  prepareProbe();fixtureEnumerate=[](auto kind,auto,const auto&){return kind==inv::Kind::Gyro?listing({device(g1)}):inv::Listing{};};inputCaptureObserveWindowsInventory(ticket());status=runProbe();check(openCalls==1&&status["currentPairEvidence"][0]["rawPairCurrent"]==false&&status["currentPairEvidence"][0]["parts"][0]["rawSourceCurrent"]==true,"unpaired gyro can be observed without opening an empty accel id");

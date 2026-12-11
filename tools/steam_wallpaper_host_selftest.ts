@@ -1421,6 +1421,7 @@ await run('new wallpaper selection retires an old visible frame retry before med
    same(f.timers.size,0,'superseded visible frame must not keep a retry alive while the new read waits');
    same(f.output().filter(msg=>msg.contextSeq===1&&msg.entry).length,1,'only the original old frame was sent');
    same(f.frames.filter(msg=>msg.contextSeq===2&&msg.type==='wallpaper-context-accepted').length,1,'new context receipt is not suppressed');
+   same(f.output().some(msg=>msg.contextSeq===2&&!!msg.entry),false,'queued context receipt cannot publish a playable frame during the pending media read');
    const current=entry(1091500);f.setEntry(current);releaseLookup(current);await settle();
    same(f.output().filter(msg=>msg.contextSeq===2&&msg.entry).map(msg=>msg.appId),['1091500'],'current selection still delivers its frame');
    same(lookups,2,'retry retirement causes no extra reads');

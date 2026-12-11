@@ -409,7 +409,11 @@ if(upgradeBoundaries){
  const names=selectedCase?[selectedCase]:[...declaration[1].matchAll(/"([^"\\]+)"/g)].map(match=>match[1]);
  if(result.status!=='PASS'||result.scope!=='upgrade-boundaries-real-win32-io'||!names.length||result.cases!==names.length||!Array.isArray(result.caseRecords)||result.caseRecords.length!==names.length||result.caseRecords.some((row,index)=>row.name!==names[index]||row.pass!==true||row.assertions<1)||result.ownedIoRemoved!==true||result.installedSettingsWritten!==false)throw Error('NATIVE_UPGRADE_BOUNDARIES_SCOPE_MISMATCH');
 }
-if(sectionCacheOnly&&(result.status!=='PASS'||result.memorySectionStubUsed!==false||result.scope!=='section-cache-real-win32-io'||result.consumerNamespace!=='settingsIoFixture'||result.actualProductionSection!==true||result.cases!==8||result.caseRecords?.length!==8||result.caseRecords.some(row=>row.pass!==true||row.assertions<1)||result.ownedIoRemoved!==true))throw Error('NATIVE_SECTION_CACHE_SCOPE_MISMATCH');
+if(sectionCacheOnly){
+ const selection=JSON.parse(fs.readFileSync(path.join(out,'source-segments.json'),'utf8')).sectionCache;
+ const expectedCases=selection.startupSha256?9:8;
+ if(result.status!=='PASS'||result.memorySectionStubUsed!==false||result.scope!=='section-cache-real-win32-io'||result.consumerNamespace!=='settingsIoFixture'||result.actualProductionSection!==true||result.cases!==expectedCases||result.caseRecords?.length!==expectedCases||result.caseRecords.some(row=>row.pass!==true||row.assertions<1)||result.ownedIoRemoved!==true)throw Error('NATIVE_SECTION_CACHE_SCOPE_MISMATCH');
+}
 if(serialConfigOnly){
  const selected=JSON.parse(fs.readFileSync(path.join(out,'source-segments.json'),'utf8')).serialConfigSelection;
  const actual=result.caseRecords;

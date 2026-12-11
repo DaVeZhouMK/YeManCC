@@ -1635,7 +1635,9 @@ internal static partial class FanCapabilityRoundtrip
                 }),
                 new("pinned-source", "source-terminals-curve-and-owners", () => PinnedFanSourceChecks.Run(Require)),
                 new("pinned-source", "gpd-win-max-3-dual-duty", () => PinnedFanSourceChecks.CheckMax3(Require)),
-                new("pinned-host", "source-host-and-outer-lifecycle", () => PinnedFanHostConsumerChecks.Run(Require,directory))
+                new("pinned-source", "apex-air-does-not-borrow-wmi-writer", () => PinnedFanSourceChecks.CheckApexAirIdentity(Require)),
+                new("pinned-host", "source-host-and-outer-lifecycle", () => PinnedFanHostConsumerChecks.Run(Require,directory)),
+                new("pinned-host", "air-identity-does-not-bind-pinned-source", () => PinnedFanHostConsumerChecks.CheckAirIdentity(Require,directory))
             };
             cases.AddRange(PinnedBankedWmiChecks.Cases(Require,directory)
                 .Select(item => new FixtureCase("pinned-source",item.Name,item.Run)));

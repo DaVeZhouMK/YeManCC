@@ -257,11 +257,11 @@ await check('rollback failure is reported explicitly with the backup retained',a
 });
 function bridgeFixture(registryFixture=fixture(),legacy=false){
   const canonical='野蛮优化整合系统\\Xbox大屏游戏模式',tasks=new Set(legacy?[canonical]:[]),directories=new Set(),files=new Map(),calls=[];
-  let exportFails=false, onTaskRead, afterTaskDelete, taskQueryDenied=false, powerEpoch=0;
+  let exportFails=false, onTaskRead, afterTaskDelete, beforeBackupCommit, taskQueryDenied=false, powerEpoch=0;
   let taskXml='<Task>original physpanel definition</Task>';const scopedCalls=[];
   const api={registry:registryFixture.port,fs:{
     async exists(p){const prefix='C:\\Windows\\System32\\Tasks\\';return p.startsWith(prefix)?!taskQueryDenied&&tasks.has(p.slice(prefix.length)):directories.has(p)||files.has(p);},
-    async mkdir(p){directories.add(p);return true;},async writeTextFileAtomic(p,c,_timeout,expected){if(expected?.expectedContent===null&&files.has(p))throw Error('backup already exists');files.set(p,c);},
+    async mkdir(p){directories.add(p);return true;},async writeTextFileAtomic(p,c,_timeout,expected){beforeBackupCommit?.(p,c);if(expected?.expectedContent===null&&files.has(p))throw Error('CONFIG_TEXT_CHANGED');files.set(p,c);},
     async readTextFile(p){if(!files.has(p))throw Error('backup missing');return files.get(p);},
     async readDir(){return[{isFile:true,name:'Xbox大屏游戏模式.xml'}];},
   },shell:{async run(program,args){
@@ -308,7 +308,7 @@ function bridgeFixture(registryFixture=fixture(),legacy=false){
   const invoke=imports['./ipc'].invoke;
   imports['./ipc'].invoke=(name,a)=>name==='power.lifecycle'?power:invoke(name,a);
   const bridge=backupBridge(api, imports['./ipc'].invoke, 'G:\\owned-memory', projection);
-  return{bridge,tasks,files,calls,registryFixture,scopedCalls,revokePower(){++powerEpoch;},republish(){++power.publicationRevision;},set exportFails(v){exportFails=v;},set onTaskRead(v){onTaskRead=v;},set afterTaskDelete(v){afterTaskDelete=v;},set taskQueryDenied(v){taskQueryDenied=v;},set taskXml(v){taskXml=v;}};
+  return{bridge,tasks,files,calls,registryFixture,scopedCalls,revokePower(){++powerEpoch;},republish(){++power.publicationRevision;},set exportFails(v){exportFails=v;},set onTaskRead(v){onTaskRead=v;},set afterTaskDelete(v){afterTaskDelete=v;},set beforeBackupCommit(v){beforeBackupCommit=v;},set taskQueryDenied(v){taskQueryDenied=v;},set taskXml(v){taskXml=v;}};
 }
 function legacyTaskQueryPath(args){
   const match=/^\$p='(.*?)'; \$n='Xbox大屏游戏模式';/.exec(args.at(-1));
@@ -319,6 +319,34 @@ function legacyTaskQueryPath(args){
 await check('actual bridge reads create no backups, scheduled task calls or registry writes',async()=>{
   const f=bridgeFixture(fixture({device:46,startup:1}));assert((await f.bridge.readGamingHomeConfiguration()).startupEnabled);
   assert.equal(f.files.size,0);assert.equal(f.calls.length,0);assert.equal(f.registryFixture.writes.length,0);
+});
+await check('actual bridge refuses collided backups before their protected mutations and retries with fresh names',async()=>{
+  const f=bridgeFixture(fixture({device:3,startup:0}),true);
+  const external='{"schema":999,"owner":"external"}';
+  const collisions=[];
+  for(const suffix of ['.json','.task.xml']){
+    let collision;
+    f.beforeBackupCommit=p=>{
+      if(!collision&&p.endsWith(suffix)){collision=p;f.files.set(p,external);}
+    };
+    await assert.rejects(f.bridge.writeGamingHomeStartup(true),/CONFIG_TEXT_CHANGED/);
+    assert(collision,`expected backup destination collision for ${suffix}`);
+    collisions.push(collision);
+    for(const path of collisions)assert.equal(f.files.get(path),external);
+    const registryCommitted=suffix==='.task.xml';
+    assert.equal(f.scopedCalls.length,registryCommitted?2:0);
+    assert.equal(f.registryFixture.writes.length,registryCommitted?2:0);
+    assert.equal(await f.registryFixture.get('HKCU',CFG,'StartupToGamingHome'),registryCommitted?1:0);
+    assert.equal(f.tasks.size,1);
+    assert(!f.calls.some(call=>call.includes('/Delete')));
+  }
+  f.beforeBackupCommit=undefined;
+  assert.equal(await f.bridge.writeGamingHomeStartup(true),true);
+  assert.equal(f.tasks.size,0);
+  assert.equal(await f.registryFixture.get('HKCU',CFG,'StartupToGamingHome'),1);
+  assert.equal(f.registryFixture.writes.length,2,'retry must not replay committed registry writes');
+  for(const path of collisions)assert.equal(f.files.get(path),external);
+  assert([...f.files.keys()].some(path=>path.endsWith('.task.xml')&&!collisions.includes(path)));
 });
 await check('actual bridge backs up and retires old task without altering an existing correct configuration',async()=>{
   const f=bridgeFixture(fixture({device:46,startup:1}),true);await f.bridge.writeGamingHomeStartup(true);

@@ -46,6 +46,7 @@
 #include "legion_motion_message_clock.h"
 #include "input_frame_submission.h"
 #include "windows_motion_submission.h"
+#include "game_feedback_receipt.h"
 #include "json.hpp"
 #include <algorithm>
 #include <atomic>
@@ -60,6 +61,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <stdexcept>
 #include <vector>
 
 using json = nlohmann::json;
@@ -128,9 +130,29 @@ static HWND g_hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(0x333300
 static bool vendorRegistrationResult = true, baseRegistrationResult = true, keyboardRegistrationResult = true;
 #define YMCC_ROG_FSE_EXPERIMENTS 0
 static void ymccResolveMachineIdentityOnce(){g_machineIdentity.attempted=true;}
-static bool machineIsRogAllyFamily(){return g_machineIdentity.family==YmccFamily::RogAlly;}
+// The current registration front door no longer asks the ROG family predicate.
 static const char* ymccFamilyName(YmccFamily family){return family==YmccFamily::LenovoLegionGo?"lenovo-legion-go":"other";}
-static HWND ensureRawInputSinkWindow(DWORD*){CHECK(false);return nullptr;}
+#ifndef YMCC_CALIBRATION_ONLY
+// Controlled registration effects; no live HWND creation, cache or OEM hook work.
+static HWND fixtureSink = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(0x55550000));
+static bool fixtureSinkAvailable = true;
+static HWND ensureRawInputSinkWindow(DWORD* error){*error=fixtureSinkAvailable ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;return fixtureSinkAvailable ? fixtureSink : nullptr;}
+static unsigned backgroundInvalidations=0, commonInvalidations=0, mouseRegistrations=0, oemRawResets=0;
+static bool mouseRegistrationBackground=false, mouseRegistrationOk=false;
+static std::mutex g_gamepadReadMx;
+namespace ymccBackgroundUi { static void invalidate(){++backgroundInvalidations;} }
+namespace ymccCommonHid { static void invalidate(){++commonInvalidations;} }
+static std::atomic<bool> g_inputEdgeHooksWanted{false};
+static DWORD inputEdgeRawMouseFlags(bool background) noexcept {return RIDEV_DEVNOTIFY|(background?RIDEV_INPUTSINK:0u);}
+static void inputEdgeRawMouseInitialRegistration(bool background,bool ok) noexcept {
+    ++mouseRegistrations;mouseRegistrationBackground=background;mouseRegistrationOk=ok;
+}
+static HWND g_oemOneXCommonRawOwner=nullptr, g_oemRawAdmitDev=nullptr;
+static void oemRawPathReset(const char* reason){
+    CHECK(std::string_view(reason)=="onex-common-raw-registration");
+    CHECK(!g_oemOneXCommonRawOwner&&!g_oemRawAdmitDev);++oemRawResets;
+}
+#endif
 static DWORD rawInputLastError = 0;
 static unsigned getLastErrorCalls = 0, existingTimerCalls = 0;
 struct RegistrationEffect {
@@ -257,7 +279,16 @@ static int __cdecl readSharedSystemPower(sp::SharedPowerV1* output,std::uint32_t
  v.suspendSerial=1;v.flags=sp::kKnown|(frameCurrent.ready?sp::kHardwareAllowed:0u);v.phase=0;*output=v;return 1;
 }
 static sp::SharedPowerV1 fixtureReadSharedPower(){sp::SharedPowerV1 v;return sp::capturePowerObservation(&readSharedSystemPower,v)?v:sp::SharedPowerV1{};}
-static bool inputHostFrameSharedPowerCurrent(InputFrameSubmission&) noexcept;
+static bool captureSharedPowerLifecycle(sp::SharedPowerV1& out) noexcept{return sp::capturePowerObservation(&readSharedSystemPower,out);}
+static bool sharedPowerLifecycleCurrent(const sp::SharedPowerV1& value) noexcept{return sp::powerObservationCurrent(&readSharedSystemPower,value);}
+static bool inputHostFrameSharedPowerCurrent(InputFrameSubmission& frame) noexcept{
+ if(!frame.powerScope||!frame.powerScope->current()){frame.rejected=true;frame.reason=fsb::Verdict::PowerUnavailable;return false;}
+ if(!frame.ticket.neutral&&frame.physicalSourceAdmitted&&
+    (!sp::powerObservationCurrent(&readSharedSystemPower,frame.sourcePower)||
+     !sp::samePowerObservationBoundary(frame.sourcePower,frame.powerScope->power()))){frame.rejected=true;frame.reason=fsb::Verdict::SourceRetired;return false;}
+ return true;}
+static sp::RevocationMirrors::Registration observeSharedPowerRevocation(const sp::SharedPowerV1& value) noexcept{return g_sharedPowerRevocations.observe(&readSharedSystemPower,value);}
+static void refreshPowerPublication() noexcept{frameCurrent.power+=1;}
 static thread_local const void* t_inputHostOneXStartWrite=nullptr;
 static bool inputHostOneXStartCurrent(){return false;}
 static bool inputHostOneXStartMayIssue(){return false;}
@@ -821,6 +852,7 @@ static void sideSwitchFinalSubmissionGuards() {
 }
 
 
+#ifndef YMCC_CALIBRATION_ONLY
 static void registrationNonTargetHasNoWinCalls() {
     const auto before = epoch();
     for (const auto family : {YmccFamily::Unknown,YmccFamily::RogAlly,YmccFamily::MsiClaw,YmccFamily::Gpd}) {
@@ -879,13 +911,20 @@ static void registrationRetirementAndRecovery() {
     }
 }
 static void registrationKeepsBaseChannelIndependent() {
+    for (const auto dedicated : {true,false}) for (const auto background : {true,false})
     for (const auto baseOk : {true,false}) for (const auto keyboardOk : {true,false}) for (const auto vendorOk : {true,false}) {
+        fixtureSinkAvailable=dedicated;g_inputEdgeHooksWanted.store(background);
+        backgroundInvalidations=commonInvalidations=mouseRegistrations=oemRawResets=0;
+        g_oemOneXCommonRawOwner=g_oemRawAdmitDev=g_hwnd;
         baseRegistrationResult = baseOk; keyboardRegistrationResult = keyboardOk; vendorRegistrationResult = vendorOk;
         registrations.clear(); lifecycle.clear(); existingTimerCalls = 0;
         CHECK(gamepadRegisterRawInput() == baseOk);
         CHECK(g_rawInputRegistered == baseOk && g_keyboardModifierRawSubscribed.load() == keyboardOk);
         CHECK(g_legionRawInputSubscribed.load() == vendorOk);
         CHECK(registrations.size() == 3 && existingTimerCalls == 1);
+        CHECK(backgroundInvalidations==1 && commonInvalidations==1);
+        CHECK(mouseRegistrations==1 && mouseRegistrationBackground==background && mouseRegistrationOk==keyboardOk);
+        CHECK(oemRawResets==1 && !g_oemOneXCommonRawOwner && !g_oemRawAdmitDev);
         if (registrations.size() == 3) {
             const auto& pads = registrations[0].devices;
             const auto& keyboard = registrations[1].devices;
@@ -893,9 +932,9 @@ static void registrationKeepsBaseChannelIndependent() {
             CHECK(pads.size() == 3 && keyboard.size() == 2 && vendor.size() == 1);
             const unsigned usages[] = {5,4,8};
             if(pads.size()==3) for(unsigned i=0;i<3;++i)
-                CHECK(pads[i].usUsagePage==1 && pads[i].usUsage==usages[i] && pads[i].hwndTarget==g_hwnd && pads[i].dwFlags==(RIDEV_INPUTSINK|RIDEV_DEVNOTIFY));
+                CHECK(pads[i].usUsagePage==1 && pads[i].usUsage==usages[i] && pads[i].hwndTarget==(dedicated?fixtureSink:g_hwnd) && pads[i].dwFlags==(RIDEV_INPUTSINK|RIDEV_DEVNOTIFY));
             if(keyboard.size()==2) for(unsigned i=0;i<2;++i)
-                CHECK(keyboard[i].usUsagePage==1 && keyboard[i].usUsage==(i==0?6:2) && keyboard[i].hwndTarget==g_hwnd && keyboard[i].dwFlags==(RIDEV_INPUTSINK|RIDEV_DEVNOTIFY));
+                CHECK(keyboard[i].usUsagePage==1 && keyboard[i].usUsage==(i==0?6:2) && keyboard[i].hwndTarget==g_hwnd && keyboard[i].dwFlags==(RIDEV_DEVNOTIFY|((i==0||background)?RIDEV_INPUTSINK:0u)));
             if(vendor.size()==1)CHECK(vendor[0].usUsagePage==0xFFA0 && vendor[0].usUsage==1);
         }
         bool baseReceipt=false;
@@ -905,11 +944,15 @@ static void registrationKeepsBaseChannelIndependent() {
             CHECK(value.at("keyboardMouseRawInputError")== (keyboardOk?0:56));
             CHECK(value.at("rawInputRegistered")==baseOk);
             CHECK(value.at("keyboardMouseRawInputRegistered")==keyboardOk);
+            CHECK(value.at("gamepadSinkRequested")==true && value.at("gamepadSinkCreated")==dedicated);
+            CHECK(value.at("gamepadSinkFallbackToMainWindow")==!dedicated);
+            CHECK(value.at("gamepadSinkCreateError")== (dedicated?ERROR_SUCCESS:ERROR_ACCESS_DENIED));
             baseReceipt=true;
         }
         CHECK(baseReceipt);
     }
 }
+#endif
 static std::vector<BYTE> rawOracleBytes(const std::string& hex) {
     std::vector<BYTE> raw{0}; // exactly one synthetic raw zero ReportID byte
     for (std::size_t i=0;i<hex.size();i+=2)
@@ -971,12 +1014,20 @@ static const Scenario scenarios[] = {
     {"queued-message-publish-cutover",queuedMessagePublishCutover},
     {"cutover-only-snapshot-and-final-guards",cutoverOnlySnapshotAndFinalGuards},
     {"side-switch-queue-cutover",sideSwitchQueueCutover},
+#ifndef YMCC_CALIBRATION_ONLY
     {"registration-queue-cutover",registrationQueueCutover},
+#endif
     {"queue-cutover-across32-wrap",queueCutoverAcross32Wrap},
     {"other-routes-ignore-legion-cutover",otherRoutesIgnoreLegionCutover},
+#ifndef YMCC_CALIBRATION_ONLY
     {"registration-non-target-zero-win-calls",registrationNonTargetHasNoWinCalls},
+#endif
+#ifndef YMCC_CALIBRATION_ONLY
     {"registration-retirement-and-recovery",registrationRetirementAndRecovery},
+#endif
+#ifndef YMCC_CALIBRATION_ONLY
     {"registration-base-channel-independent",registrationKeepsBaseChannelIndependent},
+#endif
     {"real-model-decode-to-consumer",realModelDecodeFrontDoorToConsumer},
     {"family-topology-admission",familyTopologyAdmission},
     {"configured-sensor-settings-read-only",configuredSensorSettingsReadOnly},

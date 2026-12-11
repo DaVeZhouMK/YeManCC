@@ -2,7 +2,9 @@ import {performanceModelModule} from './fixtures/decky_game_memory_store.mjs';
 // Production mirror client; inert sockets, virtual clocks and no real processes.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';import path from 'node:path';import vm from 'node:vm';import {createRequire} from 'node:module';
-import {root,validation} from './fixtures/decky_task_paths.mjs';
+import {fileURLToPath} from 'node:url';
+const root=fileURLToPath(new URL('../',import.meta.url));
+const noArtifacts=process.argv.includes('--no-artifacts');
 const {transformSync}=createRequire(path.join(root,'package.json'))('esbuild');
 const contextModule={exports:{}};
 vm.runInNewContext(transformSync(fs.readFileSync(path.join(root,'decky-plugin/src/steamRunningContext.ts'),'utf8'),{loader:'ts',format:'cjs'}).code,{module:contextModule,exports:contextModule.exports});
@@ -21,10 +23,10 @@ function fixture(options={}){
  const timers=new Map(),sockets=[];let now=0,next=0;
  let bootstrap={endpoint:'ws://127.0.0.1:23456/mirror',token:'inert-token',runId:'session1',hudProtocol:1};
  class Socket{
-  listeners=new Map();sent=[];closed=false;sendAttempts=0;
+  listeners=new Map();sent=[];closed=false;sendAttempts=0;readyState=0;
   constructor(){sockets.push(this);}
   addEventListener(event,fn){const list=this.listeners.get(event)||[];list.push(fn);this.listeners.set(event,list);}
-  emit(event,value){for(const fn of this.listeners.get(event)||[])fn({data:typeof value==='string'?value:JSON.stringify(value)});}
+  emit(event,value){if(event==='open')this.readyState=1;if(event==='close')this.readyState=3;for(const fn of this.listeners.get(event)||[])fn({data:typeof value==='string'?value:JSON.stringify(value)});}
   send(value){this.sendAttempts++;if(this.throwSend)throw Error('inert send failure');if(this.closed)throw Error('closed inert socket');this.sent.push(JSON.parse(value));}
   close(){if(this.throwClose)throw Error('inert close failure');this.closed=true;this.emit('close');}
  }
@@ -40,6 +42,60 @@ async function check(name,fn){await fn();cases.push(name);}
 await check('an OPEN HUD socket with a silent business backend times out its requested snapshot and reconnects',()=>{
  const f=fixture();f.client.setPassiveVisible(true);f.client.setVisible(true);const old=f.sockets[0];old.emit('open');assert.equal(f.client.snapshot().connected,true);
  f.advance(15000);assert.equal(old.closed,true);assert.equal(f.client.snapshot().connected,false);f.advance(250);assert.equal(f.sockets.length,2);f.sockets[1].emit('open');f.publish();assert.equal(f.client.snapshot().snapshot.ready,true);assert.equal(f.timers.size,0);f.client.dispose();
+});
+await check('a native not-ready opening snapshot is refreshed when the HUD peer becomes ready',async()=>{
+ const f=fixture();f.client.setPassiveVisible(true);const pageOwner={};f.client.setVisible(true,pageOwner);
+ try{
+  const opening=f.client.checkConnectionOnOpen(),socket=f.sockets[0];assert(socket);
+  socket.emit('open');
+  const first=socket.sent.filter(message=>message.command==='snapshot').at(-1);
+  assert.equal(first.requestSource,'socket-open-probe');assert.match(first.probeId,/^probe:/);
+  socket.emit('message',{type:'snapshot',runId:f.bootstrap().runId,probeId:first.probeId,snapshot:{...f.snap(1),ready:false}});
+  assert.equal(await opening,true);
+  assert.equal(f.client.snapshot().connected,true);assert.equal(f.client.snapshot().snapshot.ready,false);
+  assert.equal(f.client.connectionVerified(f.bootstrap().runId),true);
+  assert.equal(f.client.snapshot().qamReadyReceipt,undefined,'verified connection is not a ready panel');
+  const recheck=f.client.checkConnectionOnOpen();
+  const second=socket.sent.at(-1);
+  assert.match(second.probeId,/^probe:/);assert.notEqual(second.probeId,first.probeId);
+  socket.emit('message',{type:'snapshot',runId:f.bootstrap().runId,probeId:second.probeId,snapshot:{...f.snap(2),ready:false}});
+  assert.equal(await recheck,true);
+  assert.equal(f.client.connectionVerified(f.bootstrap().runId),true);
+  assert.equal(f.client.snapshot().qamReadyReceipt,undefined,'repeated checks must not authorize panel controls');
+  socket.emit('message',{type:'hud-ready',runId:f.bootstrap().runId,protocol:1});
+  const refreshed=socket.sent.filter(message=>message.command==='snapshot').at(-1);
+  assert.equal(refreshed.requestSource,'hud-peer-ready');
+  socket.emit('message',{type:'snapshot',runId:f.bootstrap().runId,snapshot:f.snap(3)});
+  const ready=f.client.snapshot();
+  assert.equal(ready.snapshot.revision,3);assert.equal(ready.snapshot.ready,true);
+  assert.equal(f.client.isCurrentQamReadyReceipt(f.bootstrap(),ready.qamReadyReceipt),true);
+  assert.equal(f.client.snapshot().connected,true);assert.equal(socket.closed,false);assert.equal(f.sockets.length,1);
+  assert.equal(f.timers.size,0);assert(socket.sent.every(message=>message.command==='snapshot'));
+ }finally{f.client.dispose();assert.equal(f.timers.size,0);}
+});
+await check('a delayed opening probe cannot replace the newer HUD refresh snapshot',async()=>{
+ const f=fixture();f.client.setPassiveVisible(true);f.client.setVisible(true);
+ try{
+  const probe=f.client.testConnection(),socket=f.sockets[0];
+  const notReady=assert.rejects(probe,/实际状态尚未就绪/);
+  socket.emit('open');
+  const first=socket.sent.at(-1);
+  assert.equal(first.requestSource,'socket-open-probe');assert.match(first.probeId,/^probe:/);
+  socket.emit('message',{type:'hud-ready',runId:f.bootstrap().runId,protocol:1});
+  assert.equal(socket.sent.at(-1).requestSource,'hud-peer-ready');
+  f.publish(socket,2);
+  const ready=f.client.snapshot();
+  assert.equal(ready.snapshot.revision,2);assert.equal(ready.snapshot.ready,true);
+  assert.equal(f.timers.size,1,'the refresh must not consume the tagged connection probe');
+  socket.emit('message',{type:'snapshot',runId:f.bootstrap().runId,probeId:first.probeId,snapshot:{...f.snap(1),ready:false}});
+  await notReady;
+  const current=f.client.snapshot();
+  assert.deepEqual(current.snapshot,ready.snapshot);
+  assert.equal(current.qamReadyReceipt,ready.qamReadyReceipt);
+  assert.equal(current.connected,true);assert.equal(socket.closed,false);
+  assert.equal(f.sockets.length,1);assert.equal(f.timers.size,0);
+  assert(socket.sent.every(message=>message.command==='snapshot'));
+ }finally{f.client.dispose();assert.equal(f.timers.size,0);}
 });
 await check('an unconfirmed mutation is never replayed when a silent backend later recovers',async()=>{
  const f=fixture();f.connect();const pending=f.client.mutate('fan.setPreset',{preset:'soft'});const rejected=assert.rejects(pending);f.advance(4000);await rejected;f.advance(15000);assert.equal(f.sockets[0].closed,true);
@@ -121,6 +177,11 @@ await check('stale packets and timeout callbacks cannot damage a renewed mirror 
    const rejected=await uncertain;assert.equal(rejected.ok,false,'A lost mutation cannot become an acknowledged success');
    assert.equal(x.sockets.flatMap(s=>s.sent).filter(m=>m.command==='fan.setPreset').length,1,'No unconfirmed write may be replayed');
    const operation=x.client.mutate('fan.setPreset',{preset:'soft'}),request=current.sent.at(-1);
+   const socketCount=x.sockets.length,timerCount=x.timers.size;
+   first.emit('error');first.emit('close');
+   assert.equal(x.client.snapshot().connected,true,'Retired transport errors must not disconnect the current session');
+   assert.equal(x.client.snapshot().busy,true,'Retired transport events must not settle the fresh operation');
+   assert.equal(x.sockets.length,socketCount);assert.equal(x.timers.size,timerCount);
    current.emit('message',{type:'reply',runId:renewed.runId,id:request.id,ok:true,result:{applied:true}});
    assert.equal((await operation).applied,true,'Fresh explicit intent must work after recovery');
    const sent=current.sent.length;x.advance(3600000);assert.equal(current.sent.length,sent,'Healthy recovery adds no polling');assert.equal(x.timers.size,0);
@@ -239,6 +300,52 @@ await check('the base Decky connection survives hidden QAM with zero business po
   f.advance(7200000);assert.equal(socket.sent.length,2);assert.equal(f.sockets.length,2);assert.equal(f.sockets[0].sent.filter(m=>m.command==='snapshot'&&m.subscribe!==false).length,reads);assert.equal(f.timers.size,0);
  }finally{f.client.dispose();}assert.equal(f.timers.size,0);
 });
+await check('QAM checks during remote-close backoff share the successor probe, not the retired reply',async()=>{
+ const f=fixture();try{
+  f.client.setPassiveDemand('connection',true);
+  const old=f.sockets[0];old.emit('open');
+  const retired=old.sent.find(m=>m.probeId);assert(retired);
+  const run=f.bootstrap().runId;
+  assert.equal(f.client.connectionReady(run),true);
+  assert.equal(f.client.connectionVerified(run),false);
+  old.readyState=2;
+  assert.equal(f.client.connectionDiagnostic(run),'socket-closing');
+  assert.equal(f.client.connectionReady(run),false);
+  old.close();
+  assert.equal(f.client.snapshot().connected,false);
+  assert.equal(f.timers.size,1);
+  const [retry]=f.timers.keys();
+  const due=f.timers.get(retry).due;
+  f.advance(100);
+  assert.equal(await f.client.checkConnectionOnOpen(),false);
+  assert.equal(await f.client.checkConnectionOnOpen(),false);
+  assert.equal(f.timers.size,1);assert.equal(f.timers.get(retry).due,due);
+  old.emit('message',{type:'snapshot',runId:f.bootstrap().runId,probeId:retired.probeId,snapshot:f.snap()});
+  assert.equal(f.client.snapshot().snapshot,null);
+  f.advance(149);assert.equal(f.sockets.length,1);
+  f.advance(1);assert.equal(f.sockets.length,2);
+  const current=f.sockets[1];
+  assert.equal(f.client.connectionDiagnostic(run),'socket-connecting');
+  assert.equal(f.client.connectionReady(run),false);
+  current.emit('open');
+  const [probe]=current.sent;assert.equal(current.sent.length,1);
+  assert(probe.probeId);assert.notEqual(probe.probeId,retired.probeId);
+  old.emit('message',{type:'snapshot',runId:f.bootstrap().runId,probeId:retired.probeId,snapshot:f.snap(2)});
+  assert.equal(f.client.snapshot().connectionTest.pending,true);
+  assert.equal(f.client.connectionVerified(run),false);
+  assert.equal(f.client.snapshot().qamReadyReceipt,undefined);
+  current.emit('message',{type:'snapshot',runId:f.bootstrap().runId,probeId:probe.probeId,snapshot:{...f.snap(),ready:false}});
+  await Promise.resolve();await Promise.resolve();
+  assert.equal(f.client.snapshot().connected,true);
+  assert.equal(f.client.snapshot().connectionTest.pending,false);
+  assert.equal(f.client.connectionDiagnostic(run),'connected');
+  assert.equal(f.client.connectionVerified(run),true);
+  assert.equal(f.client.snapshot().qamReadyReceipt,undefined);
+  assert.equal(f.client.snapshot().snapshot,null);
+  assert.deepEqual(current.sent.map(m=>[m.command,m.subscribe!==false]),[['snapshot',true],['snapshot',false]]);
+  assert.equal(f.timers.size,0);
+ }finally{f.client.dispose();}assert.equal(f.timers.size,0);
+});
 await check('malformed bootstrap is safely retried until a corrected local binding arrives even if its event was missed',async()=>{
  const f=fixture();try{const boot=f.bootstrap();f.setBootstrap({...boot,endpoint:'ws://remote.invalid/mirror'});f.client.setPassiveDemand('connection',true);assert.equal(f.sockets.length,0);assert.equal(f.timers.size,1);
   f.setBootstrap(boot);f.advance(250);assert.equal(f.sockets.length,1);await completeHiddenOpen(f,f.sockets[0]);assert.equal(f.client.snapshot().connected,true);assert.equal(f.timers.size,0);
@@ -292,4 +399,8 @@ await check('platform monotonic connection probe measures elapsed work through a
  }finally{f.client.dispose();assert.equal(f.timers.size,0);}
 });
 
-fs.writeFileSync(path.join(validation,'MIRROR-HANG-RECOVERY.json'),JSON.stringify({status:'passed',cases:cases.length,results:cases,platformClockMeasurements,healthyRecoveryMeasurements,compoundOrderingMeasurements,realProcesses:false,realSettings:false,clock:'virtual'},null,2)+'\n');console.log(JSON.stringify({status:'passed',mirrorHangCases:cases.length}));
+if(!noArtifacts){
+ const {validation}=await import('./fixtures/decky_task_paths.mjs');
+ fs.writeFileSync(path.join(validation,'MIRROR-HANG-RECOVERY.json'),JSON.stringify({status:'passed',cases:cases.length,results:cases,platformClockMeasurements,healthyRecoveryMeasurements,compoundOrderingMeasurements,realProcesses:false,realSettings:false,clock:'virtual'},null,2)+'\n');
+}
+console.log(JSON.stringify({status:'passed',mirrorHangCases:cases.length}));

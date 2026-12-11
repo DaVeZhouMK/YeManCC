@@ -9,7 +9,7 @@
 import { setCcdMode, setUndervolt, uvPresetValue } from './cpuctl';
 import { LEGACY_CCD_UNDERVOLT_ACTIVE } from './legacyCpuFeaturePolicy';
 import { readSettingsSection, saveSettingsSection } from './settingsRepository';
-import { getSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
 
 const FILE = 'C:\\SOFT\\YeMan\\PowerControl\\cpu_autostart.json';
 
@@ -63,11 +63,12 @@ export async function writeUvAutostart(enabled: boolean, preset: string, vendor:
 export async function applyCpuAutostart(): Promise<void> {
   if (!LEGACY_CCD_UNDERVOLT_ACTIVE) return;
   const power = getSharedPowerLifecycle(), key = sharedPowerOperationKey(power), scope = sharedPowerWriteScope(power);
+  const ccdPermit = captureSharedPowerPublicationPermit();
   const cfg = await readCpuAutostart();
   if (cfg.ccd.enabled) {
     try {
       const mode = Number(cfg.ccd.mode);
-      if (Number.isInteger(mode) && mode >= 0) await setCcdMode(mode);
+      if (Number.isInteger(mode) && mode >= 0) await setCcdMode(mode, ccdPermit);
     } catch {
       /* 忽略单条失败 */
     }

@@ -30,7 +30,7 @@ import Toggle from '@/components/Toggle.vue';
 import { radialTestingEnabled } from '@/radial/testingState';
 import { setRadialTestingPreference } from '@/radial/testing';
 import SegButton from '@/components/SegButton.vue';
-import { autocloseGet, autocloseSet, msiControllerShieldGet, msiControllerShieldSet, updateAccelGet, updateAccelToggle, sleepFactsGet, sleepFactsSetEnabled, sleepFactsClearLog, sleepFactsExportLog, type AutoCloseConfig, type MsiControllerShieldState, type UpdateAccelState, type SleepFactStatus } from '@/bridge/yeman';
+import { msiControllerShieldGet, msiControllerShieldSet, updateAccelGet, updateAccelToggle, sleepFactsGet, sleepFactsSetEnabled, sleepFactsClearLog, sleepFactsExportLog, type MsiControllerShieldState, type UpdateAccelState, type SleepFactStatus } from '@/bridge/yeman';
 import { shell, fs, dialog, domainLogs } from '@/bridge/api';
 import { invoke } from '@/bridge/ipc';
 import { rememberOrdinaryExportReply, takeOrdinaryExportReplyEvidence, type OrdinaryExportOperation } from '@/bridge/ordinaryExportReplyEvidence';
@@ -59,7 +59,7 @@ import {
 } from '@/bridge/background';
 import type { BackgroundPosition } from '@/bridge/backgroundPosition';
 import { getDynamicBackgroundConfig } from '@/bridge/dynamicBackground';
-import { getUiSetting, loadUiSettings, refreshUiDynamicBackgroundEnabled, setUiDynamicBackgroundEnabled, setUiSettings } from '@/bridge/uiSettings';
+import { getUiSetting, loadUiSettings, refreshUiDynamicBackgroundEnabled, setUiDynamicBackgroundEnabled, setUiScopedSwitch, refreshUiScopedSwitch, setUiWindowPlacement, refreshUiWindowPlacement } from '@/bridge/uiSettings';
 import {
   getFanFeatureSettings,
   initializeFanFeature,
@@ -87,35 +87,31 @@ const errMsg = ref('');
 const fxSoundAutoRepair = ref(getUiSetting('fxSoundAutoRepair'));
 const fxSoundRepairBusy = ref(false);
 async function onFxSoundRepairChange(enabled: boolean, accepted: () => void): Promise<void> {
-  if (fxSoundRepairBusy.value) return;
-  const epoch = settingsFeedbackEpoch;
-  fxSoundRepairBusy.value = true;
-  try {
-    await setUiSettings({ fxSoundAutoRepair: enabled });
-    fxSoundAutoRepair.value = getUiSetting('fxSoundAutoRepair');
-    if (fxSoundAutoRepair.value === enabled && epoch === settingsFeedbackEpoch) accepted();
-  } catch (error) {
-    fxSoundAutoRepair.value = getUiSetting('fxSoundAutoRepair');
-    errMsg.value = 'FxSound 修复设置保存失败：' + (error as Error).message;
-  } finally { fxSoundRepairBusy.value = false; }
+  await changeScopedUiSwitch('fxSoundAutoRepair', enabled, accepted);
 }
 const radialTestingBusy = ref(false);
 async function onRadialTestingChange(enabled: boolean, accepted: () => void): Promise<void> {
   if (radialTestingBusy.value) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
   const epoch = settingsFeedbackEpoch;
+  const current = () => permit.current() && settingsActive.value && isUiVisible() && epoch === settingsFeedbackEpoch;
   radialTestingBusy.value = true;
   try {
-    await setRadialTestingPreference(enabled);
-    if (radialTestingEnabled.value === enabled && epoch === settingsFeedbackEpoch) accepted();
+    await setRadialTestingPreference(enabled, permit);
+    if (current() && radialTestingEnabled.value === enabled) accepted();
   }
-  catch (error) { errMsg.value = (error as Error).message; }
+  catch (error) { if (current()) errMsg.value = (error as Error).message; }
   finally { radialTestingBusy.value = false; }
 }
 const settingsSections=[{id:'appearance',title:'外观',description:'',icon:'layers'},{id:'device',title:'设置',description:'',icon:'battery'},{id:'diagnostics',title:'日志修复',description:'',icon:'signal'},{id:'updates',title:'更新反馈',description:'',icon:'tools'}];
 async function onUpdatePredownloadChange(enabled:boolean,accepted:()=>void){
   const epoch = settingsFeedbackEpoch;
-  try{if(await setUpdatePredownloadEnabled(enabled) && epoch === settingsFeedbackEpoch)accepted();}
-  catch(error){errMsg.value=(error as Error).message;}
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
+  const current = () => permit.current() && epoch === settingsFeedbackEpoch;
+  try { if (await setUpdatePredownloadEnabled(enabled, permit) && current()) accepted(); }
+  catch (error) { if (current()) errMsg.value = (error as Error).message; }
 }
 const backgroundFileLabel=ref('未选择背景文件'),backgroundPreviewUrl=ref('');
 
@@ -125,24 +121,65 @@ const bgBusy = ref(false);
 let backgroundSelector = '', backgroundReadRevision = 0;
 let backgroundSelectionReadPending = false, backgroundNeedsReconcile = false, stopBackgroundPower: (() => void) | undefined;
 const bgKind = ref<'image' | 'video'>('image');
+const videoBatteryPauseBusy = ref(false);
 const videoBatteryPause = ref(getUiSetting('videoBatteryPause'));
 const windowPlacement = ref(getUiSetting('windowPlacement'));
 const windowPlacementBusy = ref(false);
+let windowPlacementNeedsReadback = false;
 const floatingSummonEnabled = ref(getUiSetting('floatingSummonEnabled'));
 const floatingSummonBusy = ref(false);
 async function onFloatingSummonChange(enabled: boolean, accepted: () => void): Promise<void> {
-  if (floatingSummonBusy.value) return;
+  await changeScopedUiSwitch('floatingSummonEnabled', enabled, accepted);
+}
+const scopedUiSwitches = {
+  videoBatteryPause: { busy: videoBatteryPauseBusy, value: videoBatteryPause, needsReadback: false, reading: false, section: 'appearance', label: '离电暂停视频' },
+  floatingSummonEnabled: { busy: floatingSummonBusy, value: floatingSummonEnabled, needsReadback: false, reading: false, section: 'appearance', label: '悬浮呼出' },
+  fxSoundAutoRepair: { busy: fxSoundRepairBusy, value: fxSoundAutoRepair, needsReadback: false, reading: false, section: 'diagnostics', label: 'FxSound 修复' },
+};
+async function changeScopedUiSwitch(key: keyof typeof scopedUiSwitches, enabled: boolean, accepted: () => void) {
+  const target = scopedUiSwitches[key];
+  if (target.busy.value || target.reading || !settingsActive.value || !isUiVisible() || settingsSection.value !== target.section) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
   const epoch = settingsFeedbackEpoch;
-  floatingSummonBusy.value = true;
+  const feedbackCurrent = () => permit.current() && epoch === settingsFeedbackEpoch && settingsActive.value && isUiVisible();
+  target.busy.value = true;
+  target.needsReadback = true;
   try {
-    await setUiSettings({ floatingSummonEnabled: enabled });
-    floatingSummonEnabled.value = getUiSetting('floatingSummonEnabled');
-    if (floatingSummonEnabled.value === enabled && epoch === settingsFeedbackEpoch) accepted();
+    const saved = await setUiScopedSwitch(key, enabled, permit);
+    if (!permit.current()) return;
+    target.needsReadback = false;
+    target.value.value = saved;
+    if (!feedbackCurrent()) return;
+    if (saved === enabled) accepted();
+    else errMsg.value = target.label + '设置保存回读不一致';
+  } catch (error) {
+    if (feedbackCurrent()) errMsg.value = target.label + '设置保存失败：' + (error as Error).message;
+  } finally {
+    target.busy.value = false;
+    // A stale receipt does not determine whether the durable write happened.
+    if (target.needsReadback) reconcileScopedUiSwitches();
   }
-  catch (error) { errMsg.value = '悬浮呼出设置保存失败：' + (error as Error).message; }
-  finally {
-    floatingSummonEnabled.value = getUiSetting('floatingSummonEnabled');
-    floatingSummonBusy.value = false;
+}
+function reconcileScopedUiSwitches() {
+  if (!settingsActive.value || !isUiVisible()) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
+  for (const key of Object.keys(scopedUiSwitches) as (keyof typeof scopedUiSwitches)[]) {
+    const target = scopedUiSwitches[key];
+    if (!target.needsReadback || target.busy.value || target.reading || settingsSection.value !== target.section) continue;
+    target.reading = true;
+    target.busy.value = true;
+    const epoch = settingsFeedbackEpoch;
+    void refreshUiScopedSwitch(key, permit).then(saved => {
+      if (!permit.current() || epoch !== settingsFeedbackEpoch || !settingsActive.value || !isUiVisible()) return;
+      target.value.value = saved;
+      target.needsReadback = false;
+    }).catch(() => { /* The next visible Ready can read again; never replay the write. */ }).finally(() => {
+      target.reading = false;
+      target.busy.value = false;
+      if (!permit.current() || epoch !== settingsFeedbackEpoch) reconcileScopedUiSwitches();
+    });
   }
 }
 const bgOpacityMax = Math.round(BACKGROUND_OPACITY_MAX * 100);
@@ -445,22 +482,8 @@ async function onDynamicToggle(value: boolean, accepted: () => void): Promise<vo
   }
 }
 
-const videoBatteryPauseBusy = ref(false);
 async function onVideoBatteryPauseChange(value: boolean, accepted: () => void): Promise<void> {
-  if (videoBatteryPauseBusy.value) return;
-  const epoch = settingsFeedbackEpoch;
-  videoBatteryPauseBusy.value = true;
-  errMsg.value = '';
-  try {
-    await setUiSettings({ videoBatteryPause: value });
-    videoBatteryPause.value = getUiSetting('videoBatteryPause');
-    if (videoBatteryPause.value !== value) return;
-    window.dispatchEvent(new CustomEvent('background:video-battery-pause-changed', { detail: { enabled: value } }));
-    if (epoch === settingsFeedbackEpoch) accepted();
-  } catch (error) {
-    videoBatteryPause.value = getUiSetting('videoBatteryPause');
-    errMsg.value = '离电暂停视频设置保存失败：' + (error instanceof Error ? error.message : String(error));
-  } finally { videoBatteryPauseBusy.value = false; }
+  await changeScopedUiSwitch('videoBatteryPause', value, accepted);
 }
 
 const themeSaving = ref(false);
@@ -482,33 +505,85 @@ async function onThemeChange(value: string | number, event: MouseEvent): Promise
     errMsg.value = '主题设置保存失败：' + (error as Error).message;
   } finally { themeSaving.value = false; }
 }
-async function onWindowPlacementChange(event: MouseEvent, value: 'left' | 'right'): Promise<void> {
-  if (windowPlacementBusy.value || windowPlacement.value === value) return;
+function canEditWindowPlacement(): boolean {
+  return settingsActive.value && isUiVisible() && settingsSection.value === 'appearance';
+}
+
+function reconcileWindowPlacementPreference(): void {
+  if (!windowPlacementNeedsReadback || windowPlacementBusy.value || !canEditWindowPlacement()) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
   const epoch = settingsFeedbackEpoch;
+  windowPlacementBusy.value = true;
+  void refreshUiWindowPlacement(permit).then(saved => {
+    if (!permit.current() || epoch !== settingsFeedbackEpoch || !canEditWindowPlacement()) return;
+    windowPlacement.value = saved;
+    windowPlacementNeedsReadback = false;
+  }).catch(() => { /* Retry a read on the next visible Ready, never a write. */ }).finally(() => {
+    windowPlacementBusy.value = false;
+    if (!permit.current() || epoch !== settingsFeedbackEpoch) reconcileWindowPlacementPreference();
+  });
+}
+
+async function onWindowPlacementChange(event: MouseEvent, value: 'left' | 'right'): Promise<void> {
+  if (windowPlacementBusy.value || !canEditWindowPlacement() || windowPlacement.value === value) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
+  const epoch = settingsFeedbackEpoch;
+  const feedbackCurrent = () => permit.current() && epoch === settingsFeedbackEpoch && canEditWindowPlacement();
+  let confirmed: 'left' | 'right' | null = null;
   windowPlacementBusy.value = true;
   errMsg.value = '';
   try {
     await feedbackOnChange(event, 'DefaultOk', value,
-      () => epoch === settingsFeedbackEpoch ? windowPlacement.value : null,
+      () => feedbackCurrent() ? confirmed : null,
       async () => {
-        await setUiSettings({ windowPlacement: value });
-        windowPlacement.value = getUiSetting('windowPlacement');
+        windowPlacementNeedsReadback = true;
+        const saved = await setUiWindowPlacement(value, permit);
+        if (!permit.current()) return;
+        windowPlacementNeedsReadback = false;
+        windowPlacement.value = saved;
+        confirmed = saved;
+        if (saved !== value && feedbackCurrent()) errMsg.value = '窗口位置保存回读不一致';
       });
   } catch (error) {
-    windowPlacement.value = getUiSetting('windowPlacement');
-    errMsg.value = '窗口位置保存失败：' + (error instanceof Error ? error.message : String(error));
-  } finally { windowPlacementBusy.value = false; }
+    if (feedbackCurrent()) errMsg.value = '窗口位置保存失败：' + (error instanceof Error ? error.message : String(error));
+  } finally {
+    windowPlacementBusy.value = false;
+    reconcileWindowPlacementPreference();
+  }
 }
-
-// ── 识别软件关闭野蛮系统前端：总开关 + 可编辑进程名列表 ──
-const autoClose = ref<AutoCloseConfig>({ enabled: false, procs: [] });
-const acBusy = ref(false);
 
 // ── 微星可选前端屏蔽：仅从成功的 IPC 快照展示执行结果，不轮询 ──
 const msiControllerShield = ref<MsiControllerShieldState>({ ok: false, supported: false, enabled: false });
 const msiShieldBusy = ref(false);
 const msiShieldStatus = ref('');
 const msiShieldSnapshotCurrent = ref(false);
+let msiShieldViewPower: ReturnType<typeof capturePositionPower> = null;
+let msiShieldFlightCurrent: (() => boolean) | null = null;
+let msiShieldRefreshAfterFlight = false;
+let msiShieldUnsupported = false;
+let stopMsiShieldPower: (() => void) | undefined;
+function retireMsiShieldPresentation() {
+  msiShieldViewPower = null;
+  msiShieldSnapshotCurrent.value = false;
+  msiShieldStatus.value = '';
+}
+function reconcileMsiShieldPower() {
+  if (msiShieldViewPower?.current() || msiShieldFlightCurrent?.()) return;
+  retireMsiShieldPresentation();
+  if (!settingsActive.value || !isUiVisible() || msiShieldUnsupported || !capturePositionPower()) return;
+  if (msiShieldBusy.value) msiShieldRefreshAfterFlight = true;
+  else void refreshMsiControllerShield();
+}
+function finishMsiShieldFlight() {
+  msiShieldFlightCurrent = null;
+  msiShieldBusy.value = false;
+  if (msiShieldRefreshAfterFlight) {
+    msiShieldRefreshAfterFlight = false;
+    reconcileMsiShieldPower();
+  }
+}
 const msiShieldExecutionStatus = computed(() => {
   const state = msiControllerShield.value;
   if (!msiShieldSnapshotCurrent.value || state.ok !== true) return '总体 待确认';
@@ -545,12 +620,17 @@ const msiShieldServiceStatus = computed(() => {
 
 async function refreshMsiControllerShield(): Promise<void> {
   // Shared guard serializes initial/activation reads, explicit refresh and set.
-  if (msiShieldBusy.value) return;
+  if (msiShieldBusy.value || !settingsActive.value || !isUiVisible()) return;
+  const permit = capturePositionPower();
+  if (!permit) return;
+  const epoch = settingsFeedbackEpoch;
+  const current = () => permit.current() && settingsActive.value && isUiVisible() && epoch === settingsFeedbackEpoch;
+  msiShieldFlightCurrent = current;
   msiShieldBusy.value = true;
-  msiShieldSnapshotCurrent.value = false;
-  msiShieldStatus.value = '';
+  retireMsiShieldPresentation();
   try {
-    const next = await msiControllerShieldGet();
+    const next = await msiControllerShieldGet(permit.wire.powerPublicationRevision);
+    if (!current()) return;
     if (next.ok !== true) {
       // Admission can be known even when the execution snapshot is unavailable.
       // Keep that native capability visible without claiming an applied state.
@@ -560,12 +640,16 @@ async function refreshMsiControllerShield(): Promise<void> {
       return;
     }
     msiControllerShield.value = next;
+    msiShieldViewPower = permit;
+    msiShieldUnsupported = !next.supported;
     msiShieldSnapshotCurrent.value = true;
   } catch (e) {
-    msiShieldStatus.value = '读取失败，请重新进入设置';
-    console.warn('[msi-controller-shield] read failed', e);
+    if (current()) {
+      msiShieldStatus.value = '读取失败，请重新进入设置';
+      console.warn('[msi-controller-shield] read failed', e);
+    }
   } finally {
-    msiShieldBusy.value = false;
+    finishMsiShieldFlight();
   }
 }
 
@@ -580,9 +664,22 @@ const uaReading = ref(false);
 const settingsActive = ref(false);
 const settingsSection = ref('');
 let settingsFeedbackEpoch = 0;
+function reconcileScopedUiPreferences() {
+  reconcileScopedUiSwitches();
+  reconcileWindowPlacementPreference();
+}
 watch([settingsActive, settingsSection], () => {
   ++settingsFeedbackEpoch;
   cancelBackgroundTuning();
+  if (settingsActive.value && settingsSection.value === 'device') reconcileMsiShieldPower();
+  reconcileScopedUiPreferences();
+}, { flush: 'sync' });
+
+watch(settingsActive, (active, _, onCleanup) => {
+  if (active) onCleanup(onSharedPowerLifecycle(reconcileScopedUiPreferences, {
+    observePublicationRevision: true, observeNotificationSequence: true, observeSuspendSerial: true,
+    onReadyRecheck: reconcileScopedUiPreferences,
+  }));
 }, { flush: 'sync' });
 
 watch(settingsActive, (active, _, onCleanup) => {
@@ -590,6 +687,10 @@ watch(settingsActive, (active, _, onCleanup) => {
     if (source !== 'initial' && !state.visible) {
       ++settingsFeedbackEpoch;
       cancelBackgroundTuning();
+      retireMsiShieldPresentation();
+    } else if (source !== 'initial' && state.visible) {
+      reconcileMsiShieldPower();
+      reconcileScopedUiPreferences();
     }
   }));
 }, { flush: 'sync' });
@@ -919,64 +1020,22 @@ function formatEta(value: number | undefined): string {
 async function load() {
   errMsg.value = '';
   void loadDetailLogging();
-  try {
-    autoClose.value = await autocloseGet();
-  } catch {
-    /* 保持默认值 */
-  }
   await refreshMsiControllerShield();
 }
 
-async function saveAutoClose(opts: { procsOnly?: boolean } = {}) {
-  acBusy.value = true;
-  const snapshot = { enabled: autoClose.value.enabled, procs: [...autoClose.value.procs] };
-  try {
-    const next = await autocloseSet(snapshot);
-    autoClose.value = next;
-  } catch (e) {
-    errMsg.value = '自动关闭设置失败：' + (e as Error).message;
-  } finally {
-    acBusy.value = false;
-  }
-}
-
-async function onAutoCloseToggle(v: boolean) {
-  errMsg.value = '';
-  const prev = autoClose.value.enabled;
-  autoClose.value.enabled = v; // 乐观更新
-  try {
-    const next = await autocloseSet({ enabled: v, procs: [...autoClose.value.procs] });
-    autoClose.value = next;
-  } catch (e) {
-    autoClose.value.enabled = prev;
-    errMsg.value = '自动关闭开关失败：' + (e as Error).message;
-  }
-}
-
-function onAcProcAdd() {
-  autoClose.value.procs.push('');
-}
-
-function onAcProcRemove(idx: number) {
-  autoClose.value.procs.splice(idx, 1);
-  saveAutoClose();
-}
-
-async function onAcProcInput(idx: number, val: string) {
-  autoClose.value.procs[idx] = val;
-  // 输入即存（失焦/回车时触发 @change），避免退出页面丢失
-  await saveAutoClose();
-}
-
 async function onMsiControllerShieldToggle(enabled: boolean, accepted: () => void): Promise<void> {
-  if (msiShieldBusy.value) return;
+  if (msiShieldBusy.value || !settingsActive.value || !isUiVisible() || !msiShieldSnapshotCurrent.value) return;
+  const permit = msiShieldViewPower;
+  if (!permit?.current()) { reconcileMsiShieldPower(); return; }
   const epoch = settingsFeedbackEpoch;
+  const current = () => permit.current() && settingsActive.value && isUiVisible() && epoch === settingsFeedbackEpoch;
+  msiShieldFlightCurrent = current;
   msiShieldBusy.value = true;
-  msiShieldSnapshotCurrent.value = false;
-  msiShieldStatus.value = '';
+  retireMsiShieldPresentation();
   errMsg.value = '';
   try {
-    const next = await msiControllerShieldSet(enabled);
+    const next = await msiControllerShieldSet(enabled, permit.wire.powerPublicationRevision);
+    if (!current()) return;
     if (next.ok !== true) {
       console.warn('[msi-controller-shield] set failed', next.reason);
       // A rejected write can still read back the currently stored request.
@@ -995,12 +1054,14 @@ async function onMsiControllerShieldToggle(enabled: boolean, accepted: () => voi
       ? ''
       : '开关未更新，请重新进入设置';
     if (next.enabled !== enabled) msiShieldSnapshotCurrent.value = false;
-    else if (epoch === settingsFeedbackEpoch) accepted();
+    else { msiShieldViewPower = permit; accepted(); }
   } catch (e) {
-    msiShieldStatus.value = '设置失败，请重新进入设置';
-    console.warn('[msi-controller-shield] set failed', e);
+    if (current()) {
+      msiShieldStatus.value = '设置失败，请重新进入设置';
+      console.warn('[msi-controller-shield] set failed', e);
+    }
   } finally {
-    msiShieldBusy.value = false;
+    finishMsiShieldFlight();
   }
 }
 
@@ -1323,6 +1384,8 @@ onMounted(async () => {
     void reconcileDynamicSetting();
     if ((backgroundNeedsReconcile || backgroundSelectionReadPending) && !bgBusy.value) void loadBackgroundState();
   };
+  stopMsiShieldPower = onSharedPowerLifecycle(reconcileMsiShieldPower,
+    { observePublicationRevision: true, observeNotificationSequence: true, observeSuspendSerial: true });
   stopBackgroundPower = onSharedPowerLifecycle(reconcileBackground, { observeNotificationSequence: true, observeSuspendSerial: true,
     onReadyRecheck: reconcileBackground });
   void invoke<boolean>('app.maintenanceAvailable').then(value => { maintenanceAvailable.value = value === true; }).catch(() => {});
@@ -1357,12 +1420,13 @@ onActivated(() => {
   inputCaptureFiles ??= observeInputDiagnosticsUi();
   void loadBackgroundState();
 });
-onDeactivated(() => { settingsActive.value = false; ++backgroundReadRevision; stopInputCaptureFiles(); });
+onDeactivated(() => { settingsActive.value = false; ++backgroundReadRevision; retireMsiShieldPresentation(); stopInputCaptureFiles(); });
 onBeforeUnmount(() => {
   settingsActive.value = false;
   ++settingsFeedbackEpoch;
   ++backgroundReadRevision;
   stopBackgroundPower?.();
+  stopMsiShieldPower?.();
   stopInputCaptureFiles();
   cancelBackgroundTuning();
   window.removeEventListener('dynamic-background:progress', onDynamicProgress);
@@ -1416,8 +1480,8 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
  <UndervoltCard v-if="active" />
     <section v-if="msiControllerShield.supported" class="card msi-controller-shield-card" aria-label="微星专属修复">
       <h3 class="card-title">微星专属修复</h3>
-      <Toggle :model-value="msiControllerShield.enabled" label="微星前端屏蔽" color="accent" :disabled="msiShieldBusy" data-msi-controller-shield-toggle :commit="onMsiControllerShieldToggle" />
-      <p class="muted body" role="status">微星屏蔽 {{ msiControllerShield.enabled ? '开启' : '关闭' }} · {{ msiShieldExecutionStatus }}</p>
+      <Toggle :model-value="msiControllerShield.enabled" label="微星前端屏蔽" color="accent" :disabled="msiShieldBusy || !msiShieldSnapshotCurrent" data-msi-controller-shield-toggle :commit="onMsiControllerShieldToggle" />
+      <p class="muted body" role="status">微星屏蔽 {{ !msiShieldSnapshotCurrent ? '待确认' : msiControllerShield.enabled ? '开启' : '关闭' }} · {{ msiShieldExecutionStatus }}</p>
       <p class="muted body">专用键接管 {{ msiShieldShortcutStatus }} · 基础服务 {{ msiShieldServiceStatus }} · 重启 无需</p>
       <p class="muted body">按键效果 待验证<span v-if="msiShieldExecutionStatus === '总体 OK（屏蔽已关闭）'"> · 前端未运行时可手动启动</span></p>
       <p v-if="msiShieldStatus" class="muted body" role="status">{{ msiShieldStatus }}</p>

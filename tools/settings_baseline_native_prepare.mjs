@@ -138,7 +138,7 @@ if(sectionCacheOnly){
  // This read-cache leaf does not compile the unrelated Decky cleanup bridge.
  ioBodies.pop();
  const helperAnchor='struct YmSettingsSectionReadCache {',sectionAnchor='static json ymSettingsSection(const char* section) {';
- let helper='',section,origin;
+ let helper='',section,startup='',origin;
  if(candidateAt>=0){
   const absolutePath=fs.realpathSync(path.resolve(process.argv[candidateAt+1]));
   if(!fs.statSync(absolutePath).isFile()||fs.statSync(absolutePath).size>64*1024)throw Error('section-cache candidate must be a fragment file at most 64 KiB');
@@ -148,7 +148,8 @@ if(sectionCacheOnly){
   helper=text.slice(0,at);section=text.slice(at);origin='candidate';
   candidateIdentity={path:absolutePath,absolutePath,sha256:hash(bytes),bytes:bytes.length,kind:'section-cache-candidate',scope:'section-cache'};
  }else{
-  section=slice(sectionAnchor,'static ymcc::fxsound::Service g_fxSoundRecovery;');
+  section=extractMainMember(main,'ymSettingsSection').code;
+  if(main.includes('static json ymSettingsSummonStartupSection('))startup=extractMainMember(main,'ymSettingsSummonStartupSection').code;
   if(main.includes(helperAnchor)){helper=slice(helperAnchor,sectionAnchor);origin='shared-helper';}
   else origin='shared-legacy';
  }
@@ -164,9 +165,11 @@ if(sectionCacheOnly){
   ioBodies[3]=ioBodies[3].replace(parserCall,'sectionCacheParseDocument(');
   parserConsumer=ioBodies[3];ioBodies.push(section);
  }
+ const startupFragment=startup?'\n#define YMCC_SETTINGS_SUMMON_STARTUP_CASE 1\n'+startup:'';
+ if(startupFragment)ioBodies.push(startupFragment);
  // The wrapper is test instrumentation, not another production source segment.
- compiledSectionFragments=wrapper+parserConsumer+'\n'+section;
- sectionCacheSegments={origin,productionSegments:helper?2:1,testOnlyParserWrappers:1,consumerNamespace:'settingsIoFixture',actualProductionSection:true,memorySectionStubExcluded:true,helperSha256:helper?hash(helper):null,sectionSha256:hash(section),instrumentedParserConsumerSha256:hash(parserConsumer),compiledFragmentPath,compiledFragmentsSha256:hash(compiledSectionFragments),candidate:candidateIdentity||null,parser:'test-only counter delegates to native/settings_baseline.h parseDocument'};
+ compiledSectionFragments=wrapper+parserConsumer+'\n'+section+startupFragment;
+ sectionCacheSegments={origin,productionSegments:(helper?2:1)+(startup?1:0),testOnlyParserWrappers:1,consumerNamespace:'settingsIoFixture',actualProductionSection:true,memorySectionStubExcluded:true,helperSha256:helper?hash(helper):null,sectionSha256:hash(section),startupSha256:startup?hash(startup):null,instrumentedParserConsumerSha256:hash(parserConsumer),compiledFragmentPath,compiledFragmentsSha256:hash(compiledSectionFragments),candidate:candidateIdentity||null,parser:'test-only counter delegates to native/settings_baseline.h parseDocument'};
  // Declaration precedes both the legacy reader and the new helper. All original
  // guard/raw/writer bodies remain actual shared consumers in this namespace.
  ioBodies[0]=wrapper+ioBodies[0];
@@ -189,7 +192,7 @@ const displayBody=sectionCacheOnly?'':slice('static void reg_display() {','stati
 const displayRegistration=!displayBody.includes('ipc_on_queued_power(')?displayBody:
   'namespace displayQueueFixture { using IpcFn=std::function<json(const json&)>;\n'+policyScope+'\n'+
   slice('using QueuedPowerRequest =','static void ipc_on(const')+
-  slice('static void ipc_on_queued_power(','using ManualSteamIpcFn=')+displayBody+'\n}\nusing displayQueueFixture::reg_display;\n';
+  extractMainMember(main,'ipc_on_queued_power').code+'\n'+displayBody+'\n}\nusing displayQueueFixture::reg_display;\n';
 const displayOwnerCheck=!sectionCacheOnly&&displayRegistration.includes('mouseModeBootOwnerCheck(')?extractMainMember(main,'mouseModeBootOwnerCheck').code:'';
 const displayRemember=sectionCacheOnly||!main.includes('static bool nativeRememberDisplayPreference(')?'':
  slice('static bool nativeRememberDisplayPreference(','static const GUID YM_GUID_YEMAN_SCHEME');
@@ -213,7 +216,7 @@ const serialConfigReaders=serialConfigOnly?[
 if(serialConfigOnly)ioBodies.push(...serialConfigReaders.map(item=>item.code));
 let serialConfigObservation=null;
 if(serialConfigOnly){
- const entry='bool sgWriteFileAtomicFlags(const std::wstring& path, const std::string& content, bool durable,\n    const std::function<void()>& prepare = nullptr,\n    const std::function<bool()>& current = {}, BY_HANDLE_FILE_INFORMATION* installed = nullptr) {';
+ const entry='bool sgWriteFileAtomicFlags(const std::wstring& path, const std::string& content, bool durable,\n    const std::function<void()>& prepare = nullptr,\n    const std::function<bool()>& current = {}, BY_HANDLE_FILE_INFORMATION* installed = nullptr,\n    const std::function<void()>& validateDestination = {}, bool replaceExisting = true) {';
  // Notification/support fragments may precede the writer. Its unique actual
  // definition, rather than the fragment order, owns this observation.
  const writers=ioBodies.map((code,index)=>({index,count:code.split(entry).length-1})).filter(item=>item.count);

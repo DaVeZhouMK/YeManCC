@@ -21,10 +21,25 @@ namespace inv=ymcc::sensors::inventory;
 struct InputCaptureSensorMeta {std::string gyroDeviceId,accelDeviceId,gyroFamily,accelFamily;bool gyroPresent=false,accelPresent=false;};
 struct Sink {std::atomic<UINT64> activeBindingGeneration{73};unsigned samples=0;};
 static std::shared_ptr<Sink> g_inputCaptureSink;
-static inv::ObservationStore<json> g_windowsSensorInventory;
 static ymcc::sensors::ThreadMailbox g_sensorThreadMailbox;
 static InputCaptureSensorMeta fixtureMeta;
 static UINT64 fixtureTick=1000,fixturePower=7;
+static UINT64 fixtureInventoryRevocation=1;
+static bool fixtureInventoryAdmitted=true;
+namespace ymcc::sleeppower {
+struct SharedPowerV1 {uint64_t generation=0;};
+struct RevocationMirrors {struct Registration {
+    uint64_t captured=0;
+    explicit operator bool()const{return captured!=0;}
+    bool cancelled()const{return captured!=fixtureInventoryRevocation;}
+};};
+}
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& power){power.generation=fixturePower;return fixturePower&&fixtureInventoryAdmitted;}
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& power){return fixtureInventoryAdmitted&&fixturePower==power.generation;}
+static ymcc::sleeppower::RevocationMirrors::Registration observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& power){return {sharedPowerLifecycleCurrent(power)?fixtureInventoryRevocation:0};}
+// @@INVENTORY_TYPES@@
+static const struct {std::string deviceClass="fixture-model";} g_machineIdentity;
+static std::shared_ptr<const WindowsInventoryPermit> inventoryPermit;
 static std::vector<json> fixtureEvents;
 static unsigned fixtureQueries=0,fixtureLogFailures=0;
 static std::function<inv::Listing(inv::Kind,ULONGLONG,const std::function<bool()>&)> fixtureEnumerate;
@@ -37,7 +52,12 @@ static inv::Listing inputCaptureEnumerateWindowsInventory(inv::Kind kind,ULONGLO
 // @@PROVIDER_FUNCTION@@
 // @@JSON_FUNCTION@@
 // @@OBSERVE_FUNCTION@@
+// @@SCHEDULE_FUNCTION@@
+// @@CACHED_STATUS@@
 static void inputCaptureRunWindowsSourceProbe(bool = false) {}
+namespace ymcc::sensors::sensorapi_inventory { struct Census { static void cancel(){} }; }
+static void inputCaptureRequestSensorApiInventory(const inv::Ticket&){}
+static void inputCaptureRunWindowsSelection(){}
 static void actorTail(inv::Schedule& inventorySchedule,bool shutdown=false){
 // @@ACTOR_TAIL@@
 }
@@ -50,6 +70,19 @@ static void reset(){g_windowsSensorInventory.clear();g_sensorThreadMailbox.close
 static inv::Ticket ticket(){return{ymcc::windows_motion::retain(g_inputCaptureSink,g_inputCaptureSink->activeBindingGeneration.load()),fixturePower};}
 static json last(){return fixtureEvents.empty()?json::object():fixtureEvents.back()["body"];}
 int main(int argc,char**argv){try{
+ {reset();inv::Schedule schedule;actorTail(schedule);const auto baseline=inputCaptureWindowsSensorStatus();
+  check(baseline["metadataContextCurrent"]==true,"completed inventory context is live");
+  const auto count=fixtureQueries;
+  ++fixtureInventoryRevocation;fixtureInventoryAdmitted=false;actorTail(schedule);
+  const auto held=inputCaptureWindowsSensorStatus();
+  check(count==2&&fixtureQueries==count&&held["metadataContextCurrent"]==false&&held["candidateGroupsFromCurrentContext"].is_null()&&held["lastObservation"]==baseline["lastObservation"],"withdrawal retires live inventory without starting another query");
+  fixtureInventoryAdmitted=true;
+  check(inputCaptureWindowsSensorStatus()["metadataContextCurrent"]==false,"same-generation Ready cannot requalify old metadata");
+  actorTail(schedule);actorTail(schedule);
+  check(fixtureQueries==count+2&&inputCaptureWindowsSensorStatus()["metadataContextCurrent"]==true,"new Ready performs one census for the same binding");}
+ reset();fixtureEnumerate=[](auto,auto,const auto&){++fixtureInventoryRevocation;return listing({device(g1)});};
+ inputCaptureObserveWindowsInventory(ticket());
+ check(fixtureQueries==1&&last()["status"]=="source-retired","same-generation revocation during enumeration prevents second kind");
  reset();const auto initial=fixtureMeta;const auto selected=g_inputCaptureSink;inputCaptureObserveWindowsInventory(ticket());auto data=last();
  check(fixtureQueries==2&&data["status"]=="complete","default success observes both metadata kinds separately");
  check(data["kinds"][0]["enumerated"]==2&&data["kinds"][1]["enumerated"]==2,"two pairs are counted without opening them");

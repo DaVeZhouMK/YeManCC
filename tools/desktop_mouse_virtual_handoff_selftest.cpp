@@ -2,6 +2,7 @@
 #include "desktop_mouse_fse_recovery.h"
 #include "sleep_power_state.h"
 #include "virtual_output_status.h"
+#include <cfg.h>
 #include <algorithm>
 #include <bit>
 #include <deque>
@@ -10,13 +11,18 @@
 
 using namespace ymcc::mousePolicy;
 using json=Json;
+static constexpr unsigned CR_REMOVE_VETOED=0x17; // cfgmgr32.h; this fixture supplies its own Win32 types
 static VirtualTakeover g_desktopMouseTakeover;
 struct FakeConfig { bool virtualTargetEnabled=true; } g_realStickTest;
 static std::string fixturePersona="xbox";
 static std::string inputHostConfiguredPersona(){return fixturePersona;}
 static bool inputHostExitFenceRaised(){return false;}
 static std::atomic<bool> g_exitRequested{false},g_inputHostLifecycleWorkRequested{false};
-static void appendNativeLifecycleLog(const char*,const json&){}
+static unsigned summonConfigHandoffs=0;
+static void appendNativeLifecycleLog(const char* event,const json& fields){
+    if(std::string_view(event)=="desktop-mouse-summon-recovery" && fields.value("stage",std::string{})=="config-handoff")
+        ++summonConfigHandoffs;
+}
 static bool inputHostSleepRepairWork(const std::string& reason)noexcept{return reason=="sleep-repair";}
 struct InputHostLifecycleWork {
     std::string reason;
@@ -69,6 +75,7 @@ struct NativeDesktopMouseRequest {
     static constexpr int kFresh=1,kOutputClaimed=2;
     static constexpr unsigned kSourceDisconnected=1,kLeaseReturned=2,kColdTimeout=4;
     static constexpr unsigned kColdSourceDisconnected=8;
+    static constexpr unsigned kSummonReturnHandoff=16;
     static constexpr std::uint64_t kStartupTimeoutMs=12000;
     std::wstring route,reader;
     std::uint64_t power=0,suspend=0,boundary=0,focus=0,started=0;
@@ -141,6 +148,12 @@ struct MsiNativeForegroundLease {
     std::uint64_t power=2,suspendSerial=0,refreshAttemptEdge=0,edge=0;
     std::vector<std::string> pendingGameSources,deferredVirtualWork;
     std::string retiredNativeWriterAttempt;
+    std::wstring summonMouseRoute;
+    bool summonRefreshUncertain=false;
+    bool helperExitQuerySucceeded=false,helperXusbTarget=false;
+    unsigned helperExitCode=259;
+    std::string helperGameTarget;
+    json helperDiagnostic;
     HidHideVisibilitySnapshot before,diagnosticReturnConfiguration;
     std::optional<TestVisibilityJournal> nativeVisibilitySession;
     void* cycleProcess=nullptr;
@@ -440,11 +453,22 @@ static bool msiNativeForegroundDurableReturn(const HidHideVisibilitySnapshot& re
     if(returned.hidden!=std::vector<std::wstring>{L"FOREIGN"})return false;
     ++configurationSettlements;return true;
 }
-static void msiNativeForegroundClearLeaseLocked(){g_msiNativeForegroundLease={};}
+static bool refuseSummonClear=false;
+static void nativeDesktopMouseReofferAfterReturn(const NativeDesktopMouseRequest*) noexcept;
+static void msiNativeForegroundClearLeaseLocked(){
+    if(refuseSummonClear)return;
+    const bool reoffer=!g_msiNativeForegroundLease.summonMouseRoute.empty();
+    g_msiNativeForegroundLease={};
+    if(reoffer)nativeDesktopMouseReofferAfterReturn(nullptr);
+}
 static bool msiNativeForegroundGpdVirtualIntentCurrentLocked(){return false;}
 static bool msiNativeForegroundGpdTerminalGameWriterReturnedLocked(){return false;}
 static bool inputHostRuntimeRecoveryNativeWriterMayReturnLocked(const std::string&){return false;}
 static bool returnFixtureVirtualPriority=false;
+static bool summonUiOwns=false,summonOtherBorrow=false,summonHistorySettled=true;
+[[maybe_unused]] static bool msiNativeForegroundUiEligible(){return summonUiOwns;}
+[[maybe_unused]] static bool msiForegroundIsolationBorrowBusy(){return summonOtherBorrow;}
+[[maybe_unused]] static bool inputHostTargetReturnHistorySettledLocked(){return summonHistorySettled;}
 static bool deferReconnectAtDispatch=false;
 static bool msiNativeForegroundVirtualWorkHasPriority(){
     if(std::exchange(deferReconnectAtDispatch,false))denyNextReturnHardwareCheck=true;
@@ -455,6 +479,137 @@ static std::atomic<bool> g_msiNativeForegroundWorkPowerDeferred{false};
 
 static int checks=0;
 static void need(bool value,const char* label){if(!value)throw std::runtime_error(label);++checks;}
+static void testSummonVetoReceiptQualification(){
+    // Whitelisted post-Disable shape from Win5 124337 (not a physical input receipt).
+    MsiNativeForegroundLease valid;
+    valid.cycleIssued=true;valid.cycleAccepted=false;valid.retiredNativeWriterAttempt="fixture-retired-writer";
+    valid.helperExitQuerySucceeded=true;valid.helperExitCode=6;valid.helperGameTarget="fixture-HID";
+    valid.helperDiagnostic={{"state","record-accepted"},{"reportedFacts",{
+        {"Kind","ymcc.gameRefresh.failure"},{"Schema",1},{"Result",6},{"Stage","disable"},
+        {"Xusb",false},{"CurrentLocateResult",0},{"SameNode",true},{"DisableCallEntered",true},
+        {"DisableResult",CR_REMOVE_VETOED},{"EnableCallEntered",false},{"EnableResult",nullptr},
+        {"CompensationAttempted",false},{"CompensationChecked",false},
+        {"DisableFailureStatus",{{"State","observed"},{"SameNode",true},{"PostSameNode",true},
+            {"LocateResult",0},{"StatusResult",0},{"PostLocateResult",0},{"Status",25174026},{"Problem",0}}}}}};
+    need(!g_msiNativeForegroundCyclePending&&msiNativeForegroundSummonTerminalVeto(valid)&&!valid.cycleAccepted,
+        "field-shaped HID veto qualifies only the terminal proof, not refresh success");
+    auto reject=[&](auto change,const char* label){auto candidate=valid;change(candidate);
+        need(!msiNativeForegroundSummonTerminalVeto(candidate),label);};
+    reject([](auto& s){s.cycleAccepted=true;},"accepted refresh cannot also be classified as a terminal veto");
+    reject([](auto& s){s.cycleProcess=&s;},"stale diagnostics cannot hide a retained process handle");
+    reject([](auto& s){s.nativeRefreshWriter=&s;},"stale diagnostics cannot hide an unretired writer");
+    reject([](auto& s){s.helperExitQuerySucceeded=false;},"exit query failure cannot use the cached exit code");
+    reject([](auto& s){s.helperXusbTarget=true;},"HID veto cannot grant a XUSB return shortcut");
+    reject([](auto& s){s.helperDiagnostic["reportedFacts"]["EnableResult"]=0;},"a non-null Enable result contradicts the no-enable proof");
+    reject([](auto& s){s.helperDiagnostic["reportedFacts"]["CompensationAttempted"]=true;},"later compensation cannot be treated as untouched device state");
+    for(const json& status : {json(25174026u & ~static_cast<unsigned>(DN_STARTED)),
+                            json(25174026u | static_cast<unsigned>(DN_HAS_PROBLEM)),
+                            json(true),json(0x100000000ULL|25174026u),json(-1)}){
+        reject([&](auto& s){s.helperDiagnostic["reportedFacts"]["DisableFailureStatus"]["Status"]=status;},
+               "no started/problem-free uint32 status, no terminal veto shortcut");
+    }
+    reject([](auto& s){s.helperDiagnostic["reportedFacts"]["DisableFailureStatus"]["Problem"]=22;},
+        "started flag does not override explicit problem code");
+    reject([](auto& s){s.helperDiagnostic["reportedFacts"]["DisableFailureStatus"]["StatusResult"]=13;},
+        "started value alone does not override failing status query");
+}
+static void testSummonReturnHandoff(){
+    using R=NativeDesktopMouseRequest;
+    const auto originalPersona=fixturePersona;
+    const auto originalVirtual=g_realStickTest.virtualTargetEnabled;
+    const auto originalQueue=queued,originalWakes=desktopProofWakes;
+    const auto originalTick=testTick;
+    const auto originalConfig=observedConfig;
+    const bool originalCurrent=ownerCurrent,originalSnapshot=snapshotOk;
+    const auto originalActions=lateActions;
+    enum Case {Pending,TimedOut,OriginalHelper,DeadlineQueued,FailurePublishing,Live,MissingReceipt,EnableFailed,
+        StaleNode,PriorDebt,DifferentPad,Virtual,StillOpen,Borrow,History,RefusedClear,Suspend,OtherProfile,
+        NoRequest,NoDurableWriter,NotOwner};
+    for(auto scenario:{Pending,TimedOut,OriginalHelper,DeadlineQueued,FailurePublishing,Live,MissingReceipt,EnableFailed,
+                       StaleNode,PriorDebt,DifferentPad,Virtual,StillOpen,Borrow,History,RefusedClear,Suspend,OtherProfile,
+                       NoRequest,NoDurableWriter,NotOwner}){
+        const bool alreadyFailed=scenario==TimedOut||scenario==FailurePublishing;
+        const bool deadlineReached=alreadyFailed||scenario==DeadlineQueued;
+        auto request=std::make_shared<R>();
+        request->mode=2;request->power=2;request->started=100;
+        request->route=scenario==DifferentPad?L"other route":L"same route";
+        testTick=request->started+(deadlineReached?R::kStartupTimeoutMs:1);
+        ownerCurrent=!deadlineReached;
+        request->input=alreadyFailed?-1:0;
+        request->reconnect=scenario==TimedOut?R::kColdTimeout:0;
+        g_nativeDesktopMouseRequest=scenario==NoRequest?std::shared_ptr<const R>{}:request;
+        fixturePersona=scenario==Virtual?"xbox":"disabled";
+        g_realStickTest.virtualTargetEnabled=scenario==Virtual;
+        g_msiNativeForegroundCyclePending=scenario==Live||scenario==OriginalHelper;
+        summonUiOwns=scenario==StillOpen;summonOtherBorrow=scenario==Borrow;summonHistorySettled=scenario!=History;
+        refuseSummonClear=scenario==RefusedClear;
+        auto& lease=g_msiNativeForegroundLease;lease={};
+        lease.profile=scenario==OtherProfile?ymcc::nativeForeground::Profile::Rog:ymcc::nativeForeground::Profile::Gpd;
+        lease.summonMouseRoute=L"same route";lease.active=true;lease.configurationReturned=scenario!=OriginalHelper;
+        lease.restorePending=lease.configurationReturned;lease.cycleIssued=true;lease.cycleForRestore=scenario!=OriginalHelper;
+        lease.refreshPlanForRestore=lease.cycleForRestore;lease.refreshFailed=lease.cycleForRestore;lease.cycleAccepted=false;
+        lease.refreshPlanAttemptEdge=lease.refreshAttemptEdge=g_msiNativeForegroundEdge.load();
+        lease.suspendSerial=scenario==Suspend?1:0;
+        if(scenario==Suspend)g_msiNativeForegroundPowerHold=true;
+        lease.summonRefreshUncertain=scenario==PriorDebt;
+        lease.helperGameTarget="HID";
+        if(scenario==NotOwner)lease.desktopMouse=request;
+        const auto queueCount=queued,wakeCount=desktopProofWakes,handoffCount=summonConfigHandoffs;
+        if(scenario==OriginalHelper){
+            observedConfig.hidden={L"FOREIGN",L"HID"};observedConfig.valid=true;
+            lease.owned={L"HID"};
+            snapshotOk=false;
+            need(!applyPhysicalReturn("filter readback unavailable")&&!lease.configurationReturned&&
+                 request->reconnect==0&&summonConfigHandoffs==handoffCount,"unknown configuration does not authorize handoff");
+            snapshotOk=true;
+            const auto settled=configurationSettlements,inventory=leafPlanReads;
+            need(!applyPhysicalReturn("overlay hides, original helper still live")&&lease.configurationReturned&&
+                 observedConfig.hidden==std::vector<std::wstring>{L"FOREIGN"}&&configurationSettlements==settled+1&&
+                 leafPlanReads==inventory&&queued==queueCount&&request->reconnect==0,
+                 "overlay close returns only its filter entries and waits for the exact original helper");
+            g_msiNativeForegroundCyclePending=false; // simulated terminal callback of the original (not inverse) helper
+        }
+        lease.retiredNativeWriterAttempt=scenario==NoDurableWriter?"":"old-owned-writer-35";
+        lease.helperExitCode=6;lease.helperExitQuerySucceeded=true;
+        if(scenario!=MissingReceipt)lease.helperDiagnostic={{"state","record-accepted"},{"reportedFacts",{
+            {"Kind","ymcc.gameRefresh.failure"},{"Schema",1},{"Result",6},{"Stage",scenario==EnableFailed?"enable":"disable"},
+            {"Xusb",false},{"CurrentLocateResult",0},{"SameNode",true},{"DisableCallEntered",true},
+            {"DisableResult",scenario==EnableFailed?0:CR_REMOVE_VETOED},{"EnableCallEntered",scenario==EnableFailed},
+            {"EnableResult",nullptr},{"CompensationAttempted",false},{"CompensationChecked",false},
+            {"DisableFailureStatus",{{"State","observed"},{"SameNode",true},{"PostSameNode",scenario!=StaleNode},
+                {"LocateResult",0},{"StatusResult",0},{"PostLocateResult",0},{"Status",25174026},{"Problem",0}}}}}};
+        const auto reads=configReads,plans=leafPlanReads;
+        const bool result=applyPhysicalReturn("summon terminal result");
+        if(scenario==Pending||deadlineReached||scenario==OriginalHelper){
+            need(result&&!lease.active&&summonConfigHandoffs==handoffCount+1,
+                "returned overlay with an exact terminal veto cannot strand the successor mouse");
+            need(queued==queueCount+(!deadlineReached?1:0)&&desktopProofWakes==wakeCount+(scenario==TimedOut?1:0)&&
+                request->input==(alreadyFailed?-1:0)&&request->started==100&&!request->visibilityStarted&&!g_nativeDesktopMouseRefreshed.load(),
+                "pending successor keeps its deadline; finalized timeout wakes policy, neither claims output");
+            const auto flags=request->reconnect.load();
+            need(flags==(R::kLeaseReturned|R::kSummonReturnHandoff|(scenario==TimedOut?R::kColdTimeout:0)),
+                "publish exact overlay return without manufacturing cold timeout evidence");
+            need(applyPhysicalReturn("redundant wake")&&queued==queueCount+(!deadlineReached?1:0)&&
+                desktopProofWakes==wakeCount+(scenario==TimedOut?1:0),"retired overlay cannot repeat the handoff");
+            if(scenario==Pending||scenario==DeadlineQueued){
+                testTick=request->started+R::kStartupTimeoutMs;
+                nativeDesktopMouseFail();
+                need(request->input==-1&&request->reconnect==(R::kLeaseReturned|R::kSummonReturnHandoff|R::kColdTimeout)&&
+                     desktopProofWakes==wakeCount+1,"actual failure publication preserves returned lease evidence and wakes policy");
+            }
+        }else if(scenario!=Suspend&&scenario!=NotOwner){
+            need(!result&&lease.active&&queued==queueCount&&summonConfigHandoffs==handoffCount&&
+                !(request->reconnect.load()&R::kSummonReturnHandoff),"unqualified overlay return has no shortcut");
+        }else need(summonConfigHandoffs==handoffCount&&!(request->reconnect.load()&R::kSummonReturnHandoff),
+            "ordinary config-only cleanup does not grant a summon recovery");
+        need(configReads==reads&&leafPlanReads==plans,"handoff uses cached route and receipts; does not repeat configuration or inventory");
+        g_msiNativeForegroundPowerHold=false;
+    }
+    g_msiNativeForegroundLease={};g_nativeDesktopMouseRequest={};g_msiNativeForegroundCyclePending=false;
+    fixturePersona=originalPersona;g_realStickTest.virtualTargetEnabled=originalVirtual;
+    queued=originalQueue;desktopProofWakes=originalWakes;testTick=originalTick;
+    ownerCurrent=originalCurrent;observedConfig=originalConfig;snapshotOk=originalSnapshot;lateActions=originalActions;
+}
 static void testNativeStopReturnsWithPendingUp(){
     for(bool keepFailure:{true,false})for(bool rejectedUp:{true,false}){
         const auto before=observedReturns.load();
@@ -744,11 +899,12 @@ static void testDesktopStartAfterStaleReturnedBinding(){
     const auto read=[](DWORD mask,bool discovery=false,unsigned topology=3){
         ++testTick;nativeDesktopMouseObserveXinput({{testTick,testTick,testTick,2,topology,true},mask,4,0,discovery},mask);
     };
-    for (unsigned scenario=0;scenario<5;++scenario){
+    for (unsigned scenario=0;scenario<9;++scenario){
         auto failed=std::make_shared<R>();
         failed->power=2;failed->mode=1;failed->route=L"selected";failed->input=-1;
-        failed->visibilityStarted=true;
-        failed->reconnect=(scenario==1?0u:R::kLeaseReturned) | (scenario==4?0u:R::kSourceDisconnected);
+        failed->visibilityStarted=scenario<5||scenario==7;
+        failed->reconnect=(scenario==1||scenario==8?0u:R::kLeaseReturned) |
+            (scenario>=5?(R::kSummonReturnHandoff|(scenario==6?0u:R::kColdTimeout)):scenario==4?0u:R::kSourceDisconnected);
         g_nativeDesktopMouseRequest=failed;g_nativeDesktopMouseRefreshed={};g_nativeDesktopMouseCandidate={};
         ownerCurrent=true;
         const DWORD mask=scenario==2?2:1;
@@ -764,12 +920,13 @@ static void testDesktopStartAfterStaleReturnedBinding(){
         need(desktopProofWakes==quiet&&queued==originalQueued,
             "obsolete and ordinary samples do not wake the restart worker or the return owner");
         read(mask,true);
-        need(desktopProofWakes==quiet+(scenario==0?1u:0u)&&queued==originalQueued,
+        const bool resumes=scenario==0||scenario==5;
+        need(desktopProofWakes==quiet+(resumes?1u:0u)&&queued==originalQueued,
             "only a verified returned same-route request wakes once on shared discovery");
-        if(scenario==0)need(testStartCandidate(failed,2)==candidate&&failed->input==-1&&!nativeDesktopMouseClaimOutput(),
+        if(resumes)need(testStartCandidate(failed,2)==candidate&&failed->input==-1&&!nativeDesktopMouseClaimOutput(),
             "the resumed worker sees the same fresh binding but still needs a new isolation request");
         read(mask,true);
-        need(desktopProofWakes==quiet+(scenario==0?1u:0u)&&queued==originalQueued,
+        need(desktopProofWakes==quiet+(resumes?1u:0u)&&queued==originalQueued,
             "repeated discovery adds no wake or return work after a restart notification");
     }
     g_nativeDesktopMouseRequest={};g_nativeDesktopMouseRefreshed={};g_nativeDesktopMouseCandidate={};
@@ -1140,6 +1297,53 @@ static void testFirstDesktopCandidateAfterEmptyStartup(){
         !g_nativeDesktopMouseRequest.load()&&!g_nativeDesktopMouseRefreshed.load(),
         "steady reads do not repeat the wake or bypass request and refresh proof");
     g_desktopMouseBackendSelected=false;read(1,1,0,false,3);g_mousePolicyMode=0;
+}
+static void testExpiredInitialDesktopCandidate(){
+    using R=NativeDesktopMouseRequest;
+    const auto originalWakes=desktopProofWakes,originalQueues=queued;
+    const auto originalTick=testTick;
+    enum Case { Initial, AlreadyRequested, MultiplePads, WrongPower, ObservationOnly, WithdrawnBackend };
+    for(auto scenario:{Initial,AlreadyRequested,MultiplePads,WrongPower,ObservationOnly,WithdrawnBackend}){
+        g_mousePolicyMode=1;g_desktopMouseBackendSelected=true;
+        g_nativeDesktopMouseCandidate={};g_nativeDesktopMouseRequest={};g_nativeDesktopMouseRefreshed={};
+        g_xinputSlotIdentityEpoch=4;g_xinputTopologyEpoch=3;
+        g_xinputSlotUnknownMask=g_xinputVirtualEndpointMask=0;g_xinputSlotReprobeMask=0;testBoundMask=1;
+        testTick=1000;
+        const DWORD physical=scenario==MultiplePads?3:1;
+        const auto read=[&](bool discovery,unsigned topology=3){
+            const auto at=++testTick;
+            nativeDesktopMouseObserveXinput({{at,at,at,2,topology,true},physical,4,0,discovery},1);
+        };
+        read(false);
+        const auto offered=g_nativeDesktopMouseCandidate.load();
+        need(offered&&offered->singlePad==(scenario!=MultiplePads),"first read publishes exact candidate and pad multiplicity");
+        testTick+=ymcc::kVirtualOutputSourceWindowMaxAgeMs+1;
+        const auto quiet=desktopProofWakes,bindingReads=sampleBindingReads;
+        if(scenario==ObservationOnly){
+            need(!nativeDesktopMouseCandidate(2),"non-start observation rejects an expired candidate without asking for recovery");
+        }else {
+            need(!testStartCandidate({},scenario==WrongPower?3:2),"initial start cannot spend an expired or wrong-power cache");
+            need(!testStartCandidate({},scenario==WrongPower?3:2),"repeated initial admission coalesces the same wait");
+        }
+        need(desktopProofWakes==quiet&&sampleBindingReads==bindingReads&&queued==originalQueues,
+            "parked initial start does no sampling, wake or isolation work on the policy caller");
+        if(scenario==AlreadyRequested)g_nativeDesktopMouseRequest=std::make_shared<R>();
+        if(scenario==WithdrawnBackend)g_desktopMouseBackendSelected=false;
+        read(true,2);
+        for(unsigned i=0;i<64;++i)read(false);
+        need(desktopProofWakes==quiet&&queued==originalQueues,
+            "obsolete and ordinary reads never deliver new initial-start wake work");
+        read(true);
+        const unsigned want=quiet+(scenario==Initial?1u:0u);
+        need(desktopProofWakes==want&&queued==originalQueues,
+            "only the still-unrequested initial start wakes once on shared discovery");
+        if(scenario==Initial)need(testStartCandidate({},2)==offered&&!g_nativeDesktopMouseRequest.load()&&
+            !nativeDesktopMouseClaimOutput(),"same binding may request isolation but cannot claim ordinary output");
+        for(unsigned i=0;i<8;++i)read(true);
+        need(desktopProofWakes==want&&queued==originalQueues,"unchanged discovery stays quiet after consuming the notification");
+    }
+    g_nativeDesktopMouseCandidate={};g_nativeDesktopMouseRequest={};g_nativeDesktopMouseRefreshed={};
+    g_desktopMouseBackendSelected=false;g_mousePolicyMode=0;desktopProofWakes=originalWakes;testTick=originalTick;
 }
 static void testReconnectProofFromSampler(){
     using R=NativeDesktopMouseRequest;
@@ -1857,6 +2061,64 @@ static bool until(auto test){
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(4);
     while(std::chrono::steady_clock::now()<deadline){if(test())return true;std::this_thread::sleep_for(std::chrono::milliseconds(2));}
     return false;
+}
+static void testInitialOfferReachesPolicyWorker(Mode mode){
+    using R=NativeDesktopMouseRequest;
+    const auto oldWakes=desktopProofWakes,oldQueues=queued;
+    const auto oldTick=testTick;
+    g_mousePolicyMode=mode==Mode::Auto?1:2;g_desktopMouseBackendSelected=true;
+    g_nativeDesktopMouseCandidate={};g_nativeDesktopMouseRequest={};g_nativeDesktopMouseRefreshed={};
+    g_xinputSlotIdentityEpoch=4;g_xinputTopologyEpoch=3;
+    g_xinputSlotUnknownMask=g_xinputVirtualEndpointMask=0;g_xinputSlotReprobeMask=0;testBoundMask=1;
+    testTick=1000;
+    std::mutex clock;
+    const auto read=[&](bool discovery){
+        std::lock_guard lock(clock);
+        const auto at=++testTick;
+        nativeDesktopMouseObserveXinput({{at,at,at,2,3,true},1,4,0,discovery},1);
+    };
+    read(false);
+    testTick+=ymcc::kVirtualOutputSourceWindowMaxAgeMs+1;
+    std::atomic<unsigned> submissions{0};
+    Runtime worker;
+    visibilityWakeWorker=&worker;
+    Deps deps;
+    deps.observe=[&]{
+        std::lock_guard lock(clock);
+        Context c;c.desktop=true;c.explorer=true;c.identityKnown=true;c.classificationKnown=true;
+        c.desktopOnly=true;c.exclusiveDesktop=true;c.exclusiveInput=1;c.window=10;c.pid=c.created=1;
+        c.desktopFocusEpoch=c.desktopBoundary=c.desktopSafety=c.desktopDeckToken=1;
+        if(!g_nativeDesktopMouseRequest.load())if(const auto offer=testStartCandidate({},2))c.exclusiveSource=offer->ticket;
+        return c;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        const bool admitted=on&&valid(); // valid may re-enter observe, which reads the fixture clock
+        std::lock_guard lock(clock);
+        if(admitted&&!g_nativeDesktopMouseRequest.load())if(const auto offer=testStartCandidate({},2)){
+            auto request=std::make_shared<R>();
+            request->mode=mode==Mode::Auto?1:2;request->route=offer->route;request->power=2;request->started=testTick;
+            nativeDesktopMouseSetRequest(std::move(request));++submissions;
+        }
+        // The fixture stops at request submission; no visibility or output port is faked as successful.
+        return Json{{"ok",true},{"on",false},{"stateKnown",false},{"controlAllowed",true},
+                    {"desktopInputPending",on},{"backend","ymcc"},{"provider","ymcc"}};
+    };
+    deps.desktopDeadline=[]{return std::chrono::steady_clock::time_point::max();};
+    worker.start(std::move(deps),mode);
+    const bool waiting=until([&]{return worker.state().value("desktopInputPending",false);});
+    for(int i=0;i<64;++i)read(false);
+    const bool quiet=desktopProofWakes==oldWakes+1 && submissions==0;
+    read(true);
+    const bool submitted=until([&]{return submissions.load()==1;});
+    for(int i=0;i<8;++i)read(true);
+    worker.stop();visibilityWakeWorker=nullptr;
+    const auto request=g_nativeDesktopMouseRequest.load();
+    need(waiting&&quiet&&submitted&&submissions==1&&desktopProofWakes==oldWakes+2&&queued==oldQueues+1,
+        "shared discovery delivers the parked start to the existing policy worker once without a second focus event");
+    need(request&&request->route==L"selected"&&request->input==0&&!request->visibilityStarted&&
+        !nativeDesktopMouseClaimOutput(),"policy turn only submits isolation; it still cannot output a pointer");
+    g_nativeDesktopMouseCandidate={};g_nativeDesktopMouseRequest={};g_nativeDesktopMouseRefreshed={};
+    g_desktopMouseBackendSelected=false;g_mousePolicyMode=0;desktopProofWakes=oldWakes;queued=oldQueues;testTick=oldTick;
 }
 static void testJoyLaunchVisibilityReturn(bool finishDuringApply){
     using R=NativeDesktopMouseRequest;
@@ -3657,7 +3919,8 @@ int main(){try{
     testEnabledModeLeaseContinuity();
     testExclusiveFeedReadback();
     testUnusedDesktopCandidateSampling();
-    testFirstDesktopCandidateAfterEmptyStartup();
+    testFirstDesktopCandidateAfterEmptyStartup();testExpiredInitialDesktopCandidate();
+    testInitialOfferReachesPolicyWorker(Mode::Auto);testInitialOfferReachesPolicyWorker(Mode::On);
     testJoySourceCompetition();
     testReconnectProofFromSampler();
     testColdTimeoutReconnect();
@@ -3667,7 +3930,7 @@ int main(){try{
     testMissingFirstExclusiveInput();
     testPostRefreshReconnect();
     testExactXusbRoot();
-    testRelease(false,false);testRelease(true,true);testRefreshReadback();testDesktopReturnPlanSettle();testDesktopReturnAfterLateReconnect();testDesktopCandidateFreshnessFollowsBinding();testDesktopStartAfterStaleReturnedBinding();testDesktopReturnTerminalRefresh();testMissingSourceRetry();testNonSteamFsePresentation();testRogLightCannotDisplaceOrdinary();testLightIntentAcrossFocus();testLightChoice();
+    testRelease(false,false);testRelease(true,true);testRefreshReadback();testDesktopReturnPlanSettle();testDesktopReturnAfterLateReconnect();testDesktopCandidateFreshnessFollowsBinding();testDesktopStartAfterStaleReturnedBinding();testDesktopReturnTerminalRefresh();testSummonVetoReceiptQualification();testSummonReturnHandoff();testMissingSourceRetry();testNonSteamFsePresentation();testRogLightCannotDisplaceOrdinary();testLightIntentAcrossFocus();testLightChoice();
     testClaimOutput();
     testLiveFilterReadback();
     testLiveDeviceStack();

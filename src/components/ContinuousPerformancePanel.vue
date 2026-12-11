@@ -5,6 +5,8 @@ import { captureKeyFeedbackAction, captureKeyFeedbackControlChange, captureKeyFe
 // 滑块先聚焦、按A再编辑；取消不误提交。UI最低1280×720/1280×800，具体执行读 bridge/performanceSchedule.ts。
 import GameProfileRemoveDialog from './GameProfileRemoveDialog.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { isNativeRuntime } from '@/bridge/ipc';
+import { captureSharedPowerPublicationPermit, onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
 import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import GameProfileModeBanner from '@/components/GameProfileModeBanner.vue';
@@ -12,10 +14,9 @@ import { computed, nextTick, onActivated, onMounted, onBeforeUnmount, onDeactiva
 import Slider from './Slider.vue';
 import {isNavigationFailure,useRouter} from 'vue-router';
 import {undervoltState as uv,undervoltLabel,undervoltAvailable,useUndervoltPresentation,toggleUndervolt} from '@/bridge/undervoltRuntime';
-import {ccdState as ccd,ccdAvailable,ccdOptions,refreshCcdRuntime,selectCcdMode,recordCcdVisibility} from '@/bridge/ccdRuntime';
+import {ccdState as ccd,ccdAvailable,ccdOptions,retryCurrentCcd as retryCcd,refreshCcdRuntime,selectCcdMode,recordCcdVisibility} from '@/bridge/ccdRuntime';
 const uvRouter=useRouter();
 const quickAction=ref<'uv'|'ccd'>('uv');
-const retryCcd = computed(() => !!ccd.receipt && ccd.receipt.mode === ccd.mode && ccd.receipt.applicationState !== 'applied');
 async function changeCcd(value: number | string, accepted: () => void) {
   const ticket = epoch;
   const current = () => alive && ticket === epoch && showCcd.value && !props.readonlyPreview;
@@ -85,7 +86,21 @@ const showUv=computed(()=>!props.summaryOnly&&!props.panelSource&&props.scope!==
 const showCcd=computed(()=>showUv.value && snapshot.value?.hybrid===false && ccdAvailable.value);
 const quickNotice=computed(()=>quickAction.value==='ccd'?(showCcd.value?ccd.notice:''):(showUv.value?uv.notice:''));
 useUndervoltPresentation(()=>showUv.value);
-onMounted(()=>{if(showUv.value)void refreshCcdRuntime();});
+let stopCcdReady: (() => void) | undefined;
+function startCcdPresentation() {
+  if (!showUv.value || stopCcdReady) return;
+  if (captureSharedPowerPublicationPermit()) void refreshCcdRuntime();
+  stopCcdReady = onSharedPowerLifecycle(() => {
+    const permit = captureSharedPowerPublicationPermit();
+    if (showUv.value && permit && (!ccd.capability || ccd.capability.reason === 'power-transition'))
+      void refreshCcdRuntime();
+  }, { observePublicationRevision: true });
+}
+function stopCcdPresentation() { stopCcdReady?.(); stopCcdReady = undefined; }
+onMounted(startCcdPresentation);
+onActivated(startCcdPresentation);
+onDeactivated(stopCcdPresentation);
+onBeforeUnmount(stopCcdPresentation);
 const nativeLayout = computed(() => !props.panelSource || props.panelSource.nativeLayout === true);
 const snapshot = ref<ContinuousPerformanceSnapshot | null>(null), draft = ref<ContinuousSideControls | null>(null);
 watch([showCcd, () => snapshot.value?.hybrid, () => ccd.capability], () => {
@@ -94,7 +109,7 @@ watch([showCcd, () => snapshot.value?.hybrid, () => ccd.capability], () => {
 const frames = ref<FrameRatePair | null>(null), frame = ref<FrameRateSetting | null>(null);
 watch(draft, value => { if (value && snapshot.value) props.panelSource?.preview?.(JSON.parse(JSON.stringify(value)), {...snapshot.value.identity}); }, {deep:true,flush:'sync'});
 const panelElement=ref<HTMLElement|null>(null);
-const removal = ref<{target:GameCustomProfileTarget;gameName:string;revision:string;feedbackOrigin:KeyFeedbackScope|null}|null>(null);
+const removal = ref<{target:GameCustomProfileTarget;gameName:string;revision:string;feedbackOrigin:KeyFeedbackScope|null;power:ReturnType<typeof captureSharedPowerPublicationPermit>}|null>(null);
 const removalError = ref(''), removalBusy = ref(false);
 let removalActive = true, removalPresentation = 0;
 const removalCurrent = (presentation: number) => alive && removalActive && presentation === removalPresentation;
@@ -109,14 +124,16 @@ async function requestRemoval(event: MouseEvent) {
   if (!removalActive || props.summaryOnly || props.readonlyPreview || saving.value || removal.value || removalBusy.value || snapshot.value?.identity.scope !== 'dedicated') return;
   const opener = event.currentTarget as HTMLElement;
   if (!isControlAvailable(opener) || !gamepadTargetInCurrentLayer(opener)) return;
+  const power = isNativeRuntime ? captureSharedPowerPublicationPermit() : null;
+  if (isNativeRuntime && !power) return;
   const presentation = ++removalPresentation;
-  const ownsRequest = () => removalCurrent(presentation) && !props.readonlyPreview && !!panelElement.value &&
+  const ownsRequest = () => power?.current() !== false && removalCurrent(presentation) && !props.readonlyPreview && !!panelElement.value &&
     isControlAvailable(panelElement.value) && gamepadTargetInCurrentLayer(opener);
   const identity = {...snapshot.value.identity}, gameName = snapshot.value.gameName || identity.exe;
   const feedbackOrigin = captureKeyFeedbackPopupActivation(event);
   removalBusy.value = true; note.value = '';
   try {
-    const config = await loadGameCustomConfig();
+    const config = await loadGameCustomConfig('read-only');
     const current = snapshot.value?.identity, entry = config.entries[identity.exe];
     if (!ownsRequest()) return;
     if (!current || current.scope !== 'dedicated' || current.exe !== identity.exe || current.pid !== identity.pid ||
@@ -124,7 +141,7 @@ async function requestRemoval(event: MouseEvent) {
         current.identityGeneration !== identity.identityGeneration || current.generation !== identity.generation || !entry)
       throw new Error('当前游戏已变化，请重新打开专属配置');
     removalError.value = '';
-    removal.value = {target:identity,gameName,revision:JSON.stringify([entry,config.rtss[identity.exe]]),feedbackOrigin};
+    removal.value = {target:identity,gameName,power,revision:JSON.stringify([entry,config.rtss[identity.exe]]),feedbackOrigin};
   } catch(error) { if(ownsRequest()) note.value = (error as Error).message; }
   finally { removalBusy.value = false; }
 }
@@ -137,17 +154,20 @@ async function confirmRemoval(accepted: () => boolean) {
   if(!removalActive || props.summaryOnly || props.readonlyPreview)return;
   const request=removal.value;if(!request || removalBusy.value)return;
   const presentation = removalPresentation;
+  if (isNativeRuntime && !request.power?.current()) { cancelRemoval(); return; }
   const release=tryAcquireQuickAction('performance-profile-remove');
   if(!release){removalError.value='已有其它快捷操作正在执行，请稍候';return;}
   removalBusy.value=true;removalError.value='';let deleted=false, returnFocus=false;
   try {
-    await removeGameCustomProfile(request.target,request.revision);
+    await removeGameCustomProfile(request.target, request.revision, request.power);
     deleted = true;
     if (removalCurrent(presentation) && removal.value === request) {
-      returnFocus = accepted();
+      returnFocus = request.power?.current() !== false && accepted();
       removal.value = null;
     }
-    await restorePerformanceScheduleIfConfigured();
+    if (request.power?.current() === false) throw new Error('电源状态已变化，等待唤醒调度');
+    await restorePerformanceScheduleIfConfigured(undefined, {ownsPowerRequest: request.power?.current});
+    if (request.power?.current() === false) throw new Error('电源状态已变化，等待唤醒调度');
     if(removalCurrent(presentation))note.value=`已删除 ${request.gameName} 专属预设，恢复公用设置`;
   } catch(error) {
     if(removalCurrent(presentation)){if(deleted)note.value=`专属预设已删除，恢复公用调度未完成：${(error as Error).message}`;else removalError.value=(error as Error).message;}

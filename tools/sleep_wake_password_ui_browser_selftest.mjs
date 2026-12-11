@@ -16,7 +16,8 @@ const {chromium}=createRequire(path.join(runtime,'_sleep-wake-password-selftest.
 const out=process.env.YMCC_WAKE_PASSWORD_BROWSER_OUT||path.resolve(root,'../../Build/Validation/sleep-wake-password-20261007/browser');
 fs.mkdirSync(out,{recursive:true});
 const cases=[],screenshots=[],errors=[],styles=[];
-const staticWakeOnly=process.argv.includes('--static-wake-only');
+const staticWakeIdentityOnly=process.argv.includes('--static-wake-identity-only');
+const staticWakeOnly=staticWakeIdentityOnly||process.argv.includes('--static-wake-only');
 const keyFeedbackOnly=process.argv.includes('--key-feedback-only');
 const fullHibernateRepairOnly=process.argv.includes('--full-hibernate-repair-only');
 const hibernateSizeScopeOnly=process.argv.includes('--hibernate-size-scope-only');
@@ -37,20 +38,26 @@ const timeoutConverter=bridgeSource.slice(bridgeSource.indexOf('function timeout
 assert(timeoutConverter.startsWith('function timeoutSecondsToMinutes('));
 const staticWakeBridge=bridgeSource.slice(bridgeSource.indexOf('export interface StaticWakeOperation'),bridgeSource.indexOf('export interface SleepPowerPlanOptimizationResult'));
 assert(staticWakeBridge.includes('checkedStaticWakeStatus'));
-const autoScanBridge=bridgeSource.slice(bridgeSource.indexOf('export async function getStaticWakeAutoScanEnabled'),bridgeSource.indexOf('export async function getSleepPowerPlanOptimizationEnabled'));
+const autoScanBridge=bridgeSource.slice(bridgeSource.indexOf('export async function getStaticWakeAutoScanEnabled'),bridgeSource.indexOf('async function readPlanPowerIndex('));
 assert(autoScanBridge.includes('staticWakeAutoScanEnabled'));
 const mocks={
   'feedback-power':`export const getSharedPowerLifecycle=()=>({phase:'ready',hardwareWritesAllowed:true,generation:3,suspendSerial:2,observedNotificationSequence:4});export const sharedPowerWriteScope=s=>[s.generation,s.suspendSerial,s.observedNotificationSequence];`,
   '@/bridge/sleepRecovery':`export const getAutomaticSleepRecovery=async()=>({ok:true,enabled:false,phase:'idle',generation:0,healthVerified:false});export const setAutomaticSleepRecovery=async()=>{throw Error('unexpected automatic preference write')};`,
   '@/bridge/yeman':`
     import {invoke} from '@/bridge/ipc';
-    import {getSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,sharedPowerWriteScope} from '@/bridge/powerLifecycleState';
+    import {captureSharedPowerPublicationPermit,getSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,sharedPowerWriteScope} from '@/bridge/powerLifecycleState';
     ${staticWakeBridge}
     ${autoScanBridge}
     ${timeoutConverter}
     async function readSettingsSection(){return {...window.__fixture.sleepSettings};}
     function getSettingsRecoveryState(){return {status:'ready',persisted:true};}
-    async function saveSettingsSection(section,patch){const f=window.__fixture;if(f.staticSaveFail)throw Error('fixture preference save failed');Object.assign(f.sleepSettings,patch);f.staticPreferenceWrites.push(patch.staticWakeAutoScanEnabled);}
+    async function saveSettingsSection(section,patch,generation,options,check,wire){
+      const f=window.__fixture;if(f.staticSaveFail)throw Error('fixture preference save failed');
+      check?.();Object.assign(f.sleepSettings,patch);
+      f.staticPreferenceWrites.push(patch.staticWakeAutoScanEnabled);
+      (f.sleepPreferenceWires??=[]).push({patch,wire});
+      if(f.holdSleepPreferenceAck){f.holdSleepPreferenceAck=false;await new Promise(resolve=>f.releaseSleepPreferenceAck=resolve);}
+    }
     export const PW={YEMAN:'1cb8b882-a900-4b9f-9bac-99d151e64441'};
     export async function sleepGuardGet(){window.__fixture.guardReads++;return {...window.__fixture.guard,wakePasswordEnabled:window.__fixture.preference};}
     export async function sleepGuardSet(on){window.__fixture.guardWrites.push({enabled:on});window.__fixture.guard.enabled=on;}
@@ -66,13 +73,13 @@ const mocks={
     export const reactivateCurrentScheme=async()=>{const f=window.__fixture;(f.buttonMutations??=[]).push('activate');if(f.activationFails)throw Error('fixture activation failed');if(f.timeoutAfterActivation!==undefined){f.dcSleepSeconds=f.timeoutAfterActivation;delete f.timeoutAfterActivation;}};
     export const captureSleepPowerWrite=()=>({powerAdmission:{expectedPowerGeneration:1,expectedPowerNotificationSequence:1}});
     export const assertPowerButtonPolicy=async()=>{};
+    export const assertPowerButtonBattery=async()=>{if(window.__fixture.buttonBatteryConfirmed===false)throw Error('fixture battery not confirmed');};
     export const readSleepTimeoutPolicyConflict=async()=>window.__fixture.timeoutPolicyConflict??null;
-    export const readHibernateState=async()=>{const f=window.__fixture;if(f.holdHibernateState){f.holdHibernateState=false;await new Promise(resolve=>f.releaseHibernateState=resolve);}return {enabledKnown:f.hibernateEnabled!==null,enabled:f.hibernateEnabled,supportedKnown:f.hibernateSupport!==null,supported:f.hibernateSupport!==false,fullS4Available:f.fullS4Available};},setHibernateSize=async()=>{window.__fixture.hibernateSizeWrites++;},readTotalMemoryGB=async()=>16;
+    export const readHibernateState=async()=>{const f=window.__fixture;if(f.holdHibernateState){f.holdHibernateState=false;await new Promise(resolve=>f.releaseHibernateState=resolve);}return {enabledKnown:f.hibernateEnabled!==null,enabled:f.hibernateEnabled,supportedKnown:f.hibernateSupport!==null,supported:f.hibernateSupport!==false,fullS4Available:f.fullS4Available,modernStandbySupported:f.modernStandbySupported,traditionalS3Supported:f.traditionalS3Supported};},setHibernateSize=async()=>{window.__fixture.hibernateSizeWrites++;},readTotalMemoryGB=async()=>16;
     export async function readHibernateSize(){const f=window.__fixture;const size=f.hibernateSize;f.hibernateSizeReads++;if(f.holdHibernateSize){f.holdHibernateSize=false;await new Promise(resolve=>f.releaseHibernateSize=resolve);}return size;}
     export async function setHibernate(enabled){const f=window.__fixture;f.hibernateWrites++;if(f.hibernateHold)await new Promise(resolve=>f.releaseHibernate=resolve);if(f.hibernateReject)throw Error('blocked in fixture');f.hibernateEnabled=enabled;f.fullS4Available=enabled;return {exitCode:0};}
     export const readSleepTimeouts=async()=>{const f=window.__fixture;f.timeoutReads=(f.timeoutReads||0)+1;return {acScreen:0,dcScreen:0,acSleep:timeoutSecondsToMinutes(f.acSleepSeconds??0),dcSleep:timeoutSecondsToMinutes(f.dcSleepSeconds===undefined?0:f.dcSleepSeconds),acHibernate:timeoutSecondsToMinutes(f.acHibernateSeconds??0),dcHibernate:0};};
     export const setSleepTimeout=async(field,ac,minutes)=>{const f=window.__fixture;(f.timeoutWrites??=[]).push({field,ac,minutes});if(f.timeoutSavedApplyFails){f.dcSleepSeconds=minutes*60;throw Object.assign(Error('fixture saved but not applied'),{sleepTimeoutApplyUnconfirmed:true});}return {saved:true,applied:true};};
-    export const getSleepPowerPlanOptimizationEnabled=async()=>window.__fixture.staticEnabled,setSleepPowerPlanOptimizationEnabled=async enabled=>{window.__fixture.staticEnabled=enabled;window.__fixture.staticPreferenceWrites.push(enabled)};
   `,
   '@/bridge/ipc':`
     export const isNativeRuntime=true;
@@ -164,7 +171,38 @@ try{
   page.setDefaultTimeout(staticWakeOnly||keyFeedbackOnly||fullHibernateRepairOnly||hibernateSizeScopeOnly?5000:30000);
   await page.goto('http://127.0.0.1:'+server.address().port);
   if(hibernateSizeScopeOnly){
+    const entryRetry=page.getByRole('switch',{name:'入睡失败重试',exact:true});
+    const nonUserRetry=page.getByRole('switch',{name:'非手动唤醒重睡',exact:true});
+    const entryHint=page.getByRole('status',{name:'入睡失败重试适用性'});
+    await page.evaluate(()=>{const f=window.__fixture;f.guard.retryOnEntryFailure=false;f.modernStandbySupported=true;window.__refresh();});
+    await entryRetry.and(page.locator('[aria-checked="false"]:enabled')).waitFor();
+    await page.evaluate(()=>{window.__fixture.holdHibernateState=true;window.__refresh();});
+    await page.waitForFunction(()=>typeof window.__fixture.releaseHibernateState==='function');
+    assert(await entryRetry.isDisabled(),'A held refresh must not reuse the previously confirmed S0 capability');
+    assert(await nonUserRetry.isEnabled(),'A saved S0 repair can still be disabled while capability is being refreshed');
+    assert.match(await entryHint.innerText(),/待确认/);
+    await page.evaluate(()=>{const f=window.__fixture;f.modernStandbySupported=false;f.traditionalS3Supported=true;f.releaseHibernateState();delete f.releaseHibernateState;});
+    await entryHint.filter({hasText:'不适用于 S3 睡眠或 S4 休眠'}).waitFor();
+    assert(await entryRetry.isDisabled());
+    await page.evaluate(()=>{window.__fixture.modernStandbySupported=null;window.__refresh();});
+    await entryHint.filter({hasText:'尚未确认 S0'}).waitFor();
+    assert(await entryRetry.isDisabled());
+    await page.evaluate(()=>{window.__fixture.modernStandbySupported=true;window.__refresh();});
+    await entryRetry.and(page.locator('button:enabled')).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.guardWrites),[]);
+    cases.push('S0 repair admission distinguishes a pending, unsupported, unknown and fresh capability without writing a preference');
+    await page.evaluate(()=>{
+      const f=window.__fixture;f.hibernateEnabled=null;f.fullS4Available=null;f.holdHibernateState=true;
+      window.__publishStaticPower({suspendSerial:f.sharedPower.suspendSerial+1});
+    });
+    await page.waitForFunction(()=>typeof window.__fixture.releaseHibernateState==='function');
+    assert(await entryRetry.isDisabled(),'A new power scope must retire the previous S0 receipt');
+    await page.evaluate(()=>{const f=window.__fixture;f.releaseHibernateState();delete f.releaseHibernateState;});
+    await entryRetry.and(page.locator('button:enabled')).waitFor();
     await page.getByRole('button',{name:'按键与休眠',exact:true}).click();
+    assert(await page.getByRole('switch',{name:'系统休眠开关',exact:true}).isDisabled(),'S0 support cannot settle the unknown S4 switch');
+    await page.evaluate(()=>{const f=window.__fixture;f.hibernateEnabled=true;f.fullS4Available=true;window.__refresh();});
+    cases.push('A fresh scoped S0 receipt is usable even when S4 switch recovery still needs readback');
     await page.getByText('预计占用 8.0 GB',{exact:true}).waitFor();
     const s4Size=page.getByRole('slider',{name:'休眠文件大小',exact:true});
     assert(await s4Size.isEnabled());
@@ -519,7 +557,7 @@ try{
     fs.writeFileSync(path.join(out,'key-feedback-results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
     process.exitCode=0;
   }else
-  if(staticWakeOnly){
+  staticWake: if(staticWakeOnly){
     const auto=page.getByRole('switch',{name:'自动扫描并屏蔽',exact:true});
     const summary=page.getByRole('status',{name:'静态唤醒屏蔽状态'}),retry=page.getByRole('button',{name:'重试恢复',exact:true});
     const plan=page.getByRole('switch',{name:'睡眠电源修复',exact:true});
@@ -533,23 +571,54 @@ try{
     assert.match(await summary.innerText(),/^自动扫描受阻 · 待恢复 1585/);
     assert.equal(await checked(),'true');assert.equal(await writes(),0);
     cases.push('pending restore visibly blocks automatic scanning without changing the saved preference or issuing a write');
+    for(const [index,lastError] of [
+      'restore-read: device-name-or-instance-identity-changed',
+      'restore-prewrite-read: device-name-or-instance-identity-changed',
+      'restore-write: device-identity-ambiguous',
+      'restore-readback: device-name-or-instance-identity-changed',
+    ].entries()){
+      const restorePending=index+1;
+      await page.evaluate(({lastError,restorePending})=>{const f=window.__fixture;f.staticStatus={...f.staticStatus,failed:1,restorePending,lastError};window.dispatchEvent(new Event('ipc:sleep.staticWake.updated'));},{lastError,restorePending});
+      await summary.getByText(`自动扫描受阻 · 恢复受阻：无法确认原设备身份 · 待恢复 ${restorePending}`,{exact:true}).waitFor();
+      assert(await retry.isVisible());
+      assert.equal(await checked(),'true');assert.equal(await writes(),0);
+    }
+    cases.push('Device identity failures across restore stages explain the blocker without any extra device write');
+    for(const [lastError,expected] of [
+      ['restore-read: device-label-not-found','当前设备列表找不到原名称'],
+      ['restore-prewrite-read: device-label-not-unique','当前有多个设备使用原名称'],
+      ['restore-write: device-instance-id-mismatch','同名设备的实例与原记录不匹配'],
+      ['restore-readback: device-instance-id-mismatch','同名设备的实例与原记录不匹配'],
+    ]) {
+      await page.evaluate(lastError=>{const f=window.__fixture;f.staticStatus={...f.staticStatus,restorePending:1,lastError};window.dispatchEvent(new Event('ipc:sleep.staticWake.updated'));},lastError);
+      await summary.getByText(`自动扫描受阻 · 恢复受阻：${expected} · 待恢复 1`,{exact:true}).waitFor();
+      assert(await retry.isVisible());
+      assert.equal(await checked(),'true');assert.equal(await writes(),0);
+    }
+    cases.push('Explicit identity rejection reasons stay distinct through the page status without creating repair authority');
+    if(staticWakeIdentityOnly){
+      assert.deepEqual(errors,[]);
+      const report={suite:'Static wake identity status on real SleepGuardView and typed bridge',passed:cases.length,cases,pageErrors:errors,realWindowsWrites:0,fullStaticWakeSuite:false};
+      fs.writeFileSync(path.join(out,'static-wake-identity-results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
+      break staticWake;
+    }
     await page.evaluate(()=>{const f=window.__fixture;f.staticStatus={...f.staticStatus,enabled:true,phase:'partial',lastScanEpoch:1,devices:2,software:864,timers:2,failed:1,restorePending:0,lastError:'fixture unsupported item'};window.dispatchEvent(new CustomEvent('ipc:sleep.staticWake.updated'));});
     await page.waitForFunction(()=>document.querySelector('.sleep-static-wake p').textContent.includes('软件 864'));
     for(const text of ['设备 2','软件 864','定时器 2','失败 1'])assert((await summary.innerText()).includes(text));
     cases.push('automatic native completion refreshes visible counts and truthful failure without a scan click');
-    await plan.click();await page.waitForFunction(()=>window.__fixture.staticEnabled===false);assert.equal(await writes(),0);assert.equal(await checked(),'true');
-    await plan.click();await page.waitForFunction(()=>window.__fixture.staticEnabled===true);cases.push('power repair switch remains independent and never scans or restores wake sources');
+    await plan.click();await page.waitForFunction(()=>window.__fixture.sleepSettings.sleepPowerPlanOptimizationEnabled===false);assert.equal(await writes(),0);assert.equal(await checked(),'true');
+    await plan.click();await page.waitForFunction(()=>window.__fixture.sleepSettings.sleepPowerPlanOptimizationEnabled===true);cases.push('power repair switch remains independent and never scans or restores wake sources');
     await page.evaluate(()=>window.__fixture.staticTimeout=true);await auto.click();
-    await page.waitForFunction(()=>document.querySelector('.sleep-static-wake p').textContent.includes('结果未确认'));
+    await summary.filter({hasText:'正在确认上次恢复结果…'}).waitFor();
     assert.equal(await writes(),1);assert.equal(await checked(),'false');assert(await auto.isDisabled());assert(await plan.isDisabled());
     await page.waitForTimeout(100);assert.equal(await writes(),1);cases.push('OFF commits preference and restores once; timeout keeps exact pending ownership and blocks duplicate writes');
     await page.evaluate(()=>{window.__fixture.staticOverride={requestId:'another-request',action:'restore',state:'completed',ok:true};window.dispatchEvent(new CustomEvent('ipc:sleep.staticWake.updated'));});
-    await page.waitForTimeout(40);assert(await auto.isDisabled());assert((await summary.innerText()).includes('结果未确认'));cases.push('unrelated completion and inventory cannot unlock this restore');
+    await summary.filter({hasText:'上次恢复结果未确认，屏蔽状态读取失败'}).waitFor();assert(await auto.isDisabled());cases.push('unrelated completion is rejected as an unconfirmed read and cannot unlock this restore');
     await page.evaluate(()=>{const f=window.__fixture;f.staticOverride={requestId:f.staticLastId,action:'scan',state:'completed',ok:true};window.dispatchEvent(new CustomEvent('ipc:sleep.staticWake.updated'));});
     await page.waitForTimeout(40);assert(await auto.isDisabled());cases.push('same request ID with wrong action cannot authorize another write');
     await page.evaluate(()=>{const f=window.__fixture;f.staticOverride=null;f.staticStatus={...f.staticStatus,devices:0,software:0,timers:0,failed:0,lastError:''};window.__completeStatic(f.staticLastId);});
     await page.waitForFunction(()=>!document.querySelector('[aria-label="自动扫描并屏蔽"]').disabled);
-    assert.equal(await writes(),1);assert(!(await summary.innerText()).includes('结果未确认'));assert.equal(await retry.count(),0);cases.push('verified exact native completion unlocks switch without replaying scan or restore');
+    assert.equal(await writes(),1);assert(!(await summary.innerText()).includes('正在确认上次恢复结果…'));assert.equal(await retry.count(),0);cases.push('verified exact native completion unlocks switch without replaying scan or restore');
     const reads=await page.evaluate(()=>window.__fixture.staticCalls.filter(c=>c.method.endsWith('.get')).length);
     await page.waitForTimeout(150);assert.equal(await page.evaluate(()=>window.__fixture.staticCalls.filter(c=>c.method.endsWith('.get')).length),reads);cases.push('event refresh creates no polling timer');
     await page.evaluate(()=>window.__fixture.staticTimeout=false);await auto.click();
@@ -560,7 +629,7 @@ try{
       const coalesced=process.argv.includes('--static-wake-coalesced-ready');
       await page.evaluate(()=>window.__fixture.staticDropBeforeNative=true);await auto.click();
       await page.waitForFunction(()=>window.__fixture.staticCalls.some(c=>c.method==='sleep.staticWake.get'&&c.args.requestId===window.__fixture.staticLastId));
-      await summary.filter({hasText:'结果未确认'}).waitFor();
+      await summary.filter({hasText:'正在确认上次恢复结果…'}).waitFor();
       assert(await auto.isDisabled(),'unknown does not retire an operation in its original write scope');
       const before=await page.evaluate(merged=>{
         const f=window.__fixture;
@@ -585,7 +654,7 @@ try{
       const heldFailure=process.argv.includes('--static-wake-held-failure');
       const nextScope=process.argv.includes('--static-wake-next-scope');
       await page.evaluate(()=>window.__fixture.staticTimeout=true);await auto.click();
-      await page.waitForFunction(()=>document.querySelector('.sleep-static-wake p').textContent.includes('结果未确认'));
+      await summary.filter({hasText:'正在确认上次恢复结果…'}).waitFor();
       await page.evaluate(()=>{
         const f=window.__fixture;
         window.__publishStaticPower({phase:'suspended',generation:4,suspendSerial:3,hardwareWritesAllowed:false,inputReady:false});
@@ -647,7 +716,7 @@ try{
       console.log(`STATIC_WAKE_POWER_READBACK_OK checks=${cases.length}`);
     }else{
     await page.evaluate(()=>window.__fixture.staticTimeout=true);await auto.click();
-    await page.waitForFunction(()=>document.querySelector('.sleep-static-wake p').textContent.includes('结果未确认'));
+    await summary.filter({hasText:'正在确认上次恢复结果…'}).waitFor();
     await page.evaluate(()=>window.__completeStatic(window.__fixture.staticLastId,false));
     await page.waitForFunction(()=>!document.querySelector('[aria-label="自动扫描并屏蔽"]').disabled);
     assert((await summary.innerText()).includes('恢复未完成'));assert.equal(await writes(),2);assert(await retry.isVisible());cases.push('confirmed restore failure stays visible and exposes bounded retry while OFF');
@@ -664,7 +733,7 @@ try{
     cases.push('pending restore blocks duplicates and accepts its verified direct ACK');
     await page.evaluate(()=>window.__fixture.staticSaveFail=true);await auto.click();
     await page.waitForFunction(()=>!document.querySelector('[aria-label="自动扫描并屏蔽"]').disabled);
-    assert.equal(await checked(),'false');assert.equal(await writes(),pendingCount);assert((await page.locator('.sleep-notice').innerText()).includes('自动扫描设置保存失败'));
+    assert.equal(await checked(),'false');assert.equal(await writes(),pendingCount);assert((await page.locator('.sleep-notice').innerText()).includes('自动扫描设置保存结果未确认'));
     cases.push('failed preference write keeps remembered OFF and performs no restore or scan');
     await page.evaluate(()=>{window.__fixture.staticSaveFail=false;});await auto.click();
     await page.waitForFunction(()=>document.querySelector('[aria-label="自动扫描并屏蔽"]').getAttribute('aria-checked')==='true');
@@ -673,7 +742,11 @@ try{
       f.staticStatus={...f.staticStatus,enabled:false,phase:'restore-pending',restorePending:1585};
       window.dispatchEvent(new Event('ipc:sleep.staticWake.updated'));
     });
-    await retry.click();await summary.filter({hasText:'恢复未完成'}).waitFor();
+    await summary.filter({hasText:'自动扫描受阻 · 待恢复 1585'}).waitFor();
+    await retry.click();
+    await page.waitForFunction(expected=>window.__fixture.staticCalls.filter(c=>!c.method.endsWith('.get')).length===expected,pendingCount+1);
+    await retry.and(page.locator('button:enabled')).waitFor();
+    await summary.filter({hasText:'自动扫描受阻 · 待恢复 1585'}).waitFor();
     await page.evaluate(()=>{
       const f=window.__fixture;
       f.staticStatus={...f.staticStatus,enabled:true,phase:'applied',lastScanEpoch:2,software:5,failed:0,restorePending:0,lastError:''};
@@ -683,6 +756,18 @@ try{
     assert((await summary.innerText()).includes('软件 5'));
     assert.equal(await retry.count(),0);assert.equal(await writes(),pendingCount+1);
     cases.push('a newer successful automatic scan replaces stale restore failure without replaying the operation');
+    await page.evaluate(()=>window.__fixture.holdSleepPreferenceAck=true);
+    await auto.click();
+    await page.waitForFunction(()=>typeof window.__fixture.releaseSleepPreferenceAck==='function');
+    const transmitted=await page.evaluate(()=>window.__fixture.sleepPreferenceWires.at(-1));
+    assert.deepEqual(transmitted.patch,{staticWakeAutoScanEnabled:false});
+    assert.equal(transmitted.wire.powerScope.length,3);
+    assert.equal(await checked(),'true');
+    await page.evaluate(()=>{window.__publishStaticPower({suspendSerial:window.__fixture.sharedPower.suspendSerial+1});window.__fixture.releaseSleepPreferenceAck();});
+    await page.waitForFunction(()=>document.querySelector('[aria-label="自动扫描并屏蔽"]').getAttribute('aria-checked')==='false');
+    assert.equal(await writes(),pendingCount+1);assert(await retry.isVisible());
+    assert((await page.locator('.sleep-notice').innerText()).includes('如有待恢复项，请手动恢复'));
+    cases.push('cross-suspend OFF ACK reads committed preference and makes restoration explicit, without auto restore');
     assert.deepEqual(errors,[]);const report={suite:'Static wake completion on real SleepGuardView and typed bridge',passed:cases.length,cases,pageErrors:errors,realWindowsWrites:0,pollingAdded:false};
     fs.writeFileSync(path.join(out,'static-wake-results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
     }

@@ -30,10 +30,16 @@ static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static std::atomic<int> g_idleSessionDisplayState{1},g_idleLegacyMonitorState{1};
 static std::atomic<bool> g_inputCaptureSensorsSuspended{false},g_sensorPowerPausePending{false},g_sensorSuspendCallbackActive{false};
 static std::atomic<bool> g_sensorWakePollActive{true},g_gyroJudgeTaskEnabled{true};
+static std::weak_ptr<ymcc::inputHost::sharedPower::Scope> g_sensorWakePollPower;
+static std::atomic<UINT64> g_sensorWakePollToken{0};
+static std::atomic<int> g_sensorWakePollAttempts{0};
+static constexpr int kInputCaptureWakeSensorPollMaxAttempts=5;
 static std::atomic<bool> g_inputCaptureReady{true};
 static std::atomic<bool> g_inputCaptureStop{false};
 static std::atomic<std::shared_ptr<ymcc::inputHost::sharedPower::Scope>> g_sensorActivePower;
 static ymcc::sleeppower::RevocationMirrors g_sharedPowerRevocations;
+static ymcc::inputHost::sharedPower::Cache fixtureHostPowerCache;
+static std::atomic<UINT64> fixturePublicationRevision{1};
 static std::atomic<std::uint64_t> g_captureGeneration{7};
 struct SensorThreadOwnerStart {unsigned long long serial=0,capture=0;};
 struct SensorThreadRecoveryRequest {unsigned long long id=0,serial=0,capture=0,power=0,sequence=0;ULONGLONG deadline=0;ymcc::sensors::ThreadMailbox::Handle ticket;std::shared_ptr<ymcc::inputHost::sharedPower::Scope> publicPower;};
@@ -83,7 +89,7 @@ static std::atomic<unsigned> fixturePolls{0},fixtureKeepalive{0},fixtureSelectio
 static std::string fixtureScenario="power";
 static std::vector<json> fixtureLogs,fixtureAllLogs;
 static void appendDomainLog(const char*,const char* event,const json& d){std::lock_guard<std::mutex> l(fixtureLogMx);auto o=d;o["event"]=event;o["fixtureThreadId"]=GetCurrentThreadId();o["fixtureScenario"]=fixtureScenario;fixtureLogs.push_back(o);fixtureAllLogs.push_back(o);}
-static void appendNativeLifecycleLog(const char* e,const json& d){appendDomainLog("native",e,d);}
+static void appendNativeLifecycleLog(const char* e,const json& d){if(std::string_view(e).starts_with("gyro-wake-poll-")&&std::string_view(e)!="gyro-wake-poll-armed")++fixturePolls;appendDomainLog("native",e,d);}
 static bool domainLogEnabled(const char*){return false;} // Inactive Native logging gates;logging consumers cover real lane selection.
 static void writeLog(const char*,const std::string& text){appendDomainLog("test","writeLog",{{"text",text}});}
 static void inputCaptureAppend(const json&){}
@@ -92,14 +98,15 @@ static auto& g_powerGeneration=fixturePowerGeneration;
 namespace winrt {struct hresult_error:std::exception{struct Code{HRESULT value;};Code code()const{return {E_FAIL};}};}
 static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* output,uint32_t bytes){
  if(!output||bytes<sizeof(*output)||g_exitRequested.load())return 0;
- ymcc::sleeppower::SharedPowerV1 power;power.generation=currentPowerGeneration();power.publicationRevision=1;
+ ymcc::sleeppower::SharedPowerV1 power;power.generation=currentPowerGeneration();power.publicationRevision=fixturePublicationRevision.load();
  power.observedNotificationSequence=g_sleepPowerDispatch.observedSequence();power.phase=static_cast<uint32_t>(g_powerLifecycle.load());
  power.flags=ymcc::sleeppower::kKnown|(power.phase==0?ymcc::sleeppower::kHardwareAllowed:0u)|
   (g_sleepPowerDispatch.pendingSuspend()?ymcc::sleeppower::kNotificationPending:0u);*output=power;return 1;
 }
 static const char* powerLifecycleName(PowerLifecycle p){return p==PowerLifecycle::Ready?"ready":p==PowerLifecycle::Resuming?"resuming":"suspended";}
 enum class YmccFamily{Other,LenovoLegionGo,OneXPlayer,Rog};
-static struct{YmccFamily family=YmccFamily::Other;bool resolved=true;}g_machineIdentity;
+static struct{YmccFamily family=YmccFamily::Other;bool resolved=true;std::string deviceClass;}g_machineIdentity;
+static bool isResolvedGamingZoneG0A1W(const decltype(g_machineIdentity)&){return false;}
 static bool inputCaptureHcWindowsLegacyNeeded(const decltype(g_machineIdentity)& identity,bool,bool){return identity.family==YmccFamily::OneXPlayer;}
 static bool machineIsRogAllyFamily(){return g_machineIdentity.family==YmccFamily::Rog;}
 static void legionMotionRevoke(){++fixtureRevokes;}
@@ -120,6 +127,7 @@ struct FixtureSink{
 };
 static auto g_inputCaptureSink=std::make_shared<FixtureSink>();
 static std::function<void()> fixtureDuringRevoke;
+static std::function<void()> fixtureDuringSubscribe;
 struct FixtureSensor{
  bool present=true,failRevoke=false;UINT32 interval=100;
  std::atomic<unsigned> subscriptions{0},revocations{0},releases{0};
@@ -129,7 +137,7 @@ struct FixtureSensor{
  UINT32 MinimumReportInterval()const{return 10;}
  void ReportInterval(UINT32 v){interval=v;}
  void ReadingChanged(int){if(failRevoke)throw std::runtime_error("fixture revoke failure");++revocations;auto action=std::move(fixtureDuringRevoke);if(action)action();}
- template<class F>int ReadingChanged(F){return static_cast<int>(++subscriptions)+1;}
+ template<class F>int ReadingChanged(F){const auto token=static_cast<int>(++subscriptions)+1;auto action=std::move(fixtureDuringSubscribe);if(action)action();return token;}
 };
 static FixtureSensor g_gyroSensor,g_accelSensor;
 static bool g_gyroReadingChangedSubscribed=true,g_accelReadingChangedSubscribed=true;
@@ -141,35 +149,41 @@ struct InputCaptureSensorMeta{std::string gyroFamily="sensorapi",accelFamily="se
 static InputCaptureSensorMeta g_sensorMeta;
 static InputCaptureSensorMeta inputCaptureSensorMetaSnapshot(){std::lock_guard<std::mutex> lock(g_sensorMetaMx);return g_sensorMeta;}
 static bool inputCaptureStopHcWindowsSensorApi(){return g_hcWindowsSensorApiProvider.stop();}
-static bool inputCaptureStartMsiSensorApi(UINT64){if(g_msiSensorApiProvider.running())return false;g_msiSensorApiProvider.alive=true;return true;}
-static bool inputCaptureStartHcWindowsSensorApi(UINT64){if(g_hcWindowsSensorApiProvider.running())return false;g_hcWindowsSensorApiProvider.alive=true;return true;}
-static void inputCaptureArmWakeSensorPollIfAbsent(){}
+static bool inputCaptureStartMsiSensorApi(UINT64,const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>&){if(g_msiSensorApiProvider.running())return false;g_msiSensorApiProvider.alive=true;return true;}
+static bool inputCaptureStartHcWindowsSensorApi(UINT64,const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>&){if(g_hcWindowsSensorApiProvider.running())return false;g_hcWindowsSensorApiProvider.alive=true;return true;}
 enum class GyroJudgeState{Idle,Sampling};static GyroJudgeState g_gyroJudgeState=GyroJudgeState::Idle;
 enum class GyroCalibStage{None,Sampling};
 static std::atomic<bool> g_gyroCalibRequested{false};
+static bool inputCaptureManualGyroPending(){return false;}
 static std::atomic<GyroCalibStage> g_gyroCalibStageAtomic{GyroCalibStage::None};
 // Only pointer presence is consumed by the exact Busy helper.
 static std::shared_ptr<int> g_windowsDefaultSelectedRoute;
 static std::atomic<std::shared_ptr<int>> g_windowsPrivateConsumerProjection;
 static UINT64 g_gyroJudgeArmTick=0,g_gyroJudgeDetectionStartTick=0,g_gyroJudgeSegStartTick=0,g_gyroJudgeSegAccum=0,g_gyroJudgeLastPumpSeq=0,g_gyroJudgeFirstFrameTick=0,g_gyroJudgeLastProgressTick=0,g_gyroJudgePeakSegmentSamples=0,g_gyroJudgeConsumedHighMotionEpisode=0,g_gyroJudgeConsumedAccelMotionEpisode=0;
 using FixtureInventoryTicket=ymcc::sensors::inventory::Ticket;
+struct WindowsInventoryPermit{};
 static FixtureInventoryTicket inputCaptureWindowsInventoryTicket(){return {ymcc::windows_motion::retain(g_inputCaptureSink,g_inputCaptureSink->activeBindingGeneration.load()),currentPowerGeneration()};}
 namespace ymcc::sensors::sensorapi_inventory{struct Census{static bool pending(){return false;}static void cancel(){}static void request(FixtureInventoryTicket){}};}
 static void ymccLogThreadRole(const char*){WaitForSingleObject(fixtureOwnerGate,3000);}
 static bool inputCaptureWindowsSelectionHasWork(){return fixtureSelectionWork.load();}
 static void inputCaptureWindowsProbeSetStaOpen(bool){}static void inputCaptureWindowsSelectionSetStaOpen(bool){}
 static void inputCaptureWindowsSelectionLifecycle(){}
-static void inputCaptureObserveWindowsInventory(FixtureInventoryTicket){}
+static void inputCaptureScheduleWindowsInventory(ymcc::sensors::inventory::Schedule&,
+ std::shared_ptr<const WindowsInventoryPermit>&,FixtureInventoryTicket){}
+static void inputCaptureRequestSensorApiInventory(FixtureInventoryTicket){}
+static struct{UINT64 diagnosticGeneration(UINT64 power)const{return power;}}g_fanPhysicalWake;
 static void inputCaptureRunWindowsSelection(){++fixtureSelections;}
 static void inputCaptureRunWindowsSourceProbe(bool=false){}
-static void inputCaptureSensorWakePollStep(){++fixturePolls;}
 static void inputCaptureSensorHighMagKeepaliveStep(){++fixtureKeepalive;}
-static void inputCaptureStartWinRtSensorsImpl(){++fixtureColdStarts;}
+static std::shared_ptr<ymcc::inputHost::sharedPower::Scope> fixtureColdStartPower;
+static void inputCaptureStartWinRtSensorsImpl(const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& power={},const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& ={}){fixtureColdStartPower=power;++fixtureColdStarts;}
 #define GetTickCount64 fixtureSensorTick
 static bool inputCaptureSensorPowerWorkWanted();
 static bool inputCaptureSensorPowerAdmitted(const ymcc::sleeppower::SharedPowerV1&);
 static bool inputCaptureSensorPowerMayRun();
 // PRODUCTION_POWER_DECLARATIONS
+static void inputCaptureArmWakeSensorPollIfAbsent(const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& power);
+static void inputCaptureSensorWakePollStep();
 // PRODUCTION_FUNCTIONS
 #undef GetTickCount64
 static json checks=json::array();
@@ -258,17 +272,26 @@ static void cachePair(UINT64 receipt,UINT64 sequence=431){const auto sink=g_inpu
  sink->gyroOk=sink->accelOk=true;sink->gyroBindingGeneration=sink->accelBindingGeneration=sink->activeBindingGeneration.load();
  sink->gyroReceiptTick=sink->accelReceiptTick=receipt;sink->gyroSequence=sink->accelSequence=sequence;
  sink->gyroTimestamp100ns=sink->accelTimestamp100ns=sequence*10000;}
+static auto fixtureHostPower(){return fixtureHostPowerCache.acquire(&readSharedSystemPower,g_sharedPowerRevocations,false);}
+static void inputCaptureNoteVirtualGyroReady(unsigned long long host,std::uint64_t config){
+ inputCaptureNoteVirtualGyroReady(host,config,fixtureHostPower());
+}
+static void restoreFixtureSensorPower(){
+ g_sensorActivePower.store(ymcc::inputHost::sharedPower::Scope::create(&readSharedSystemPower,g_sharedPowerRevocations,true,ymcc::inputHost::sharedPower::Use::Lifecycle));
+}
 static void prepareVirtual(bool enabled=true){
  g_virtualGyroWake.configure(json{{"fixture-reset",true}},false);g_virtualGyroWake.cancelPending();
+ fixtureHostPowerCache.reset();fixturePublicationRevision=1;
+ fixtureColdStartPower.reset();g_sensorWakePollPower.reset();
  fixtureClock=100000;fixtureHostEpoch=41;fixturePowerGeneration=7;fixtureGameOverrideActive=false;
  g_inputHostFaultHoldsStart=false;g_inputHostPowerAdmissionRevoked=false;g_inputHostRecoveryIntentReset=false;fixtureHostExitFence=false;
- g_inputHostActive=true;g_inputHostRequestedPersonaMatchesBound=true;fixtureDuringRevoke={};
+ g_inputHostActive=true;g_inputHostRequestedPersonaMatchesBound=true;fixtureDuringRevoke={};fixtureDuringSubscribe={};
  g_powerLifecycle=PowerLifecycle::Ready;g_idleSessionDisplayState=1;g_idleLegacyMonitorState=1;
  g_inputCaptureSensorsSuspended=false;g_sensorPowerPausePending=false;g_sensorSuspendCallbackActive=false;
  g_inputReady=true;g_exitRequested=false;g_externalPriorityVirtualSuspended=false;g_sleepRecoveryOutputWanted=true;g_inputCaptureReady=true;
  g_machineIdentity.family=YmccFamily::Rog;g_machineIdentity.resolved=true;resetBusy();g_gyroJudgeTaskEnabled=false;
  g_sensorThreadMailbox.close();g_sensorThreadMailbox.open();g_windowsSensorDeviceChange.reset();g_sensorUnsubscribeRetained=false;
-  g_sensorActivePower.store(ymcc::inputHost::sharedPower::Scope::create(&readSharedSystemPower,g_sharedPowerRevocations,true,ymcc::inputHost::sharedPower::Use::Lifecycle));
+ restoreFixtureSensorPower();
  g_inputCaptureSensorGeneration+=10;g_inputCaptureSink=std::make_shared<FixtureSink>();g_inputCaptureSink->SetBindingGeneration(g_inputCaptureSensorGeneration);
  g_gyroSensor.reset();g_accelSensor.reset();g_gyroReadingChangedSubscribed=g_accelReadingChangedSubscribed=true;
  g_gyroReadingChangedToken=g_accelReadingChangedToken=1;
@@ -309,7 +332,7 @@ static void virtualCases(const std::string& selected){
   prepareVirtual();const auto frameConfig=g_virtualGyroWake.configuration();inputCaptureConfigureVirtualGyroWake(fixtureInput(2),true);
   inputCaptureNoteVirtualGyroReady(inputHostEpochToken(),frameConfig);
   check("virtual link rejects an ACK captured under the old configuration",countPhase("queued")==0&&g_virtualGyroWake.waitMs(fixtureSensorTick(),INFINITE)==INFINITE);
-  check("virtual link rejected old ACK does not consume current readiness",g_virtualGyroWake.needsReady(inputHostEpochToken(),currentPowerGeneration()));
+  check("virtual link rejected old ACK does not consume current readiness",g_virtualGyroWake.needsReady(inputHostEpochToken(),currentPowerGeneration(),fixtureHostPower().get()));
   inputCaptureNoteVirtualGyroReady(inputHostEpochToken(),g_virtualGyroWake.configuration());
   check("virtual link current-configuration ACK gets one fresh deadline",countPhase("queued")==1&&g_virtualGyroWake.waitMs(fixtureSensorTick(),INFINITE)==750);
  }
@@ -363,13 +386,14 @@ static void virtualCases(const std::string& selected){
   check("virtual link OFF after commit forbids retry",countPhase("queued")==1&&g_gyroSensor.subscriptions==1&&g_accelSensor.subscriptions==1&&countPhase("samples-resumed")==0);
  }
  if(beginVirtualCase("ack-source-lineage",selected)){
-  for(unsigned cause=0;cause<15;++cause){prepareVirtual();const auto now=fixtureSensorTick();
+  for(unsigned cause=0;cause<17;++cause){prepareVirtual();const auto now=fixtureSensorTick();
    fixtureFrameCurrent={};fixtureFrameCurrent.host=inputHostEpochToken();fixtureFrameCurrent.power=currentPowerGeneration();fixtureFrameCurrent.intent=13;
    fixtureFrameCurrent.topology=2;fixtureFrameCurrent.identity=3;fixtureFrameCurrent.ready=true;fixtureFrameCurrent.sourceEligible=true;
    fixtureHealthContext={inputHostEpochToken(),currentPowerGeneration(),13,2,3,true};
    fixtureLatestSource={6,now-2,now,currentPowerGeneration(),2,3,true,true,9,ymcc::input::recoveryHealth::Route::XInput,4};
    auto sentContext=fixtureHealthContext;auto sentSource=fixtureLatestSource;sentSource.sequence=5;sentSource.completed=now-1;
    InputFrameSubmission frame;frame.ticket={inputHostEpochToken(),currentPowerGeneration(),13,false};
+   frame.powerScope=fixtureHostPower();
    frame.sample.window={5,now-2,now-1,currentPowerGeneration(),2,true};frame.sample.identity=3;frame.sample.live=true;frame.sample.routeKnown=true;frame.physicalSourceAdmitted=true;
    const auto config=g_virtualGyroWake.configuration();
    if(cause==1)inputCaptureConfigureVirtualGyroWake(fixtureInput(2),true);
@@ -380,10 +404,88 @@ static void virtualCases(const std::string& selected){
    if(cause==9)++sentSource.incarnation;if(cause==10)++sentSource.continuity;if(cause==11)sentSource.sequence=7;
    if(cause==12){fixtureLatestSource.completed=now-1;sentSource.completed=now;}
    if(cause==13)fixtureLatestSource.started=now-5000;if(cause==14)sentSource.started=now-5000;
+   if(cause==15){g_sharedPowerRevocations.revoke();restoreFixtureSensorPower();}
+   if(cause==16)frame.powerScope.reset();
    inputHostNoteVirtualGyroAcceptedLocked(config,frame,sentContext,sentSource);
    const auto label=std::string("virtual link actual ACK source lineage case ")+std::to_string(cause);
    check(label.c_str(),countPhase("queued")==size_t(cause==0?1:0)&&noResubscribe());
   }
+ }
+ if(beginVirtualCase("shared-power-revocation",selected)){
+  prepareVirtual();const auto host=inputHostEpochToken(),power=currentPowerGeneration();const auto config=g_virtualGyroWake.configuration();
+  const auto original=fixtureHostPower();inputCaptureNoteVirtualGyroReady(host,config,original);
+  ++fixturePublicationRevision;const auto refreshed=fixtureHostPower();inputCaptureNoteVirtualGyroReady(host,config,refreshed);
+  check("virtual link publication-only refresh keeps the original deadline and deduplicates",original&&original==refreshed&&original->current()&&
+   countPhase("queued")==1&&g_virtualGyroWake.waitMs(fixtureSensorTick(),INFINITE)==750);
+  fixtureClock=100749;g_sharedPowerRevocations.revoke();restoreFixtureSensorPower();
+  check("virtual link revoked scope is discarded before its existing STA deadline",g_virtualGyroWake.waitMs(fixtureSensorTick(),INFINITE)==INFINITE);
+  fixtureClock=100750;inputCaptureVirtualGyroWakeStep();
+  check("virtual link same-generation revocation prevents queued sensor effects",currentPowerGeneration()==power&&noResubscribe());
+  const auto replacement=fixtureHostPower();inputCaptureNoteVirtualGyroReady(host,config,replacement);
+  check("virtual link fresh same-generation frame gets a new 750ms deadline",replacement&&replacement!=original&&countPhase("queued")==2&&
+   g_virtualGyroWake.waitMs(fixtureSensorTick(),INFINITE)==750);
+  fixtureClock=101500;inputCaptureVirtualGyroWakeStep();
+  check("virtual link replacement may commit and schedule verification",g_gyroSensor.subscriptions==1&&g_accelSensor.subscriptions==1&&
+   g_virtualGyroWake.waitMs(fixtureSensorTick(),INFINITE)==1500);
+  g_sharedPowerRevocations.revoke();restoreFixtureSensorPower();fixtureClock=103000;cachePair(fixtureSensorTick(),2);inputCaptureVirtualGyroWakeStep();
+  check("virtual link original scope does not publish samples after verification was revoked",countPhase("samples-resumed")==0&&
+   countPhase("samples-still-stale")==0&&g_gyroSensor.subscriptions==1);
+
+  prepareVirtual();inputCaptureNoteVirtualGyroReady(host,g_virtualGyroWake.configuration());fixtureClock=100750;
+  const auto taken=g_virtualGyroWake.take(fixtureSensorTick(),host,power);
+  const bool committed=taken&&g_virtualGyroWake.commit(*taken,host,power,fixtureSensorTick(),[]{
+   g_sharedPowerRevocations.revoke();restoreFixtureSensorPower();return true;
+  });
+  check("virtual link final commit checks the original scope after the owner predicate",taken&&!committed);
+
+  prepareVirtual();inputCaptureNoteVirtualGyroReady(host,g_virtualGyroWake.configuration());fixtureClock=100750;
+  fixtureDuringRevoke=[]{g_sharedPowerRevocations.revoke();restoreFixtureSensorPower();};
+  inputCaptureVirtualGyroWakeStep();
+  check("virtual link revocation during committed cleanup forbids queuing verification",g_gyroSensor.revocations==1&&g_accelSensor.revocations==1&&
+   countPhase("resubscribe-not-confirmed")==1&&g_virtualGyroWake.waitMs(fixtureSensorTick(),INFINITE)==INFINITE);
+ }
+ if(beginVirtualCase("resubscribe-power",selected)){
+  prepareVirtual();const auto original=g_sensorActivePower.load();
+  fixtureDuringRevoke=[]{g_sharedPowerRevocations.revoke();restoreFixtureSensorPower();};
+  inputCaptureResubscribeWinRtSensorsImpl(original);
+  check("resubscribe retires both old tokens but cannot borrow successor power",g_gyroSensor.revocations==1&&g_accelSensor.revocations==1&&
+    noResubscribe()&&!g_inputCaptureSensorsSuspended&&g_sensorActivePower.load()!=original);
+  inputCaptureResubscribeWinRtSensorsImpl(g_sensorActivePower.load());
+  check("resubscribe successor can restore the same devices",g_gyroSensor.subscriptions==1&&g_accelSensor.subscriptions==1&&
+    g_gyroReadingChangedSubscribed&&g_accelReadingChangedSubscribed&&!g_inputCaptureSensorsSuspended);
+  prepareVirtual();const auto owner=g_sensorActivePower.load();const auto repair=fixtureHostPower();
+  fixtureDuringSubscribe=[&]{repair->cancel();};
+  inputCaptureResubscribeWinRtSensorsImpl(owner,repair);
+  check("repair scope withdrawal after gyro subscribe retires the partial subscription",owner->current()&&g_gyroSensor.subscriptions==1&&
+    g_gyroSensor.revocations==2&&g_accelSensor.subscriptions==0&&!g_gyroReadingChangedSubscribed&&!g_accelReadingChangedSubscribed&&g_inputCaptureSensorsSuspended);
+  prepareVirtual();fixtureClock=0;
+  fixtureOwnerGate=CreateEventW(nullptr,TRUE,FALSE,nullptr);g_sensorThreadWake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+  if(!fixtureOwnerGate||!g_sensorThreadWake)throw std::runtime_error("resume scope test event creation failed");
+  g_sensorThread=CreateThread(nullptr,0,inputCaptureSensorThreadProc,nullptr,0,nullptr);
+  if(!g_sensorThread)throw std::runtime_error("resume scope test STA creation failed");
+  const bool first=inputCaptureSensorThreadPostPower(SensorThreadRequest::Resume);const auto old=g_sensorActivePower.load();
+  const bool second=inputCaptureSensorThreadPostPower(SensorThreadRequest::Resume);const auto successor=g_sensorActivePower.load();
+  SetEvent(fixtureOwnerGate);
+  const bool completed=waitLog("gyro-power-command-completed",2);
+  check("two queued resumes cannot replace the latest installed ownership",first&&second&&old&&successor&&old!=successor&&!old->current()&&completed&&
+    g_sensorActivePower.load()==successor&&lastLog("gyro-power-command-completed").value("commandSucceeded",false)&&g_gyroSensor.subscriptions==1&&g_accelSensor.subscriptions==1);
+  const auto terminal=g_sensorThreadMailbox.submit(SensorThreadRequest::Shutdown);SetEvent(g_sensorThreadWake);
+  if(!terminal||WaitForSingleObject(g_sensorThread,3000)!=WAIT_OBJECT_0)throw std::runtime_error("resume scope test did not join");
+  CloseHandle(g_sensorThread);CloseHandle(g_sensorThreadWake);CloseHandle(fixtureOwnerGate);g_sensorThread=nullptr;g_sensorThreadWake=nullptr;fixtureOwnerGate=nullptr;
+ }
+ if(beginVirtualCase("wake-poll-power",selected)){
+  prepareVirtual();g_gyroSensor=nullptr;g_accelSensor=nullptr;
+  const auto original=g_sensorActivePower.load();const auto generation=currentPowerGeneration();
+  inputCaptureArmWakeSensorPollIfAbsent(original);
+  check("wake poll captures the original sensor power with its binding",g_sensorWakePollActive&&g_sensorWakePollPower.lock()==original&&g_sensorWakePollToken==g_inputCaptureSensorGeneration);
+  ++fixturePublicationRevision;inputCaptureSensorWakePollStep();
+  check("wake poll publication refresh still permits the original cold start",fixtureColdStarts==1&&fixtureColdStartPower==original);
+  g_sharedPowerRevocations.revoke();restoreFixtureSensorPower();inputCaptureSensorWakePollStep();
+  check("wake poll refuses same-generation replacement power",currentPowerGeneration()==generation&&fixtureColdStarts==1&&!g_sensorWakePollActive);
+  inputCaptureArmWakeSensorPollIfAbsent(original);
+  check("wake poll rejects late arming on revoked scope",!g_sensorWakePollActive);
+  const auto replacement=g_sensorActivePower.load();inputCaptureArmWakeSensorPollIfAbsent(replacement);inputCaptureSensorWakePollStep();
+  check("wake poll fresh admission takes its own scope",fixtureColdStarts==2&&fixtureColdStartPower==replacement&&g_sensorWakePollAttempts==1);
  }
  if(beginVirtualCase("stale-resumed",selected)){
   prepareVirtual();const auto owner=g_inputCaptureSink;const auto generation=g_inputCaptureSensorGeneration;

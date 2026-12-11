@@ -40,6 +40,34 @@ def archive(active, previous=None, *, duplicate=False, pid=42, extra=(), manifes
 
 
 class StaticWakeFieldTest(unittest.TestCase):
+    def test_restore_identity_tag_covers_all_stages_without_echoing_targets(self):
+        errors = (
+            'restore-read: device-name-or-instance-identity-changed',
+            'restore-prewrite-read: device-name-or-instance-identity-changed',
+            'restore-write: device-identity-ambiguous',
+            'restore-readback: device-name-or-instance-identity-changed',
+            'restore-write: device-identity-ambiguous private target',
+        )
+        raw = b''.join(fact('static-wake-restore-result', dict(ok=False,
+                            status=dict(restorePending=1, lastError=error))) for error in errors)
+        observations = audit(archive(raw))['sameWriterObservations']
+        self.assertEqual([row.get('reportedStatusErrorTag') for row in observations],
+                         ['restore-device-identity-unconfirmed'] * 4 + [None])
+        self.assertNotIn('private target', json.dumps(observations))
+
+    def test_restore_distinct_identity_reasons_are_exact_allowlist_tags(self):
+        for stage in ('restore-read', 'restore-prewrite-read', 'restore-write', 'restore-readback'):
+            for reason in ('device-label-not-found', 'device-label-not-unique', 'device-instance-id-mismatch'):
+                with self.subTest(stage=stage, reason=reason):
+                    prefix = f'{stage}: {reason}'
+                    raw = b''.join(fact('static-wake-restore-result', dict(ok=False,
+                                        status=dict(restorePending=1, lastError=error)))
+                                   for error in (prefix, prefix + ' private target'))
+                    rows = audit(archive(raw))['sameWriterObservations']
+                    self.assertEqual([row.get('reportedStatusErrorTag') for row in rows],
+                                     [f'restore-{reason}', None])
+                    self.assertNotIn('private target', json.dumps(rows))
+
     def test_retired_prerequisite_keeps_restore_result_separate_from_scan_skip(self):
         key = 'sameWriterRetiredPrerequisiteSequencesV1'
         start = fact('static-wake-auto-restore-start', dict(trigger='scan-prerequisite', generation=7,
@@ -298,8 +326,13 @@ class StaticWakeFieldTest(unittest.TestCase):
 
     def test_startup_screening_does_not_count_other_writers_or_late_export_as_a_failure(self):
         armed = fact('static-wake-delay-armed', dict(trigger='startup', delayMs=60000))
-        history = fact('static-wake-scan-result', dict(ok=False), writerProcessCreation100ns='1200')
-        review = audit(archive(armed, history))['sameWriterStartupScreeningV1']
+        history = fact('static-wake-scan-result', dict(ok=False, status=dict(
+            phase='restore-pending', lastError='restore-pending: retry OFF before new scan',
+            restorePending=1585)), writerProcessCreation100ns='1200')
+        report = audit(archive(armed, history))
+        self.assertEqual(report['scanResultsBlockedByRestore'],
+                         {'same-writer': 0, 'other-writer': 1, 'unknown-writer': 0})
+        review = report['sameWriterStartupScreeningV1']
         self.assertEqual(review['state'], 'export-started-during-observed-startup-delay')
         self.assertEqual(review['remainingAtExportStartMs'], 59900)
         elapsed = fact('static-wake-delay-armed', dict(trigger='startup', delayMs=100))

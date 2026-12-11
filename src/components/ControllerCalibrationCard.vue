@@ -183,17 +183,24 @@ function mount(reason = 'mount') {
     editor.setObservationVisible(value.visible);
   });
   if (!stopPower) {
-    const scope = (value = getSharedPowerLifecycle()) => isUiPowerReady(value) ? sharedPowerOperationKey(value) : undefined;
+    const scope = (value = getSharedPowerLifecycle()) => value?.known === true && isUiPowerReady(value) ? sharedPowerOperationKey(value) : undefined;
     let current = scope();
-    stopPower = onSharedPowerLifecycle(value => {
+    let publication = getSharedPowerLifecycle()?.publicationRevision;
+    editor.setObservationPower(current);
+    const updateScope = (value: Parameters<typeof scope>[0]) => {
       const next = scope(value);
+      const publicationChanged = publication !== value?.publicationRevision;
+      publication = value?.publicationRevision;
       if (current !== next) {
         current = next;
         retireContext(true);
-        if (state.value.sampling) editor.cancelCenter();
-        if (next) editor.recheckObservation(() => next === scope());
+        editor.setObservationPower(next);
+      } else if (next && publicationChanged) {
+        editor.recheckObservation(() => next === scope());
       }
-    }, {observeNotificationSequence: true, observeSuspendSerial: true, onReadyRecheck: value => {
+    };
+    stopPower = onSharedPowerLifecycle(updateScope, {observeNotificationSequence: true, observeSuspendSerial: true, observePublicationRevision: true, onReadyRecheck: value => {
+      updateScope(value);
       const confirmed = scope(value);
       if (confirmed) editor.recheckObservation(() => confirmed === scope());
     }});

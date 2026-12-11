@@ -48,6 +48,10 @@ for (const [section] of observedSections) assert(knownSections.has(section), 'Un
 if(process.env.YMCC_BASELINE_INVENTORY) fs.writeFileSync(process.env.YMCC_BASELINE_INVENTORY,JSON.stringify([...observedSections].sort().map(([name,sources])=>({name,sources:[...sources]})),null,2)+'\n');
 const main = read('native/main.cpp');
 assert(main.includes('#include "settings_baseline.h"'));
+const legacyNative = /legacyImportSections\[\]\s*=\s*\{([^}]+)\}/.exec(main);
+assert(legacyNative, 'Missing Native startup legacy import section contract');
+assert.deepEqual([...legacyNative[1].matchAll(/"([^"]+)"/g)].map(match => match[1]).sort(), names,
+  'Native startup legacy import and the settings repository must use the same sections');
 assert.equal(contract.cleanupPolicy.unknownPaths, 'preserve');
 assert.equal(contract.cleanupPolicy.userSettings, 'never-package-or-delete-on-upgrade');
 assert.equal(f.state.calls.length, 0);

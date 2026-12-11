@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { captureKeyFeedbackControlChange, captureKeyFeedbackPopupActivation, feedbackOnSwitch, type KeyFeedbackScope } from '@/bridge/keyFeedback';
-import { isUiVisible } from '@/bridge/uiLifecycle';
+import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef } from 'vue';
 import IntegratedPage from '@/components/IntegratedPage.vue';
 import Slider from '@/components/Slider.vue';
@@ -9,7 +9,7 @@ import ControllerShortcutEditorView from '@/views/ControllerShortcutEditorView.v
 import { defaultRadialSettings } from '@/radial/model';
 import { loadRadialSettings, saveRadialSettings } from '@/radial/settings';
 import { invoke, isNativeRuntime, on as onNative } from '@/bridge/ipc';
-import { getSharedPowerLifecycle, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 const settings=ref(defaultRadialSettings()),editorOpen=ref(false),recordOpen=ref(false),busy=ref(false),status=ref(''),holdDraft=ref(650),page=ref<HTMLElement|null>(null);
@@ -27,9 +27,14 @@ function open(event:MouseEvent,recorder:boolean){
   editorOrigin.value=captureKeyFeedbackPopupActivation(event);
   if(recorder)recordOpen.value=true;else editorOpen.value=true;
 }
-let alive=true,statusTicket=0;let stopTouchStatus:(()=>void)|undefined;
+let alive=true,previewTicket=0;
+let stopTouchStatus:(()=>void)|undefined,stopStatusPower:(()=>void)|undefined,stopStatusVisibility:(()=>void)|undefined;
+type PresentationPermit=NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
+let touchFlight:{permit:PresentationPermit;revision:number;refreshQueued:boolean}|undefined;
+function statusVisible(){return alive&&pageActive&&isUiVisible();}
+function retireTouchStatus(){touchFlight=undefined;touchStatus.value='';}
 const touchStatus=ref('');
-interface TouchSourceStatus {fullScreenRequested?:boolean;fullScreenInstalled?:boolean;rawObservedDevices?:number}
+interface TouchSourceStatus {ok?:boolean;fullScreenRequested?:boolean;fullScreenInstalled?:boolean;rawObservedDevices?:number}
 function showTouchStatus(source:TouchSourceStatus){
   if(!alive||!settings.value.fullScreenHold)return;
   if(source.fullScreenRequested===false)touchStatus.value='全屏长按正在准备…';
@@ -37,16 +42,31 @@ function showTouchStatus(source:TouchSourceStatus){
   else if((source.rawObservedDevices??0)>0)touchStatus.value='已检测到触摸屏输入，请长按屏幕验证呼出。';
   else if(source.fullScreenInstalled===true)touchStatus.value='等待触摸验证；长按无响应时可使用监控或呼出按键。';
 }
-async function readTouchStatus(){
-  if(!isNativeRuntime||!settings.value.fullScreenHold)return;
-  const ticket=++statusTicket,revision=settings.value.revision;
-  try{const source=await invoke<TouchSourceStatus>('radial.status',{});
-    if(!alive||ticket!==statusTicket||revision!==settings.value.revision||!settings.value.fullScreenHold||busy.value)return;
+async function readTouchStatus(hint=false){
+  if(!isNativeRuntime||!statusVisible()||!settings.value.fullScreenHold)return;
+  const permit=captureSharedPowerPublicationPermit();
+  if(!permit){retireTouchStatus();return;}
+  const revision=settings.value.revision;
+  if(touchFlight?.permit.current()&&touchFlight.revision===revision){
+    touchFlight.refreshQueued ||= hint;
+    return;
+  }
+  const flight={permit,revision,refreshQueued:false};
+  touchFlight=flight;
+  try{
+    const source=await invoke<TouchSourceStatus>('radial.status',permit.wire);
+    if(touchFlight!==flight||!statusVisible()||!permit.current()||revision!==settings.value.revision||
+       !settings.value.fullScreenHold||busy.value||!source||source.ok===false)return;
     showTouchStatus(source);
-  }catch{}
+  }catch{}finally{
+    if(touchFlight===flight){
+      touchFlight=undefined;
+      if(flight.refreshQueued&&permit.current())void readTouchStatus();
+    }
+  }
 }
-async function load(){++statusTicket;try{settings.value=await loadRadialSettings();holdDraft.value=settings.value.holdMs;void readTouchStatus();}catch(e){status.value=(e as Error).message;}}
-async function save(patch:Partial<typeof settings.value>){if(busy.value)return;busy.value=true;try{const result=await saveRadialSettings(settings.value.revision,{...settings.value,...patch});settings.value=result;status.value='已保存。';return result;}catch(e){status.value=(e as Error).message;await load();}finally{busy.value=false;}}
+async function load(){retireTouchStatus();try{settings.value=await loadRadialSettings();holdDraft.value=settings.value.holdMs;void readTouchStatus();}catch(e){status.value=(e as Error).message;}}
+async function save(patch:Partial<typeof settings.value>){if(busy.value)return;busy.value=true;try{const result=await saveRadialSettings(settings.value.revision,{...settings.value,...patch});settings.value=result;status.value='已保存。';return result;}catch(e){status.value=(e as Error).message;await load();}finally{busy.value=false;retireTouchStatus();void readTouchStatus();}}
 function toggle(key:'enabled'|'monitorHold'|'feedback'|'fullScreenHold', event: MouseEvent){
   if (busy.value || !ownsControl(event.currentTarget)) return;
   const next = !settings.value[key],owner=presentation;
@@ -64,9 +84,20 @@ async function applyHold(event:MouseEvent){
   const saved=await save({holdMs:value});
   if(alive&&pageActive&&presentation===owner&&saved?.holdMs===value)accepted('DefaultOk');
 }
-async function preview(event:MouseEvent){if(!ownsControl(event.currentTarget))return;if(!isNativeRuntime){status.value='使用端可在主线测试窗口中呼出。';return;}try{const snapshot=getSharedPowerLifecycle(),powerScope=sharedPowerWriteScope(snapshot),powerPublicationRevision=snapshot?.publicationRevision;
-  if(!powerScope||snapshot?.scopeReadbackPending||powerPublicationRevision===undefined||!Number.isSafeInteger(powerPublicationRevision)||powerPublicationRevision<=0)throw new Error('当前无法提交轮盘请求，请在唤醒后重试');
-  const result=await invoke<{ok:boolean;reason?:string}>('radial.request',{source:'settings',powerScope,powerPublicationRevision});if(!result.ok)throw new Error(result.reason||'呼出失败');}catch(e){status.value=(e as Error).message;}}
+async function preview(event:MouseEvent){
+  const target=event.currentTarget;
+  if(!ownsControl(target))return;
+  const ticket=++previewTicket,owner=presentation;
+  if(!isNativeRuntime){status.value='使用端可在主线测试窗口中呼出。';return;}
+  const permit=captureSharedPowerPublicationPermit();
+  if(!permit||permit.wire.powerPublicationRevision<=0){status.value='当前无法提交轮盘请求，请在唤醒后重试';return;}
+  try{
+    const result=await invoke<{ok:boolean;reason?:string}>('radial.request',{source:'settings',...permit.wire});
+    if(!result.ok)throw new Error(result.reason||'呼出失败');
+  }catch(e){
+    if(ticket===previewTicket&&owner===presentation&&alive&&ownsControl(target)&&permit.current())status.value=(e as Error).message;
+  }
+}
 function closed(restoreFocus:boolean){
   const target=entry,owner=presentation;
   editorOpen.value=false;recordOpen.value=false;entry=null;editorOrigin.value=null;
@@ -76,10 +107,20 @@ function closed(restoreFocus:boolean){
   // Refresh settings independently; their reply does not own focus.
   void load();
 }
-onMounted(()=>{stopTouchStatus=onNative('radial.source-status',showTouchStatus);void load();});
+onMounted(()=>{
+  // A producer event can request a fresh read, but its payload cannot restore an old observer's presentation.
+  stopTouchStatus=onNative('radial.source-status',()=>{void readTouchStatus(true);});
+  stopStatusPower=onSharedPowerLifecycle(()=>{
+    retireTouchStatus();void readTouchStatus();
+  },{observePublicationRevision:true,observeNotificationSequence:true,observeSuspendSerial:true});
+  stopStatusVisibility=onUiVisibilityChange(({visible})=>{
+    if(!visible){++previewTicket;retireTouchStatus();}else void readTouchStatus();
+  });
+  void load();
+});
 onActivated(()=>{pageActive=true;return load();});
-onBeforeUnmount(()=>{alive=false;pageActive=false;++statusTicket;stopTouchStatus?.();});
-onDeactivated(()=>{pageActive=false;++presentation;editorOpen.value=false;recordOpen.value=false;entry=null;editorOrigin.value=null;});
+onBeforeUnmount(()=>{alive=false;pageActive=false;retireTouchStatus();stopTouchStatus?.();stopStatusPower?.();stopStatusVisibility?.();});
+onDeactivated(()=>{pageActive=false;++presentation;retireTouchStatus();editorOpen.value=false;recordOpen.value=false;entry=null;editorOrigin.value=null;});
 </script>
 <template><IntegratedPage title="触摸轮盘" hide-heading><div ref="page" class="radial-settings-page" :inert="editorOpen||recordOpen||undefined"><header><h2>触摸轮盘</h2><p>长按监控，松手呼出；手柄、触摸与快捷键共用一个菜单</p></header>
   <section class="radial-settings-card"><div class="setting-row"><div><h3>启用一体化轮盘</h3><p>保留监控位置，关闭后返回监控</p></div><button :disabled="busy" :aria-pressed="settings.enabled" data-key-feedback-own-cue @click="toggle('enabled', $event)">{{settings.enabled?'已开启':'已关闭'}}</button></div><div class="setting-row"><div><h3>监控长按呼出</h3><p>按住达到时长后松手呼出；拖动可取消呼出并移动监控</p></div><button :disabled="busy" :aria-pressed="settings.monitorHold" data-key-feedback-own-cue @click="toggle('monitorHold', $event)">{{settings.monitorHold?'已开启':'已关闭'}}</button></div><div data-gp-slider-draft @gp:slider-edit-cancel="holdDraft=settings.holdMs"><Slider v-model="holdDraft" :min="400" :max="1500" :step="50" label="长按时长" aria-label="长按呼出时长" unit="ms" :disabled="busy"/></div><button :disabled="busy||holdDraft===settings.holdMs" data-key-feedback-own-cue @click="applyHold">应用长按时长</button><div class="setting-row"><div><h3>触觉反馈</h3><p>沿用触摸板滑动反馈和强度设置，与游戏反馈协调</p></div><button :disabled="busy" :aria-pressed="settings.feedback" data-key-feedback-own-cue @click="toggle('feedback', $event)">{{settings.feedback?'已开启':'已关闭'}}</button></div></section>

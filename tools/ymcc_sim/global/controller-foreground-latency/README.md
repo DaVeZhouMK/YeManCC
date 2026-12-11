@@ -44,6 +44,20 @@ diagnostic spool to reproduce exit 2 with no record, then checks three original
 player deadlines, refusal of stale work, and return only with fresh controlled
 observations. It does not run Win5 hardware, the actual refresh tool, or a Host.
 
+For the Win5 `124337` field-shaped failure, use the fixed Node runner
+`tools/shield_foreground_field_selftest.mjs --output <fresh-directory> --win5-return-veto`.
+This separate direct selection (not part of `all` or the optimization cache)
+uses an inert exit-6 child writing a synthetic Disable=23 diagnostic through the
+actual spool. The virtual target is OFF. It distinguishes configuration return
+from refresh acceptance and checks that the same edge does not retry or invoke
+a root reset. The later successful leaf observations are simulated.
+
+Use `--win5-switch-veto` instead to exercise the earlier direction change:
+return configuration while the original isolation helper is still live, retire
+that exact writer, then start and settle a distinct return writer. Both children
+are inert exit-6 helpers with distinguishable stdout and independent Jobs.
+This also remains a separate direct selection, not part of `all` or the cache.
+
 For the same single case through the core entry, use
 `YMCC_FOREGROUND_SHIELD_MODE=win5-return-exit2` with
 `Run.ps1 -Optimized -Mode plan -Tests controller.foreground-shield-field`.

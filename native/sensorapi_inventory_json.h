@@ -54,6 +54,8 @@ Json snapshotJson(Census::View view,const Ticket& current,const std::string& dev
             {"candidates",entries},{"providers",providerRows}};
         if(cached.metadataContextCurrent&&complete)groups=providerRows;
     }
+    view.retireExpiredPower();
+    if(!cached.metadataContextCurrent)groups=nullptr;
     return {{"schemaVersion",1},{"scope","windows-sensorapi-metadata"},{"readOnly",true},{"queryDoesNotEnumerate",true},
         {"queryDoesNotStartSampling",true},{"deviceClass",deviceClass},{"observedAtUptimeMs",started},{"completedAtUptimeMs",finished},
         {"contextStableAtCheck",stable},{"metadataContextCurrent",cached.metadataContextCurrent},{"reason",cached.reason},

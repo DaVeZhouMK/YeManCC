@@ -1158,6 +1158,18 @@ static unsigned desktopMouseLeaseChecks() {
 int wmain(int argc,wchar_t** argv) {
     if(argc==2 && std::wstring(argv[1])==L"--gpd-terminal-inert-leaf")return 6;
     if(argc==2 && std::wstring(argv[1])==L"--gpd-return-inert-leaf-exit2")return 2;
+    if(argc==2 && (std::wstring_view(argv[1])==L"--gpd-return-inert-leaf-veto" ||
+        std::wstring_view(argv[1])==L"--gpd-entry-inert-leaf-veto")){
+        // Field-shaped stdout only: no hardware or sleeping for the reported interval.
+        constexpr char receipt[]=R"(YMCC_MSI_GAME_AUTHORITY_DIAGNOSTIC {"Schema":1,"Kind":"ymcc.gameRefresh.failure","Stage":"disable","Result":6,"Xusb":false,"PrepareLocateResult":0,"CurrentLocateResult":0,"SameNode":true,"DisableCallEntered":true,"DisableResult":23,"EnableCallEntered":false,"EnableResult":null,"CompensationChecked":false,"CompensationAttempted":false,"ExceptionType":"System.InvalidOperationException","ExceptionHResult":-2146233079,"TimingClock":"monotonic","DisableCallElapsedMs":5322,"DisableFailureObservationElapsedMs":0,"DisableFailureStatus":{"State":"observed","LocateResult":0,"SameNode":true,"StatusResult":0,"Status":25174026,"Problem":0,"PostLocateResult":0,"PostSameNode":true,"LocateElapsedMs":0,"StatusElapsedMs":0,"PostLocateElapsedMs":0}})";
+        // Distinct receipts reveal accidental reuse across directions.
+        std::string wire(receipt);
+        if(std::wstring_view(argv[1])==L"--gpd-entry-inert-leaf-veto")wire.replace(wire.find("5322"),4,"5330");
+        const HANDLE output=GetStdHandle(STD_OUTPUT_HANDLE);DWORD written=0;
+        const DWORD count=static_cast<DWORD>(wire.size());
+        if(!WriteFile(output,wire.data(),count,&written,nullptr) || written!=count)return 9;
+        return 6;
+    }
     const bool desktopMouseOnly=argc==3 && std::wstring(argv[2])==L"--desktop-mouse-lease";
     if(!desktopMouseOnly && argc!=2 && !(argc==3 && (std::wstring(argv[2])==L"--shield-mutation-probes" || std::wstring(argv[2])==L"--shield-priority-probes" || std::wstring(argv[2])==L"--shield-native-off-probes" || std::wstring(argv[2])==L"--native-visibility-write" || std::wstring(argv[2])==L"--native-handoff-cycle" || std::wstring(argv[2])==L"--native-handoff-before" || std::wstring(argv[2])==L"--native-handoff-partial-before"))) return 2;
     const bool mutationProbesOnly=argc==3 && std::wstring(argv[2])==L"--shield-mutation-probes";

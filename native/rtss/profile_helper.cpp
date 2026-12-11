@@ -18,7 +18,13 @@ static DWORD invokeSdk(LoadProfileFn load, UpdateProfilesFn update,const ymcc::r
         update();
         return ERROR_SUCCESS;
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return GetExceptionCode(); }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        const DWORD code = GetExceptionCode();
+        // Only the post-dispatch path may emit the helper's receipt codes.
+        return code == ymcc::rtss::kProfileDispatchedUiRetired ||
+            code == ymcc::rtss::kProfileDispatchedUiNotAttempted ||
+            code == ymcc::rtss::kProfileDispatchedUiSendIncomplete ? ERROR_UNHANDLED_EXCEPTION : code;
+    }
 }
 // UpdateProfiles notifies hooked applications, not the host's profile UI.
 // On RTSS 7.3.8.28315, SDK SaveProfile also sends a profile-saved notification
@@ -42,9 +48,11 @@ static bool supportsGlobalProfileNotification(const std::wstring& exe) {
 struct GlobalProfileNotification {
     const std::wstring& exe;
     const ymcc::rtss::ProfilePower& power;
+    bool attempted = false;
+    bool sendCompleted = false;
 };
 static BOOL CALLBACK notifyMatchingRtss(HWND hwnd, LPARAM cookie) {
-    const auto& request = *reinterpret_cast<const GlobalProfileNotification*>(cookie);
+    auto& request = *reinterpret_cast<GlobalProfileNotification*>(cookie);
     if (!request.power.current()) return FALSE;
     // The hidden name is the same SDK endpoint used by SaveProfile.
     wchar_t title[64]{};
@@ -64,8 +72,9 @@ static BOOL CALLBACK notifyMatchingRtss(HWND hwnd, LPARAM cookie) {
         COPYDATASTRUCT data{0x50534156u, sizeof(globalProfile), &globalProfile};
         DWORD_PTR ignored = 0;
         // Delivery is best-effort, never an acknowledgement of rendered FPS.
-        (void)SendMessageTimeoutW(hwnd, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &ignored);
+        request.attempted = true;
+        request.sendCompleted = SendMessageTimeoutW(hwnd, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &ignored) != 0;
     }
     CloseHandle(process);
     return matches ? FALSE : TRUE;
@@ -102,11 +111,12 @@ int wmain(int argc, wchar_t** argv) {
     // Process teardown reclaims the entire helper after a single SDK call.
     if (result != ERROR_SUCCESS || !refreshGui) return static_cast<int>(result);
     if (!power.current()) return static_cast<int>(ymcc::rtss::kProfileDispatchedUiRetired);
+    GlobalProfileNotification request{rtssExe, power};
     if (supportsGlobalProfileNotification(rtssExe)) {
-        GlobalProfileNotification request{rtssExe, power};
         EnumWindows(notifyMatchingRtss, reinterpret_cast<LPARAM>(&request));
     }
     if (!power.current()) return static_cast<int>(ymcc::rtss::kProfileDispatchedUiRetired);
-    return ERROR_SUCCESS;
+    if (!request.attempted) return static_cast<int>(ymcc::rtss::kProfileDispatchedUiNotAttempted);
+    return request.sendCompleted ? ERROR_SUCCESS : static_cast<int>(ymcc::rtss::kProfileDispatchedUiSendIncomplete);
 }
 

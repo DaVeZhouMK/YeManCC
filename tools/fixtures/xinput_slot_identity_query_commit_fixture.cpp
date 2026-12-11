@@ -2,6 +2,7 @@
 // No Windows, HIDMaestro, Host, service or device libraries are linked.
 #include "json.hpp"
 #include "touch_haptic_dispatch.h"
+#include "sleep_power_state.h"
 #include "xinput_identity_refresh_policy.h"
 #include <atomic>
 #include <memory>
@@ -97,7 +98,12 @@ static int msiDinputFeedbackWrite(BYTE,BYTE,bool,const char*,const HidHideMsiMai
 static ymcc::touchhaptic::Dispatch g_touchHapticDispatch;
 static ymcc::touchhaptic::Summary g_touchHapticSummary;
 static int feedbackStarts=0;
-static ymcc::touchhaptic::Receipt nativeScheduleTouchFeedback(int strength,const ymcc::touchhaptic::SourceToken*){feedbackStarts++;ymcc::touchhaptic::Receipt r;r.ok=true;r.backend=ymcc::touchhaptic::Backend::XInput;r.strength=strength;return r;}
+static auto fixtureTouchPower(){ymcc::sleeppower::SharedPowerV1 p;p.generation=currentPowerGeneration();
+ p.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;return p;}
+[[maybe_unused]] static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& power){
+ return ymcc::sleeppower::samePowerRevocation(power,fixtureTouchPower());}
+static ymcc::touchhaptic::Receipt nativeScheduleTouchFeedback(int strength,const ymcc::touchhaptic::SourceToken*,
+ const ymcc::sleeppower::SharedPowerV1* =nullptr){feedbackStarts++;ymcc::touchhaptic::Receipt r;r.ok=true;r.backend=ymcc::touchhaptic::Backend::XInput;r.strength=strength;return r;}
 @@FEEDBACK_TICKET@@
 
 static bool latestLive=false;static std::string latestSource="none";static XINPUT_GAMEPAD latestPad;

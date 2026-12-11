@@ -4,7 +4,7 @@ import { normalizeScreenTouchpadSummon, screenTouchpadDefaults } from '../../src
 import { computeInputConfigHash } from '../../src/bridge/inputConfigHash';
 import { equalSettingsDocuments } from '../../src/bridge/settingsBaseline';
 import { captureBootPreferenceWrite, projectBootPreferenceExtensions, type BootPreferenceWrite } from '../../src/bridge/bootModeGlobalPreferences';
-import { onSharedPowerLifecycle as watchRealPower, captureSharedPowerPublicationPermit } from '../../src/bridge/powerLifecycleState';
+import { onSharedPowerLifecycle as watchRealPower, captureSharedPowerPublicationPermit as captureRealPowerPermit } from '../../src/bridge/powerLifecycleState';
 /** In-memory native owners. Never imports production IO or writes user settings. */
 export const copy = <T>(value: T): T => structuredClone(value);
 export const calls: Array<{op:string;value?:any;origin?:string;scopedAppearanceRead?:boolean}> = [];
@@ -237,11 +237,12 @@ async function retireLegacyStartup(args:any){
 }
 export const defaultReceiptPower={known:true,phase:'ready',generation:2,suspendSerial:0,observedNotificationSequence:0,publicationRevision:1,hardwareWritesAllowed:true,notificationPending:false};
 export const getSharedPowerLifecycle=()=>state.powerLifecycle??defaultReceiptPower;
+export const captureSharedPowerPublicationPermit=()=>captureRealPowerPermit(getSharedPowerLifecycle);
 export async function startAppPowerWatch(){
  let stop=()=>{};
  await new Promise<void>((resolve,reject)=>{
   const timer=setTimeout(()=>reject(Error('fixture Ready not published')),500);
-  stop=watchRealPower(()=>{if(captureSharedPowerPublicationPermit()){clearTimeout(timer);resolve();}});
+  stop=watchRealPower(()=>{if(captureRealPowerPermit()){clearTimeout(timer);resolve();}});
  }).catch(error=>{stop();throw error;});
  return stop;
 }

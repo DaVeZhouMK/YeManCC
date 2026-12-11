@@ -937,7 +937,7 @@ def run_shared_facts(output_dir: pathlib.Path, selection: str = 'shared-facts', 
     vcvars=pathlib.Path('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')
     env_script='import {calibrationToolchainPreamble} from "./tools/fixtures/hc_reviewed_calibration/toolchain.mjs";process.stdout.write(calibrationToolchainPreamble(process.argv[1]));'
     env_run=subprocess.run([str(ROOT.parents[2]/'Environment/Toolchains/nodejs/node-v22.14.0-win-x64/node.exe'),'--input-type=module','-e',env_script,str(vcvars)],cwd=ROOT,capture_output=True,text=True,encoding='utf-8',check=True)
-    object_format = ' /bigobj' if selection == 'rotation' else ''
+    object_format = ' /bigobj' if selection == 'rotation' or archive_phase == 'promotion' else ''
     command=f'cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2{object_format} "{cpp}" /I"{ROOT / "deps/json"}" /I"{ROOT / "native"}" /I"{ROOT / "tools/fixtures"}" /Fo"{run / "harness.obj"}" /Fe"{exe}" /link advapi32.lib user32.lib bcrypt.lib'
     save('build.cmd',env_run.stdout+command+'\r\nexit /b %errorlevel%\r\n')
     compiled=subprocess.run(['cmd.exe','/d','/c',str(run/'build.cmd')],cwd=run,capture_output=True,text=True,errors='replace',timeout=180)

@@ -627,6 +627,16 @@ static unsigned lateWakeNativeTests(const json& payload){
         check(!apiCalls&&!monitorCalls,"unclassified window delivery cannot replace the admitted wake before sending");
     });
 
+    lateScenario("unexpected wake cannot reuse the route capability after it changes",[]{
+        observe507(5,1200000);
+        check(sgSleepRetryActive(),"original non-user wake starts the bounded retry");
+        afterLog=[](const char* event){if(std::string(event)=="sleep-request-dispatch")liveAoAcOverride=0;};
+        dispatch();
+        check(liveAoAcOverride==0&&modern&&capabilitiesKnown,"direct S0 capability is withdrawn after route selection without a new receipt");
+        check(!apiCalls&&!monitorCalls&&!sgSleepRetryActive()&&!g_sgRetryDueTick,
+            "must not invoke Windows under either mode or schedule an extra retry");
+        check(g_sgAutomaticSleepBudget.requests()==1,"late veto does not refund or replenish the prior charge");
+    });
     lateScenario("entry-success-after-dispatch-log-vetoes",[]{g_sgRetryEntryFailure=true;sgStartSleepRetry(SgRetryKind::EntryFailure,"explicit-failed-entry");afterLog=[](const char* event){if(std::string(event)=="sleep-request-dispatch")sgSleepTimeoutRecordSystemSuccess(fixtureFileTime);};dispatch();check(!apiCalls&&!monitorCalls,"callback-side Windows success vetoes after the actual final sender log");});
     lateScenario("entry-Windows-reentry-after-dispatch-log-vetoes",[]{g_sgRetryEntryFailure=true;g_entryFailureInterruptedAt=fixtureFileTime;sgStartSleepRetry(SgRetryKind::EntryFailure,"explicit-failed-entry");afterLog=[](const char* event){if(std::string(event)=="sleep-request-dispatch")g_sgLastKernel506EventFileTime=fixtureFileTime;};dispatch();check(!apiCalls&&!monitorCalls,"Windows reentry during final source preparation wins before actual suspend");});
     lateScenario("entry-hibernate-handoff-callback-vetoes",[]{g_sgRetryEntryFailure=true;sgStartSleepRetry(SgRetryKind::EntryFailure,"explicit-failed-entry");afterLog=[](const char* event){if(std::string(event)=="sleep-request-dispatch")systemWakeCallback(507,-1,fixtureFileTime,fixtureFileTime,20);};dispatch();check(!apiCalls&&!monitorCalls,"actual reason20 callback hands the entry to Windows before the sender");});

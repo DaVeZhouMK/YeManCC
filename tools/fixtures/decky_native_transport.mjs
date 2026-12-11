@@ -24,6 +24,6 @@ class SocketAdapter {
     this.raw.destroy();
   }
 }
-function awaitState(client,predicate){if(predicate(client.snapshot()))return Promise.resolve(client.snapshot());const done=deferred();const stop=client.subscribe(state=>{if(predicate(state))done.resolve(state);});return bounded(done.promise,'client state').finally(stop);}
+function awaitState(client,predicate,wait=bounded){const current=client.snapshot();if(predicate(current))return Promise.resolve(current);const done=deferred();const stop=client.subscribe(state=>{if(predicate(state))done.resolve(state);});return wait(done.promise,'client state').finally(stop);}
 
 export {SocketAdapter,awaitState};

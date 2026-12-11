@@ -27,7 +27,12 @@ try{
   const match=[...powerPolicyHeader.matchAll(new RegExp('^inline bool '+name+'\\([^\\n]+\\{','gm'))];
   if(match.length!==1)throw Error('Public input power policy '+name);
   return powerPolicyHeader.slice(match[0].index,closeBrace(powerPolicyHeader,match[0].index+match[0][0].length-1)+1);
- }).join('\n');
+ }).join('\n')+'\n'+extractStandbyQuery();
+ function extractStandbyQuery(){
+  const start=powerPolicyHeader.search(/template<class StandbyQuery>\r?\ninline bool currentWithStandbyQuery\(/);
+  if(start<0)throw Error('Public input power standby query');
+  return powerPolicyHeader.slice(start,closeBrace(powerPolicyHeader,powerPolicyHeader.indexOf('{',start))+1);
+ }
  result.bindings.push({symbol:'dsu-public-input-power:executed',sha256:sha(powerPolicy)});
  fixture=fixture.replace('// @@HOST_GATE@@',method('inputHostWindowsMotionSubmissionCurrent')).replace('// @@DSU_POWER_POLICY@@','namespace ymcc::inputHost::sharedPower {\n'+powerPolicy+'\n}').replace('// @@DSU_GATE@@',method('inputCaptureDsuFrameCurrent'));
  const pad=extract(source,'inputCaptureOnGamepad').code,normalized=pad.replace(/\r\n/g,'\n');

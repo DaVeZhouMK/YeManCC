@@ -39,6 +39,8 @@ def run(c):
                'ready-wake':[('lifetime',e) for e in ['entry-current','entry-stale','entry-missing','entry-future','query-current','query-stale','exit']+(['display-idle'] if 'g_sgCancellationReady.allowsCurrent(' in source else [])],
                'kernel-wake-redelivery':[('kernel-wake-redelivery',e) for e in ['failed507','success507','new-generation','new-suspend','older-suspend','manual-before-late-suspend','manual-after-late-suspend','manual-drain-during-suspend','late-manual-before-current-exit','late-manual-after-current-exit','late-manual-replaced-entry','continue-to-s4','coalesce507','manual507','manual507-delayed','exit','failed506','success506','replace506','retired506','generation506','exit506','cross107failed','cross107posted','cross507failed','posted107-after507','posted107-before507']],
                'kernel-wake-readback':[('kernel-wake-readback',e) for e in ['only507','only107','live-first','readback-first','equal-live-s4','equal-recovered-s4','equal-recovered-s4-first','continuing-equal','continuing-newer','query-permutation','new506-before','new506-queued','new-generation','new-suspend','exit']]}
+        exact['kernel-wake-redelivery'].extend(('kernel-wake-redelivery',e) for e in [
+            'handoff-equal-posted','handoff-equal-failed','handoff-equal-superseded','handoff-older-failed','ordinary-equal-failed'])
         exact['kernel-wake-probe']=[('kernel-wake-probe',e) for e in ['live-after-empty','replay-after-empty','early-hint','new506','new-suspend','empty-followup-budget','hint-during-found','hint-during-empty','hint-during-superseded','new-cycle-hint','new-cycle-hint-expired','timeout-then-hint','hint-during-timeout','denied-then-hint','timeout-followup-budget','duplicate-then-s4','hint-during-duplicate','s3-evidence-then-s4','pool-refused-primary','pool-refused-followup']]
         if selected not in exact:raise RuntimeError('unknown cancellation selection')
         exact['kernel-wake-probe'].extend(('kernel-wake-probe',e) for e in [
@@ -46,6 +48,9 @@ def run(c):
             'queued-primary-expired-revoked-hint','active-primary-expired-fresh-hint','active-primary-expired-stale-hint',
             'active-primary-expired-revoked-hint','active-primary-expired-denied',
             'classic-completion-scope-retired','classic-completion-scope-retired-queued','classic-completion-scope-current'])
+        exact['kernel-wake-probe'].extend(('kernel-wake-probe',e) for e in [
+            'held-display-found','held-display-empty','held-display-expired','held-display-superseded',
+            'held-display-entry-replaced','held-display-ignored','held-display-worker-start-expired'])
         cases=exact[selected]
     def write(name,data):
         with (out/name).open('xb') as f:f.write(data)
@@ -128,6 +133,10 @@ def run(c):
             helper='sgWakeGameRecoveryTickUnlocked';body=function(helper,header,'native/wake_game_recovery.h')
             batch.append(body);fragments.append(dict(name=helper,sha256=hashlib.sha256(body.encode()).hexdigest(),verbatim=True))
         body=function(name,header,'native/wake_game_recovery.h');batch.append(body);fragments.append(dict(name=name,sha256=hashlib.sha256(body.encode()).hexdigest(),verbatim=True))
+    if 'sgSleepRepairPowerCurrent(' in header:
+        body=function('sgSleepRepairPowerCurrent',header,'native/wake_game_recovery.h')
+        batch.insert(0,body)
+        fragments.append(dict(name='sgSleepRepairPowerCurrent',sha256=hashlib.sha256(body.encode()).hexdigest(),verbatim=True))
     text('wake_batch.inc','\n'.join(batch)+'\n')
     text('sgNotifyWork.inc',function('sgNotifyWork')+'\n')
     resume=(root/'native/wake_game_resume.h').read_text(encoding='utf-8-sig')
@@ -144,7 +153,7 @@ def run(c):
         dependencies='#include "sleep_kernel_cycle.h"\n#include "sleep_timeout_policy.h"\n#include "sleep_residency_evidence.h"\n'+'\n'.join(declarations)+'\n'
         if 'sgKernelControlSuspendEntryCurrent(' in source:
             dependencies+='#define YMCC_FIXTURE_QUALIFIED_KERNEL_ENTRY 1\n'
-        for name in ('sgKernelEntryIdentity','sgKernelExitIdentity','sgKernelControlSuspendEntryCurrent','sgLatestKernelCancellationReadyVetoEntryFileTime'):
+        for name in ('sgKernelEntryIdentity','sgKernelExitIdentity','sgKernelControlSuspendEntryCurrent','sgLatestKernelControlSuspendEntryFileTime','sgLatestKernelCancellationReadyVetoEntryFileTime'):
             if name+'(' in source:
                 body=function(name,cycle,'native/sleep_kernel_cycle_native.inc')
                 dependencies+=body+'\n'

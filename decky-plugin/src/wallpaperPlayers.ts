@@ -3,7 +3,7 @@ import {enterWallpaper,type WallpaperEntrance} from './wallpaperEntrance';
 export interface WallpaperVideoFrame {contextSeq:number;appId:string;opacity?:number;blur?:number;entry:{assetId:string;revision:string;bindingRevision:number;kind:string;url:string;reducedPlayback?:true;recoverOriginal?:true;playback?:typeof DEFAULT_GAME_MEDIA_PLAYBACK};}
 type StartupTiming={reducedPlayback:boolean;prepareMs:number;metadataMs:number|null;seekedMs:number|null;seekTargetS:number|null;};
 type StartupMediaState={seeking:boolean;networkState:number;seekableAtTarget:boolean|null;bufferedAtTarget:boolean|null;};
-interface PlayerOptions {entrance?:WallpaperEntrance;allowed?:()=>boolean;presented?:(frame:WallpaperVideoFrame,detail:StartupTiming)=>void;observeComposition?:(renewed:boolean)=>boolean;composited?:(frame:WallpaperVideoFrame,detail:{sinceRevealMs:number;presentedFrames:number})=>void;recovering?:(frame:WallpaperVideoFrame,detail:{reason:string;inactiveMs:number;retryDelayMs:number;readyState:number;errorCode?:number;position?:number;startupMediaState?:StartupMediaState;fallbackReportSent?:boolean}&Partial<StartupTiming>)=>void;now?:()=>number;schedule?:(run:()=>void,delay:number)=>ReturnType<typeof setTimeout>;cancel?:(timer:ReturnType<typeof setTimeout>)=>void;}
+interface PlayerOptions {entrance?:WallpaperEntrance;allowed?:()=>boolean;preparing?:(frame:WallpaperVideoFrame)=>void;presented?:(frame:WallpaperVideoFrame,detail:StartupTiming)=>void;observeComposition?:(renewed:boolean)=>boolean;composited?:(frame:WallpaperVideoFrame,detail:{sinceRevealMs:number;presentedFrames:number})=>void;recovering?:(frame:WallpaperVideoFrame,detail:{reason:string;inactiveMs:number;retryDelayMs:number;readyState:number;errorCode?:number;position?:number;startupMediaState?:StartupMediaState;fallbackReportSent?:boolean}&Partial<StartupTiming>)=>void;now?:()=>number;schedule?:(run:()=>void,delay:number)=>ReturnType<typeof setTimeout>;cancel?:(timer:ReturnType<typeof setTimeout>)=>void;}
 type VideoAppearance=Pick<CSSStyleDeclaration,'objectFit'|'opacity'|'filter'>;
 type Slot={node:HTMLVideoElement;frame:WallpaperVideoFrame;key:string;ready:boolean;dead:boolean;presented:boolean;compositionRequest:{id:number}|null;animation:Animation|null;playRequested:boolean;appearance:VideoAppearance|null;playback:{start:number;end:number;initialStart:number}|null;loopRange:{duration:number;start:number;end:number}|null;position:number;startedAt:number;metadataAt:number|null;seekedAt:number|null;progressAt:number;stableAt:number|null;interruption:{at:number;reason:string}|null;};
 const identity=(frame:WallpaperVideoFrame)=>JSON.stringify([frame.appId,frame.entry.assetId,frame.entry.revision,frame.entry.bindingRevision,frame.entry.url,frame.entry.playback||DEFAULT_GAME_MEDIA_PLAYBACK]);
@@ -241,7 +241,9 @@ export class WallpaperPlayers {
     node.addEventListener('error',()=>this.recover(slot));
     node.addEventListener('seeking',()=>this.seeking(slot));
     for(const event of ['waiting','stalled','pause'])node.addEventListener(event,()=>this.interrupted(slot,event));
-    node.src=frame.entry.url;return slot;
+    node.src=frame.entry.url;
+    try{this.options.preparing?.(frame);}catch{} // Diagnostics cannot veto startup.
+    return slot;
   }
   private play(slot:Slot){
     if(!this.active(slot))return;

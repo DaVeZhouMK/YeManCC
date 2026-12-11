@@ -1,5 +1,6 @@
 /** Shortcut results for monitor consumers. This module never renders or performs an action. */
 import { on } from './ipc';
+import type { SharedPowerWriteScope } from './powerLifecycleState';
 
 export const SHORTCUT_FEEDBACK_EVENT = 'input.shortcutFeedback';
 export type ShortcutFeedbackState = 'applied' | 'saved' | 'pending' | 'failed';
@@ -14,6 +15,8 @@ export interface ShortcutActionFeedback {
   occurredAtUnixMs: number;
   expiresAtUnixMs: number;
   powerGeneration: number;
+  powerScope?: SharedPowerWriteScope;
+  powerPublicationRevision?: number;
   value?: { text: string; number?: number; unit?: string };
   presentation: { fullscreen: true; leftMonitor: true };
 }
@@ -34,6 +37,17 @@ export function normalizeShortcutActionFeedback(raw: unknown, now = Date.now()):
     title: value.title, message: value.message, occurredAtUnixMs, expiresAtUnixMs, powerGeneration: value.powerGeneration!,
     presentation: { fullscreen: true, leftMonitor: true },
   };
+  // Keep the producer's authorization across normalization and re-normalization.
+  if (value.powerScope !== undefined) {
+    const scope = value.powerScope;
+    if (!Array.isArray(scope) || scope.length !== 3 || scope[0] !== result.powerGeneration || scope[0] <= 0 ||
+        !Number.isSafeInteger(scope[1]) || scope[1] < 0 || !Number.isSafeInteger(scope[2]) || scope[2] < 0) return null;
+    result.powerScope = [scope[0], scope[1], scope[2]];
+  }
+  if (value.powerPublicationRevision !== undefined) {
+    if (!result.powerScope || !Number.isSafeInteger(value.powerPublicationRevision) || value.powerPublicationRevision < 0) return null;
+    result.powerPublicationRevision = value.powerPublicationRevision;
+  }
   if (value.value && text(value.value.text, 96)) {
     result.value = { text: value.value.text };
     if (typeof value.value.number === 'number' && Number.isFinite(value.value.number)) result.value.number = value.value.number;

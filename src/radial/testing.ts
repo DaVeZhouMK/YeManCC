@@ -1,50 +1,92 @@
 import { watch } from 'vue';
 import type { Router } from 'vue-router';
-import { getUiSetting, setUiSettings, uiSettingsLoaded } from '@/bridge/uiSettings';
+import { getUiSetting, refreshUiScopedSwitch, setUiScopedSwitch, setUiSettings, uiSettingsLoaded } from '@/bridge/uiSettings';
 import { invoke, isNativeRuntime } from '@/bridge/ipc';
+import { captureSharedPowerPublicationPermit, onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
 import { RADIAL_USER_AVAILABLE } from './availability';
 import { radialTestingEnabled } from './testingState';
 import type { startRadialHost } from './host';
 
+type Permit = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
+const retired = () => Error('电源状态已变化，轮盘测试开关未确认');
 let pending: Promise<void> = Promise.resolve();
 let startHost: typeof startRadialHost | undefined;
 let lifetime = 0;
+let nativeEnabledAt: string | undefined;
 let nativeDisableConfirmed = false;
-/** Serialize native admission with preference changes; stale enables never open UI. */
-export function syncRadialTestingPreference(): Promise<void> {
-  if (!getUiSetting('radialTestingEnabled')) radialTestingEnabled.value = false;
+let writing = false, readbackOwed = false;
+
+/** Serialize runtime admission; captured work cannot inherit the next Ready. */
+export function syncRadialTestingPreference(original?: Permit): Promise<void> {
   const owner = lifetime;
+  const permit = original ?? (isNativeRuntime ? captureSharedPowerPublicationPermit() : undefined);
+  const current = () => owner === lifetime && (!isNativeRuntime || permit?.current() === true);
+  if (!current()) return Promise.resolve();
   const next = pending.catch(() => {}).then(async () => {
-    if (owner !== lifetime) return;
+    if (!current() || writing) return;
+    if (readbackOwed && permit) {
+      await refreshUiScopedSwitch('radialTestingEnabled', permit);
+      if (!current() || writing) return;
+      readbackOwed = false;
+    }
     const enabled = RADIAL_USER_AVAILABLE && getUiSetting('radialTestingEnabled');
-    // Load the host before admitting native summons. Off never needs the host.
+    if (!enabled) radialTestingEnabled.value = false;
     if (enabled && !startHost) {
       startHost = (await import('./host')).startRadialHost;
-      if (owner !== lifetime || !getUiSetting('radialTestingEnabled')) return;
+      if (!current() || writing || !getUiSetting('radialTestingEnabled')) return;
     }
-    if (isNativeRuntime) {
-      // The first disable also retires native resources left by an older renderer.
+    if (isNativeRuntime && permit) {
       if (!enabled && nativeDisableConfirmed) return;
+      if (enabled && nativeEnabledAt === permit.operationKey) {
+        radialTestingEnabled.value = true;
+        return;
+      }
+      nativeEnabledAt = undefined;
       nativeDisableConfirmed = false;
       const receipt = await invoke<{ok: boolean; enabled: boolean; reason?: string}>(
-        'radial.testing.configure', {enabled}, {timeoutMs: 3000});
-      if (owner !== lifetime) return;
+        'radial.testing.configure', { enabled, ...permit.wire }, { timeoutMs: 3000 });
+      if (!current()) return;
       if (!receipt?.ok || receipt.enabled !== enabled) {
         radialTestingEnabled.value = false;
-        throw new Error(receipt?.reason || '轮盘测试通道未确认，请重试。');
+        throw Error(receipt?.reason || '轮盘测试通道未确认，请重试。');
       }
+      nativeEnabledAt = enabled ? permit.operationKey : undefined;
       nativeDisableConfirmed = !enabled;
     }
-    radialTestingEnabled.value = enabled && getUiSetting('radialTestingEnabled');
+    if (current() && !writing) radialTestingEnabled.value = enabled && getUiSetting('radialTestingEnabled');
   });
   pending = next;
   return next;
 }
-export async function setRadialTestingPreference(enabled: boolean): Promise<void> {
-  await setUiSettings({radialTestingEnabled: enabled});
-  await syncRadialTestingPreference();
+export async function setRadialTestingPreference(enabled: boolean, original?: Permit): Promise<void> {
+  const owner = lifetime;
+  const permit = original ?? (isNativeRuntime ? captureSharedPowerPublicationPermit() : undefined);
+  if (writing) throw Error('轮盘测试开关保存中');
+  if (isNativeRuntime && !permit?.current()) throw retired();
+  writing = true;
+  try {
+    if (permit) {
+      readbackOwed = true;
+      const saved = await setUiScopedSwitch('radialTestingEnabled', enabled, { ...permit, current: () => owner === lifetime && permit.current() });
+      if (!permit.current() || owner !== lifetime) throw retired();
+      readbackOwed = false;
+      if (saved !== enabled) throw Error('轮盘测试开关保存回读不一致');
+    } else await setUiSettings({ radialTestingEnabled: enabled });
+  } finally {
+    writing = false;
+    // If the successor was already published while the write was pending, it
+    // may read back that durable state now, but never submit this gesture again.
+    if (permit && !permit.current() && owner === lifetime) refreshRadialTesting();
+  }
+  if (owner !== lifetime || permit?.current() === false) throw retired();
+  await syncRadialTestingPreference(permit);
+  if (owner !== lifetime || permit?.current() === false) throw retired();
+}
+function refreshRadialTesting() {
+  if (!writing && uiSettingsLoaded()) void syncRadialTestingPreference().catch(error => console.warn('[radial-testing]', error));
 }
 export function startRadialTestingHost(router: Router): {stop(): void} {
+  ++lifetime;
   let host: ReturnType<typeof startRadialHost> | null = null;
   const stopWatch = watch(radialTestingEnabled, enabled => {
     if (enabled && startHost) host ??= startHost(router);
@@ -53,17 +95,25 @@ export function startRadialTestingHost(router: Router): {stop(): void} {
       if (router.currentRoute.value.path === '/radial') void router.replace('/settings');
     }
   }, {flush: 'sync', immediate: true});
-  const changed = () => { void syncRadialTestingPreference().catch(error => console.warn('[radial-testing]', error)); };
-  window.addEventListener('ui-settings:loaded', changed);
-  window.addEventListener('ui-settings:changed', changed);
-  if (uiSettingsLoaded()) changed();
+  window.addEventListener('ui-settings:loaded', refreshRadialTesting);
+  window.addEventListener('ui-settings:changed', refreshRadialTesting);
+  const stopPower = isNativeRuntime ? onSharedPowerLifecycle(refreshRadialTesting, {
+    observePublicationRevision: true, observeNotificationSequence: true, observeSuspendSerial: true,
+    onReadyRecheck: refreshRadialTesting,
+  }) : undefined;
+  refreshRadialTesting();
   return {stop() {
-    ++lifetime;
+    const owner = ++lifetime;
     nativeDisableConfirmed = false;
+    nativeEnabledAt = undefined;
+    stopPower?.();
     stopWatch(); host?.stop(); host = null;
     radialTestingEnabled.value = false;
-    window.removeEventListener('ui-settings:loaded', changed);
-    window.removeEventListener('ui-settings:changed', changed);
-    if (isNativeRuntime) void invoke('radial.testing.configure', {enabled:false}, {timeoutMs:3000}).catch(() => {});
+    window.removeEventListener('ui-settings:loaded', refreshRadialTesting);
+    window.removeEventListener('ui-settings:changed', refreshRadialTesting);
+    // Bare OFF is the original fail-safe cleanup, not an enable/replay grant.
+    if (isNativeRuntime) pending = pending.catch(() => {}).then(async () => {
+      if (owner === lifetime) await invoke('radial.testing.configure', {enabled:false}, {timeoutMs:3000}).catch(() => {});
+    });
   }};
 }

@@ -3,6 +3,7 @@ import { getCurrentInstance, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import AppIcon from './AppIcon.vue';
 import { gamepadTargetInCurrentLayer, isControlAvailable, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { captureSharedPowerPublicationPermit, onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
 import {
   captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation,
   createPopupKeyFeedback, sendKeyFeedback, type KeyFeedbackScope,
@@ -20,6 +21,7 @@ const emit = defineEmits<{
   (event: 'error', error: string): void;
 }>();
 const showConfirmation = ref(false);
+const powerReady = ref(false);
 const busy = ref(false);
 const trigger = ref<HTMLButtonElement | null>(null);
 const cancelButton = ref<HTMLButtonElement | null>(null);
@@ -27,6 +29,8 @@ const panel = ref<HTMLElement | null>(null);
 const feedback = createPopupKeyFeedback();
 const descriptionId = 'diagnostic-log-delete-description-' + getCurrentInstance()!.uid;
 let mounted = true;
+let confirmationPermit: ReturnType<typeof captureSharedPowerPublicationPermit> = null;
+let stopPower: (() => void) | undefined;
 
 function unlisten(): void {
   window.removeEventListener('gp:page-command', pageCommand);
@@ -41,13 +45,16 @@ async function open(event: MouseEvent): Promise<void> {
   const opener = trigger.value;
   if (!props.active || props.disabled || showConfirmation.value || busy.value || isDiagnosticLogMaintenanceBusy() ||
       !opener || event.currentTarget !== opener || !isControlAvailable(opener) || !gamepadTargetInCurrentLayer(opener)) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
   const origin = captureKeyFeedbackPopupActivation(event);
   const focused = document.activeElement;
+  confirmationPermit = permit;
   showConfirmation.value = true;
   window.addEventListener('gp:page-command', pageCommand);
   window.addEventListener('keydown', keydown, true);
   await nextTick();
-  if (!ownsDialog()) return;
+  if (confirmationPermit !== permit || !permit.current() || !ownsDialog()) return;
   feedback.show(panel.value, origin);
   if (document.activeElement === focused || document.activeElement === document.body) focusGamepadElement(cancelButton.value);
 }
@@ -56,6 +63,7 @@ async function close(dismissed: boolean, origin: KeyFeedbackScope | null = null)
   const focused = document.activeElement;
   const restoreFocus = owned && (focused === document.body || !!panel.value?.contains(focused));
   feedback.close(dismissed && owned, origin);
+  confirmationPermit = null;
   showConfirmation.value = false;
   unlisten();
   await nextTick();
@@ -79,14 +87,16 @@ function keydown(event: KeyboardEvent): void {
 }
 async function confirm(event: MouseEvent): Promise<void> {
   if (!ownsDialog() || props.disabled || busy.value || isDiagnosticLogMaintenanceBusy()) return;
+  const permit = confirmationPermit;
+  if (!permit?.current()) { await close(false); return; }
   const origin = captureKeyFeedbackPopupActivation(event);
   busy.value = true;
   emit('busy-change', true);
   emit('error', '');
   emit('status', '正在临时停写、删除当前日志并恢复原日志开关…');
   try {
-    const result = await deleteCurrentDiagnosticLogs();
-    if (result.ok && ownsDialog()) sendKeyFeedback('DefaultOk', panel.value, origin);
+    const result = await deleteCurrentDiagnosticLogs(permit);
+    if (result.ok && confirmationPermit === permit && permit.current() && ownsDialog()) sendKeyFeedback('DefaultOk', panel.value, origin);
     emit('status', result.status);
     emit('error', result.error);
     if (result.changed) emit('changed');
@@ -96,12 +106,22 @@ async function confirm(event: MouseEvent): Promise<void> {
     if (mounted && showConfirmation.value) await close(false);
   }
 }
-watch(() => props.active, active => { if (!active && showConfirmation.value) void close(false); });
-onBeforeUnmount(() => { mounted = false; feedback.close(false); unlisten(); });
+watch(() => props.active, active => {
+  if (!active) {
+    stopPower?.(); stopPower = undefined; powerReady.value = false;
+    if (showConfirmation.value) void close(false);
+    return;
+  }
+  stopPower = onSharedPowerLifecycle(() => {
+    powerReady.value = captureSharedPowerPublicationPermit() !== null;
+    if (confirmationPermit && !confirmationPermit.current()) void close(false);
+  }, {observeSuspendSerial:true, observeNotificationSequence:true, observePublicationRevision:true});
+}, {immediate:true, flush:'sync'});
+onBeforeUnmount(() => { mounted = false; stopPower?.(); confirmationPermit = null; feedback.close(false); unlisten(); });
 </script>
 
 <template>
-  <button ref="trigger" type="button" class="diagnostic-log-delete-button" :disabled="disabled || busy"
+  <button ref="trigger" type="button" class="diagnostic-log-delete-button" :disabled="disabled || busy || !powerReady"
     :aria-busy="busy" aria-haspopup="dialog" :aria-expanded="showConfirmation" data-key-feedback-own-cue @click="open">删除日志</button>
   <Teleport to="body">
     <div v-if="showConfirmation" class="diagnostic-log-delete-shade" @click.self="dismiss">

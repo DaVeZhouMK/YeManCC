@@ -287,16 +287,32 @@ public:
         }
         double dx=0,dy=0,wheel=0;
         bool pointing=false;
+        const int stickDeadzone=32767*p.deadzone/100;
+        const auto stickDeadzoneSquared=static_cast<std::int64_t>(stickDeadzone)*stickDeadzone;
         auto stick=[&](unsigned i,int mode,SHORT x,SHORT y){
-            if(!outside(x,y,p.deadzone)){awaitStickNeutral_[i]=false;return;}
+            const auto xx=static_cast<std::int64_t>(x)*x;
+            const auto yy=static_cast<std::int64_t>(y)*y;
+            const auto radiusSquared=xx+yy;
+            if(radiusSquared<=stickDeadzoneSquared){awaitStickNeutral_[i]=false;return;}
             if(mode==Disabled||(mode!=Pointer&&(pointerArm||awaitStickNeutral_[i])))return;
+            if(mode==Arrows){
+                // The pointer-only route still releases arrows without classifying them.
+                if(pointerOnly)return;
+                // For a normalized axis > 0.45, compare squared integer magnitudes.
+                const auto thresholdSquared=81*radiusSquared;
+                if(x>0&&400*xx>thresholdSquared)desired.set(Right);
+                if(x<0&&400*xx>thresholdSquared)desired.set(Left);
+                if(y>0&&400*yy>thresholdSquared)desired.set(Up);
+                if(y<0&&400*yy>thresholdSquared)desired.set(Down);
+                return;
+            }
             const double radius=std::hypot(static_cast<double>(x),static_cast<double>(y));
             const double dz=p.deadzone*.01;
             const double strength=std::clamp((radius/32767.0-dz)/(1-dz),0.0,1.0);
             const double nx=x/radius,ny=y/radius;
             if(mode==Pointer){pointing=true;const double distance=dt*p.speed*.012*strength*strength;dx+=nx*distance;dy-=ny*distance;}
             else if(mode==Scroll)wheel+=ny*strength*dt*.010;
-            else if(!pointerOnly){if(nx>.45)desired.set(Right);if(nx<-.45)desired.set(Left);if(ny>.45)desired.set(Up);if(ny<-.45)desired.set(Down);}
+            else{if(nx>.45)desired.set(Right);if(nx<-.45)desired.set(Left);if(ny>.45)desired.set(Up);if(ny<-.45)desired.set(Down);}
         };
         stick(0,p.left,f.pad.sThumbLX,f.pad.sThumbLY);stick(1,p.right,f.pad.sThumbRX,f.pad.sThumbRY);
         // Movement runs between button-up and button-down dispatch. A click

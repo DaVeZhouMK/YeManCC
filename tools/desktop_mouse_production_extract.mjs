@@ -43,7 +43,15 @@ assert.ok(cursor,'Missing production cursor visibility type');
 const launchIntent=text.match(/^enum class DesktopMouseLaunchIntent \{[^\r\n]+\};/m);
 assert.ok(launchIntent,'Missing production launch intent type');
 const launchHandler=text.match(/ipc_on\("shell\.execute",[\s\S]+?\n    \}\);/)?.[0];
-assert.match(launchHandler??'',/^ipc_on\("shell\.execute",\s*\[executeShellProgram\][\s\S]*?return executeShellProgram\(a,nullptr\);[\s\S]*?return executeShellProgram\(a,&power\);/);
+if (!/^ipc_on\("shell\.execute",\s*\[executeShellProgram\][\s\S]*?return executeShellProgram\(a,nullptr\);[\s\S]*?return executeShellProgram\(a,&power\);/.test(launchHandler??'')) {
+  assert.match(launchHandler??'',/^ipc_on\("shell\.execute",\s*\[executeShellProgram\]\(const json& a\) -> json \{\s*if\(a\.contains\("bootContext"\)\)return false;\s*return executeShellProgram\(a,nullptr\);\s*\}\);$/);
+  assert.match(text,/g_scopedShellExecute=executeShellProgram;/);
+  const typedShell=extract(text,'bindScopedShellExecute').code;
+  assert.match(typedShell,/!args\.contains\("powerScope"\) \|\| !args\.contains\("powerPublicationRevision"\) \|\|\s*args\.contains\("bootContext"\) != boot/);
+  assert.match(typedShell,/permit=std::make_shared<const PowerPolicyWriteScope>\(args\)/);
+  assert.match(typedShell,/if \(!g_scopedShellExecute \|\| !permit->publicationCurrent\(\)\)\s*throw PowerWriteAdmissionRejected\([^;]*\);\s*return g_scopedShellExecute\(workerArgs,permit\.get\(\)\);/);
+  assert.match(text,/if\(cmd=="shell\.executeScoped"\|\|bootShellExecute\)\{\s*try\{fn=ipc_withIsolationGuard\(cmd,bindScopedShellExecute\(args,bootShellExecute\)\);\}/);
+}
 const shellExecutors=[...text.matchAll(/^    const auto executeShellProgram = \[\]\(const json& a, const PowerPolicyWriteScope\* power\) -> json \{[\s\S]*?\r?\n    \};$/gm)];
 assert.equal(shellExecutors.length,1,'Expected one shared shell executor');
 assert.match(shellExecutors[0][0],/desktopMouseWithExecutableLaunch\(executable,\[&\]\(\) -> INT_PTR \{[^{}]*?return isDirectSteamShellTarget\(program\)\s*\? dispatchGenericSteamShell\([^;]*?\s*:\s*\(INT_PTR\)ymcc::processEfficiency::shellExecute\([^;]*?\);\s*\},intent\)/);

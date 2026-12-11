@@ -11,7 +11,7 @@ export function productSources(){return [PRODUCER,PRODUCT,'src/bridge/inputConfi
 export function compilerTools(repoRoot=REPO){
  const require=createRequire(path.join(repoRoot,'package.json')),main=require.resolve('esbuild'),compilerRequire=createRequire(main);
  return [...new Set([path.resolve(process.execPath),main,require.resolve('esbuild/package.json'),compilerRequire.resolve('@esbuild/win32-x64/esbuild.exe'),compilerRequire.resolve('@esbuild/win32-x64/package.json'),
- 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/native/powershell/pwsh.exe'])];
+ path.resolve(process.env.YMCC_PWSH||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/native/powershell/pwsh.exe')])];
 }
 export function getGyroCalibrationSessionAdapters(){return [{
  id:CASE_ID,domain:'controller',title:'Original gyro calibration session, safe-zero exit and original-assertion source faults in owned cwd',

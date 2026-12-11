@@ -40,7 +40,26 @@ static void appendNativeLifecycleLog(const char*name,const json& detail){events.
 static ymcc::hwinfo::Result managedResult;static int managementThrows=0;
 // ACTUAL_QUEUE_SCOPE
 #if HW_STICKY_INGRESS
-static ymcc::hwinfo::Result nativeHWiNFOManage(ymcc::hwinfo::Request request,const HWiNFOQueuedPower& scope,unsigned long long demand,bool permit){const auto generation=scope.power.generation;
+namespace actualManagement {
+static ymcc::hwinfo::Result nativeHWiNFOManage(ymcc::hwinfo::Request,const HWiNFOQueuedPower&,unsigned long long,bool
+#if HW_RECOVERY_ATTEMPT
+,unsigned long long
+#endif
+);
+}
+static bool useActualManager=false;
+#endif
+#if HW_STICKY_INGRESS
+static ymcc::hwinfo::Result nativeHWiNFOManage(ymcc::hwinfo::Request request,const HWiNFOQueuedPower& scope,unsigned long long demand,bool permit
+#if HW_RECOVERY_ATTEMPT
+,unsigned long long recoveryAttempt
+#endif
+){const auto generation=scope.power.generation;
+if(useActualManager)return actualManagement::nativeHWiNFOManage(std::move(request),scope,demand,permit
+#if HW_RECOVERY_ATTEMPT
+,recoveryAttempt
+#endif
+);
 #else
 static ymcc::hwinfo::Result nativeHWiNFOManage(ymcc::hwinfo::Request request,unsigned long long generation=0,unsigned long long demand=0,bool permit=true,const ymcc::sleeppower::SharedPowerV1* expectedPower=nullptr){
 #endif
@@ -60,6 +79,9 @@ ymcc::sleeppower::SharedPowerV1 collectionPower;captureSharedPowerLifecycle(coll
 }
 #undef GetTickCount64
 static void publish(int code,unsigned long long power,unsigned long long demand=1){
+#if HW_RECOVERY_ATTEMPT
+ g_monitorHWiNFOCompletedAttempt.store(0);
+#endif
 #if HW_STICKY_INGRESS
  g_monitorHWiNFORecoveryCancellation.store({});
 #endif
@@ -75,7 +97,18 @@ static unsigned monitorInvalidations=0;
 struct MonitorPowerPort {unsigned changes=0;void sharedPowerChanged(){++changes;}bool enabled()const{return false;}void revoke(){}};
 [[maybe_unused]] static MonitorPowerPort g_desktopMonitorHud,g_monitorNoticeCarrier;
 // ACTUAL_POWER_WAIT
-[[maybe_unused]] static MonitorPowerPort g_gamepadStatusOverlay;
+// Unrelated child-window and controller presentation leaves stay inert.
+namespace ymcc::monitorgamepad {struct PowerScope {std::uint64_t generation,serial,notification;};}
+struct StatusScope {};
+[[maybe_unused]] static HWND g_hwnd=nullptr;
+[[maybe_unused]] static void retireRevokedPendingChildWindows(){}
+[[maybe_unused]] static void seedGamepadStatusFrame(){}
+[[maybe_unused]] static StatusScope gamepadStatusScope(const ymcc::sleeppower::SharedPowerV1&){return {};}
+[[maybe_unused]] static void gamepadStatusRefreshAccessories(HWND,StatusScope){}
+struct GamepadPowerPort:MonitorPowerPort {
+ void reconcilePower(HWND,ymcc::monitorgamepad::PowerScope,void(*)(),std::uint64_t){}
+};
+[[maybe_unused]] static GamepadPowerPort g_gamepadStatusOverlay;
 struct HWiNFOFixtureHudPulse {bool current()const{return false;}};
 [[maybe_unused]] static const HWiNFOFixtureHudPulse* g_monitorHudPulsePower=nullptr;
 [[maybe_unused]] static void monitorHudPulseRetire(){}
@@ -85,7 +118,10 @@ struct HWiNFOFixtureHudPulse {bool current()const{return false;}};
 // ACTUAL_POWER_DELIVERY
 namespace ymcc::hwinfo {
 static unsigned fixtureManagerCalls=0;static std::function<void()> fixtureManagerStep;static std::function<bool()> fixtureCancellation;
-inline Result fixtureManagerRun(Request,std::function<bool()> cancelled,bool,const sleeppower::RevocationMirrors::Registration* =nullptr){++fixtureManagerCalls;fixtureCancellation=cancelled;if(fixtureManagerStep)fixtureManagerStep();return cancelled&&cancelled()?Result{15,false,ERROR_CANCELLED,"fixture cancelled",{}}:Result{};}
+static bool fixtureMutationGate=false;
+static unsigned fixtureMutationCalls=0;
+static std::function<Result(const Request&,const std::function<bool()>&)> fixtureTransaction;
+inline Result fixtureManagerRun(Request request,std::function<bool()> cancelled,bool,const sleeppower::RevocationMirrors::Registration* =nullptr){++fixtureManagerCalls;fixtureCancellation=cancelled;if(fixtureManagerStep)fixtureManagerStep();if(fixtureTransaction)return fixtureTransaction(request,cancelled);if(fixtureMutationGate){try{requireMutationPower(cancelled);++fixtureMutationCalls;}catch(const Error& e){return {e.code,e.elevation,e.win32,e.what(),{}};}}return cancelled&&cancelled()?Result{15,false,ERROR_CANCELLED,"fixture cancelled",{}}:Result{};}
 }
 namespace actualManagement {
 static std::wstring POWER_CONTROL_DIR=L"C:/inert/PowerControl";
@@ -168,6 +204,25 @@ struct TransactionOps {
  bool wait(unsigned){call("wait");return !cancelled;}
  bool saw(const char*n){return std::find(calls.begin(),calls.end(),n)!=calls.end();}
 };
+#if HW_STICKY_INGRESS
+struct ObservationOps:TransactionOps {
+ std::function<bool()> admission;
+ bool retireInWait=false,committed=false;
+ unsigned waitMs=0;
+ bool interrupted(){return admission();}
+ void stop(){TransactionOps::stop();committed=false;}
+ void launch(const std::wstring& path){TransactionOps::launch(path);committed=true;}
+ std::string sensorBudget(const std::wstring&){call("sensorBudget");return "unsupported-image";}
+ bool wait(unsigned ms){
+  call("wait");waitMs=ms;
+  if(!retireInWait)return !interrupted(); // Virtual time for the unchanged-demand control.
+  ++g_monitorHWiNFODemandGeneration;
+  // Real wait predicate and cancellation return, with no producer handle or IO.
+  ymcc::hwinfo::Operations waitPort(L"",admission);
+  return waitPort.wait(ms);
+ }
+};
+#endif
 namespace launchTest {
 using namespace ymcc::hwinfo;
 static DWORD shellError=0;static bool hidden=false,handleRequested=false,silent=false,affinityApplied=false;static std::wstring path,directory,verb;
@@ -279,6 +334,118 @@ try{using ymcc::monitorrecovery::RetryBudget;using ymcc::monitorrecovery::Stalle
  check("OFF then ON retires an already queued HWiNFO worker",managedCalls==beforeOff&&g_monitorHWiNFORecoveryResult==15&&!g_monitorHWiNFOManagementPending);
  consume(afterWake,stall);check("retired demand completion cannot consume the new admission",afterWake.attempts==0&&!afterWake.waiting&&g_nativeHWiNFORecoveryArmed);
  demandActive=false;check("no monitoring demand admits no automatic worker",!monitorLaunchHWiNFORecovery()&&jobs.empty());demandActive=true;while(!jobs.empty())runJob();g_monitorHWiNFORecoveryResult=-1;
+#if HW_STICKY_INGRESS
+ {
+  using namespace ymcc::hwinfo;
+  RetryBudget currentDemand;StalledProducer currentStall;consume(currentDemand,currentStall);
+  const auto originalPower=HWiNFOQueuedPower::capture();
+  const auto demand=g_monitorHWiNFODemandGeneration.load();
+  const auto called=fixtureManagerCalls,mutations=fixtureMutationCalls;
+  useActualManager=true;fixtureMutationGate=true;
+  // Positive control: same power and demand pass the same guard and reach the inert leaf.
+  const bool controlQueued=monitorLaunchHWiNFORecovery();if(controlQueued)runJob();
+  check("unchanged demand reaches the inert mutation leaf",controlQueued&&fixtureMutationCalls==mutations+1&&g_monitorHWiNFORecoveryResult==0);
+  consume(currentDemand,currentStall,true);currentDemand.started();
+  // Retire demand inside the manager, after admission but before the mutation check.
+  fixtureManagerStep=[] {++g_monitorHWiNFODemandGeneration;};
+  const bool queued=monitorLaunchHWiNFORecovery();const auto logStart=events.size();if(queued)runJob();
+  const auto registration=g_monitorHWiNFORecoveryCancellation.load();
+  check("in-flight demand retirement blocks mutation while original power stays valid",queued&&
+        fixtureManagerCalls==called+2&&fixtureMutationCalls==mutations+1&&originalPower.current()&&registration&&!registration->cancelled()&&
+        g_monitorHWiNFORecoveryResult==15&&!g_monitorHWiNFOManagementPending);
+  const auto detail=logStart<events.size()?events.at(logStart).at("detail"):json::object();
+  check("mutation cancellation diagnostic does not claim a power transition",logStart<events.size()&&events.at(logStart).at("event")=="hwinfo-management-failed"&&
+        detail.value("detail","")==std::string("HWiNFO operation authorization retired before mutation")&&detail.value("win32Error",0)==ERROR_CANCELLED);
+  const auto consumeStart=events.size();consume(currentDemand,currentStall);
+  const auto discarded=consumeStart<events.size()?events.at(consumeStart).at("detail"):json::object();
+  check("collector discards the real worker completion for the old demand at the same power",consumeStart<events.size()&&events.at(consumeStart).at("event")=="hwinfo-recovery-result-discarded"&&
+        discarded.value("completedGeneration",0ULL)==originalPower.power.generation&&discarded.value("currentGeneration",0ULL)==originalPower.power.generation&&
+        discarded.value("powerReady",false)&&discarded.value("completedDemandGeneration",0ULL)==demand&&discarded.value("demandGeneration",0ULL)==demand+1&&
+        g_monitorHWiNFORecoveryResult==-1&&currentDemand.attempts==0&&!currentDemand.waiting&&g_nativeHWiNFORecoveryArmed);
+  fixtureManagerStep={};fixtureCancellation={};fixtureMutationGate=false;useActualManager=false;
+ }
+ {
+  using namespace ymcc::hwinfo;
+  RetryBudget budget;StalledProducer producerStall;
+  const auto originalPower=HWiNFOQueuedPower::capture();
+  const auto demand=g_monitorHWiNFODemandGeneration.load();
+  ObservationOps control,interrupted;interrupted.retireInWait=true;
+  auto* selected=&control;
+  useActualManager=true;
+  fixtureTransaction=[&](const Request& request,const std::function<bool()>& cancelled){
+   selected->admission=cancelled;
+   return transaction(*selected,request);
+  };
+#if HW_RECOVERY_ATTEMPT
+  unsigned long long controlId=0,interruptedId=0,rejectedId=999;
+  const bool controlQueued=monitorLaunchHWiNFORecovery(&controlId);
+  const bool busyRejected=!monitorLaunchHWiNFORecovery(&rejectedId)&&rejectedId==0;
+#else
+  const bool controlQueued=monitorLaunchHWiNFORecovery();
+#endif
+  const auto controlLog=events.size();if(controlQueued)runJob();
+  check("same observation image policy can reach readiness with unchanged demand",controlQueued&&
+        control.committed&&control.proofCount==2&&control.released==1&&g_monitorHWiNFORecoveryResult==0&&
+        controlLog<events.size()&&events.at(controlLog).at("event")=="hwinfo-management-complete"&&
+        events.at(controlLog).at("detail").value("sensorPolicy","")==std::string("unsupported-image")&&
+        events.at(controlLog).at("detail").value("dataReady",false));
+  consume(budget,producerStall,true);budget.started();
+  selected=&interrupted;
+#if HW_RECOVERY_ATTEMPT
+  const bool queued=monitorLaunchHWiNFORecovery(&interruptedId);
+#else
+  const bool queued=monitorLaunchHWiNFORecovery();
+#endif
+  const auto logStart=events.size();if(queued)runJob();
+  const auto registration=g_monitorHWiNFORecoveryCancellation.load();
+  const std::vector<std::string> expected={"acquire","healthy","resolve","prepare","healthy","stop","configure","sensorBudget","assertStopped","launch","exited","wait"};
+  check("demand retires at the observation wait after one stop and one launch, with no later stop",queued&&
+        interrupted.calls==expected&&interrupted.waitMs==1000&&interrupted.proofCount==1&&interrupted.released==1&&
+        interrupted.committed&&originalPower.current()&&registration&&!registration->cancelled()&&
+        g_monitorHWiNFORecoveryResult==15&&!g_monitorHWiNFOManagementPending);
+  const auto note=logStart<events.size()?events.at(logStart).at("detail"):json::object();
+  check("observation diagnostic explicitly distinguishes launch from observation stop",logStart<events.size()&&
+        events.at(logStart).at("event")=="hwinfo-management-failed"&&note.value("code",0)==15&&!note.value("dataReady",true)&&
+        note.value("sensorPolicy","")==std::string("unsupported-image")&&
+        note.value("detail","")==std::string("Recovery observation interrupted after producer launch; observation did not stop the producer"));
+  const auto consumeStart=events.size();consume(budget,producerStall);
+  const auto discarded=consumeStart<events.size()?events.at(consumeStart).at("detail"):json::object();
+  check("interrupted observation cannot spend the new demand recovery budget",consumeStart<events.size()&&
+        events.at(consumeStart).at("event")=="hwinfo-recovery-result-discarded"&&discarded.value("code",0)==15&&
+        discarded.value("completedGeneration",0ULL)==originalPower.power.generation&&discarded.value("currentGeneration",0ULL)==originalPower.power.generation&&
+        discarded.value("powerReady",false)&&discarded.value("completedDemandGeneration",0ULL)==demand&&discarded.value("demandGeneration",0ULL)==demand+1&&
+        g_monitorHWiNFORecoveryResult==-1&&budget.attempts==0&&!budget.waiting&&g_nativeHWiNFORecoveryArmed);
+#if HW_RECOVERY_ATTEMPT
+  const auto first=controlLog<events.size()?events.at(controlLog).at("detail"):json::object();
+  check("automatic attempts at the same epochs have distinct producer-owned IDs",busyRejected&&controlId!=0&&interruptedId>controlId&&
+        first.value("recoveryAttemptId",0ULL)==controlId&&note.value("recoveryAttemptId",0ULL)==interruptedId&&
+        first.value("recoveryDemandGeneration",0ULL)==demand&&note.value("recoveryDemandGeneration",0ULL)==demand&&
+        first.value("recoveryPowerGeneration",0ULL)==originalPower.power.generation&&note.value("recoveryPowerGeneration",0ULL)==originalPower.power.generation&&
+        discarded.value("recoveryAttemptId",0ULL)==interruptedId);
+  ObservationOps manualOps;selected=&manualOps;const auto manualLog=events.size();const auto manual=invokeActualManager();
+  check("manual management never borrows the automatic attempt identity",manual.code==0&&manualLog<events.size()&&
+        !events.at(manualLog).at("detail").contains("recoveryAttemptId"));
+#endif
+  events.push_back({{"event","fixture-observation-ports"},{"control",control.calls},{"interrupted",interrupted.calls},
+                    {"controlProofs",control.proofCount},{"interruptedProofs",interrupted.proofCount},
+                    {"modeledProducerStillCommitted",interrupted.committed},{"interruptedMutexReleases",interrupted.released}});
+  fixtureTransaction={};fixtureCancellation={};useActualManager=false;
+#if HW_RECOVERY_ATTEMPT
+  unsigned long long notQueuedId=999,retryId=0;
+  queueAvailable=false;const bool rejected=!monitorLaunchHWiNFORecovery(&notQueuedId);queueAvailable=true;
+  check("queue failure does not publish an automatic attempt ID",rejected&&notQueuedId==0&&!g_monitorHWiNFOManagementPending&&jobs.empty());
+  managementThrows=1;
+  const bool retryQueued=monitorLaunchHWiNFORecovery(&retryId);const auto failedLog=events.size();if(retryQueued)runJob();
+  managementThrows=0;
+  const auto retryLog=events.size();budget.started();consume(budget,producerStall);
+  check("same-scope exception and retry keep the queued automatic identity",retryQueued&&retryId>interruptedId&&
+        retryLog==failedLog+1&&events.at(failedLog).at("event")=="hwinfo-management-failed"&&
+        events.at(failedLog).at("detail").value("recoveryAttemptId",0ULL)==retryId&&
+        retryLog<events.size()&&events.at(retryLog).at("event")=="hwinfo-recovery-retry-scheduled"&&
+        events.at(retryLog).at("detail").value("recoveryAttemptId",0ULL)==retryId&&budget.waiting&&budget.retryAt==tick+30000);
+#endif
+ }
+#endif
  queueAvailable=false;check("queue failure releases pending ownership",!monitorLaunchHWiNFORecovery()&&!g_monitorHWiNFOManagementPending&&jobs.empty());queueAvailable=true;
  managementThrows=true;powerGeneration=4;monitorLaunchHWiNFORecovery();runJob();check("exception completion retains both epochs and releases pending ownership",g_monitorHWiNFORecoveryGeneration==4&&g_monitorHWiNFORecoveryDemandGeneration==g_monitorHWiNFODemandGeneration&&g_monitorHWiNFORecoveryResult==1&&!g_monitorHWiNFOManagementPending);managementThrows=2;g_monitorHWiNFORecoveryResult=-1;monitorLaunchHWiNFORecovery();bool escaped=false;try{runJob();}catch(...){escaped=true;}
  check("unknown worker exception still completes the slow recovery lane",!escaped&&g_monitorHWiNFORecoveryResult==1&&!g_monitorHWiNFOManagementPending);managementThrows=0;

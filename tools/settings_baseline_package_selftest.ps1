@@ -51,6 +51,25 @@ if($FourModeCopyOnly){
   }
  }}
 }else{
+Case 'direct deployment only seeds the locked Mem Reduct INI when absent' {
+ $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'deploy-installed.ps1'),[ref]$null,[ref]$null)
+ $fn=$ast.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Copy-InstalledLockedPowerControlAssets'},$true)
+ Need ($null -ne $fn) 'Production locked asset copier missing'
+ . ([scriptblock]::Create($fn.Extent.Text))
+ function Get-Sha256($File) {(Get-FileHash -LiteralPath $File).Hash}
+ function Copy-WithBackup($Source,$Destination,$BackupRoot) {throw 'Mem Reduct INI reached the managed replacement path'}
+ $fixture=Join-Path $evidence 'locked-ini'; $projectFixture=Join-Path $fixture 'source'; $target=Join-Path $fixture 'target'
+ $relative='MG-AUTO/memreduct.ini'; $source=Join-Path $projectFixture $relative; $ini=Join-Path $target $relative
+ Put $projectFixture $relative 'factory configuration'
+ $lock=@{files=@(@{releasePath=$relative;assetPath=$relative;fallbackPath=$relative;sha256=(Get-Sha256 $source)})}
+ Put $projectFixture 'tools/release-assets.lock.json' ($lock | ConvertTo-Json -Depth 4)
+ Put $target $relative 'user configuration'
+ Copy-InstalledLockedPowerControlAssets $projectFixture $fixture $target (Join-Path $fixture 'backup') | Out-Null
+ Need ([IO.File]::ReadAllText($ini) -ceq 'user configuration') 'Direct deployment replaced existing preferences'
+ [IO.File]::Delete($ini)
+ Copy-InstalledLockedPowerControlAssets $projectFixture $fixture $target (Join-Path $fixture 'backup') | Out-Null
+ Need ([IO.File]::ReadAllText($ini) -ceq 'factory configuration') 'Direct deployment did not seed a fresh installation'
+}
 Case 'valid staged baseline produces a hash-bound updater rule' {
  $stage=New-Stage 'valid';$binding=Assert-YmccSettingsBaseline $project $stage
  Need ($binding.userData -eq 'preserve' -and $binding.revision -eq 1) 'Wrong updater rule'

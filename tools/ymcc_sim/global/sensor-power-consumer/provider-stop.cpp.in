@@ -85,13 +85,14 @@ static std::vector<json> logs;
 static bool throwDiagnostic=false;
 static void appendDomainLog(const char*,const char* event,const json& data){if(throwDiagnostic)throw std::runtime_error("domain diagnostic failed");auto v=data;v["event"]=event;logs.push_back(v);}
 static void appendNativeLifecycleLog(const char* event,const json& data){if(throwDiagnostic)throw std::runtime_error("native diagnostic failed");auto v=data;v["event"]=event;logs.push_back(v);}
-static bool inputCaptureStartMsiSensorApi(UINT64){return false;}
-static bool inputCaptureStartHcWindowsSensorApi(UINT64){return false;}
-static void inputCaptureArmWakeSensorPollIfAbsent(){}
+static bool inputCaptureStartMsiSensorApi(UINT64,const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>&){return false;}
+static bool inputCaptureStartHcWindowsSensorApi(UINT64,const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>&){return false;}
+static void inputCaptureArmWakeSensorPollIfAbsent(const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>&){}
 namespace winrt {struct hresult_error:std::exception{struct Code{HRESULT value;};Code code()const{return {E_FAIL};}};namespace Windows::Devices::Sensors{using Gyrometer=WinRtPort;using Accelerometer=WinRtPort;}}
 static std::atomic<bool> g_inputCaptureSawRealGyro{false};
 static unsigned winrtDiscoveryAttempts=0;
-template<class Sensor>static Sensor inputCaptureAvailableWinRtSensor(const char*){++winrtDiscoveryAttempts;Sensor result;result.present=false;return result;}
+static std::function<void()> fixtureDuringDiscovery;
+template<class Sensor,class Stop>static Sensor inputCaptureAvailableWinRtSensor(const char*,const Stop& stop){Sensor result;result.present=false;if(!stop()){++winrtDiscoveryAttempts;auto hook=std::move(fixtureDuringDiscovery);if(hook)hook();}return result;}
 static std::string W2U(const std::wstring& value){const int length=static_cast<int>(value.size());const int bytes=WideCharToMultiByte(CP_UTF8,0,value.data(),length,nullptr,0,nullptr,nullptr);std::string result(static_cast<size_t>(bytes),'\0');if(bytes)WideCharToMultiByte(CP_UTF8,0,value.data(),length,result.data(),bytes,nullptr,nullptr);return result;}
 static struct{} g_machineIdentity;
 template<class Identity>static bool inputCaptureMsiLegacyNeeded(const Identity&,bool,bool){return false;}
@@ -99,7 +100,7 @@ template<class Identity>static bool inputCaptureHcWindowsLegacyNeeded(const Iden
 static InputCaptureSensorMeta inputCaptureSensorMetaSnapshot(){std::lock_guard<std::mutex> lock(g_sensorMetaMx);return g_sensorMeta;}
 static bool inputCaptureMockHandshakeFlag(){return false;}
 static void writeLog(const char*,const std::string&){}
-static void inputCaptureStartWinRtSensorsImpl();
+static void inputCaptureStartWinRtSensorsImpl(const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& expectedPower={},const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& initiatingPower={});
 @@PREDICATES@@
 @@CONSUMERS@@
 static unsigned assertions=0,resourcesReturned=0;
@@ -151,4 +152,14 @@ int main(int argc,char** argv){const auto com=::CoInitializeEx(nullptr,COINIT_AP
  cases.emplace_back("interval-diagnostic-cannot-skip-second-reader",[]{Scope owner;g_gyroSensor.failInterval=g_accelSensor.failInterval=true;throwDiagnostic=true;bool escaped=false;try{inputCaptureStopWinRtSensorsImpl();}catch(...){escaped=true;}throwDiagnostic=false;check(!escaped&&g_gyroSensor.intervalAttempts==1&&g_accelSensor.intervalAttempts==1,"failed cadence diagnostic cannot suppress second original reader cleanup");check(!g_sensorUnsubscribeRetained&&g_msiSensorApiProvider.stopped()&&g_hcWindowsSensorApiProvider.stopped(),"failed interval writes do not manufacture subscription or provider debt return");});
 
  cases.emplace_back("cold-start-cannot-bypass-provider-debt",[]{Scope owner;const auto state=owner.blocked(g_msiSensorApiProvider);g_gyroSensor.present=g_accelSensor.present=false;inputCaptureStartWinRtSensorsImpl();check(g_inputCaptureSensorsSuspended&&winrtDiscoveryAttempts==0&&!g_msiSensorApiProvider.stopped(),"actual cold Start cannot probe new WinRT objects before old provider return");::SetEvent(state->release);until([&]{return !g_msiSensorApiProvider.running();});g_inputCaptureSensorsSuspended=false;inputCaptureStartWinRtSensorsImpl();check(g_msiSensorApiProvider.stopped()&&winrtDiscoveryAttempts==2,"fresh actual cold Start first returns old provider then reaches inert WinRT discovery");});
+ cases.emplace_back("cold-start-original-power",[]{Scope owner;
+  const auto original=g_sensorActivePower.load();const auto generation=original->power().generation;
+  fixtureDuringDiscovery=[]{g_sharedPowerRevocations.revoke();g_sensorActivePower.store(ymcc::inputHost::sharedPower::Scope::create(&readSharedSystemPower,g_sharedPowerRevocations,true,ymcc::inputHost::sharedPower::Use::Lifecycle));};
+  inputCaptureStartWinRtSensorsImpl(original);
+  const auto replacement=g_sensorActivePower.load();
+  check(replacement&&replacement!=original&&replacement->power().generation==generation&&replacement->current()&&!original->current(),"discovery replaced Lifecycle scope without changing power generation");
+  check(winrtDiscoveryAttempts==1&&!g_gyroReadingChangedSubscribed&&!g_accelReadingChangedSubscribed,"revoked cold start does not probe the second WinRT source or leave subscriptions");
+  inputCaptureStartWinRtSensorsImpl(original);check(winrtDiscoveryAttempts==1,"delayed cold start cannot acquire the replacement scope");
+  inputCaptureStartWinRtSensorsImpl(replacement);check(winrtDiscoveryAttempts==3,"new current cold start may probe both sources");
+ });
  if(argc>2){::CoUninitialize();return 2;}const std::string selection=argc==2?argv[1]:"";const bool suffix=selection.starts_with("from:");const auto name=suffix?selection.substr(5):selection;if(argc==2&&std::none_of(cases.begin(),cases.end(),[&](const auto& c){return c.first==name;})){::CoUninitialize();return 2;}json selected=json::array(),failures=json::array();bool reached=false;for(const auto& c:cases){if(c.first==name)reached=true;if(argc==2&&!(suffix?reached:c.first==name))continue;selected.push_back(c.first);try{c.second();}catch(const std::exception& error){failures.push_back({{"case",c.first},{"message",error.what()}});break;}}::CoUninitialize();std::cout<<json({{"cases",selected},{"assertions",assertions},{"failures",failures},{"actualResourcesReturned",resourcesReturned},{"physicalDeviceIo",false},{"originalProviderFullHeader",true}}).dump()<<std::endl;return failures.empty()?0:1;}

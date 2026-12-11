@@ -165,7 +165,12 @@ struct Summary {
 // UI updates contact ownership; no device I/O, timer or new worker lives here.
 class Dispatch {
 public:
-    struct Ticket { std::uint64_t epoch=0,at=0,power=0; int strength=0; SourceToken source{}; };
+    struct Ticket {
+        std::uint64_t epoch=0,at=0,power=0; int strength=0; SourceToken source{};
+        // Witness of the original Ready observation; the pure queue has no Native Reader.
+        struct ReadyWitness { std::uint64_t publication,notification,suspend; std::uint32_t flags; };
+        std::optional<ReadyWitness> ready;
+    };
     std::optional<Ticket> request(unsigned contacts,bool pulse,std::uint64_t now,std::uint64_t power,int strength=kStrengthPercent,SourceToken source={}) {
         std::lock_guard<std::mutex> lock(mutex_);
         if(!contacts||!validStrengthPercent(strength)) { if(contacts_)++epoch_; contacts_=0;strength_=0;return {}; }

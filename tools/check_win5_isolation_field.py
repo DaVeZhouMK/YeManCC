@@ -972,6 +972,37 @@ def check_field_identity(delivery, field, *, operator_note=None):
         changesIsolationPolicy=False, physicalOutcomeProven=False))
 
 
+def isolation_return_handoff_archive_context(audit, operation):
+    """Project bounded same-member witnesses; not an operator-window decision."""
+    if audit.get('crcFirstBadEntry') is not None or not operation:
+        return None
+    writer = {key: operation[key] for key in ('writerPid', 'writerProcessCreation100ns')}
+    observations, omitted = [], 0
+    for entry in audit['files']:
+        member = entry['file']
+        occurrence = entry.get('archiveEntryOccurrence')
+        if (entry.get('containerOnly') or 'container' in entry or not NATIVE_LOW_ROOT_MEMBER.fullmatch(member) or
+                type(occurrence) is not int or occurrence < 0):
+            continue
+        progress = entry.get('nativeForegroundConfigurationReturnProgress', {}).get('native-foreground-isolation', {})
+        if progress.get('reportedExportWriter') != writer:
+            continue
+        for row in progress['rows']:
+            if not (handoff := row.get('isolationToReturnHandoffV1')):
+                continue
+            if len(observations) < 8:
+                observations.append(dict(handoff, member=member, archiveEntryOccurrence=occurrence,
+                                         leaseEdge=row['edge'], powerGeneration=row['powerGeneration']))
+            else:
+                omitted += 1
+    if observations:
+        return dict(archiveSha256=audit['zipSha256'], memberReadCoverageComplete=audit['memberReadCoverageComplete'],
+                    reportedExportWriter=writer, operatorWindowApplied=False, physicalReturnProven=False,
+                    gameConsumptionProven=False, observations=observations, listedHandoffsOmitted=omitted,
+                    scope='retained same-member handoff examples only; not an archive-wide incident count or an operator-window match')
+    return None
+
+
 def check_field(delivery, field, source, start, end, *, operator_cycle=None, operator_note=None):
     start, end, offset = action_window(start, end)
     if operator_cycle is not None and operator_note is not None:
@@ -1046,6 +1077,15 @@ def check_field(delivery, field, source, start, end, *, operator_cycle=None, ope
     report.update(low_warnings)
     report['auditedViolationCount'] = len(audit['violations'])
     common = audit.get('commonEvidence', {})
+    if (handoff_context := isolation_return_handoff_archive_context(audit, op)) is not None:
+        report['win5IsolationReturnHandoffArchiveContextV1'] = handoff_context
+    slot_context = common.get('win5ReturnSlotContext', {})
+    if slot_context.get('observations'):
+        # These retained cache ticks do not select the operator's local action window.
+        # Expose context only after archive/build/readback identity checks, not as a decision gate.
+        report['win5ReturnSlotArchiveContextV1'] = dict(slot_context,
+            archiveSha256=audit['zipSha256'], memberReadCoverageComplete=audit['memberReadCoverageComplete'],
+            operatorWindowApplied=False)
     report['gamepadIpcFailureContextV1'] = gamepad_ipc_failure_context(common, op, start, end)
     if 'uiActionLinkWindowV1' in common:
         report['uiActionLinkWindowV1'] = common['uiActionLinkWindowV1']

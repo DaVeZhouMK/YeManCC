@@ -57,7 +57,7 @@ const mocks={
   export async function saveSettingsSection(name,patch){Object.assign(globalThis.__hudDemandHost.settings[name],structuredClone(patch))}`,
  'src/bridge/yeman.ts':`const f=()=>globalThis.__hudDemandHost;export async function rtssRunning(){return true}
   export async function toggleRtss(show){assertRtss(show)}function assertRtss(show){if(!show)throw Error('RTSS must remain in background')}
-  export async function readOverlayLayout(){return f().layout};export async function monitorOn(layout){return !!layout&&layout!=="Empty.ovl"}
+  export async function readRtssMonitorState(check){const layout=await readOverlayLayout();return {layout,visible:check?.(layout)===false?null:await monitorOn(layout)}};export async function readOverlayLayout(){return f().layout};export async function monitorOn(layout){return !!layout&&layout!=="Empty.ovl"}
   export async function setOverlayLayout(v){f().layout=v==='off'?'Empty.ovl':({W:'YeManOBS-W-1.ovl',L:'YeManOBS-L-1.ovl',J:'YeManOBS-JJ-1.ovl'})[v];return {mode:'live'}}
   export async function readRtssZoom(){return 5}export async function detectCpuName(){return 'Fixture CPU'}`,
  'src/bridge/monitorAppliedTdp.ts':`export function advanceMonitorTdpDisplay(){}

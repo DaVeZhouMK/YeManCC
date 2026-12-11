@@ -1,7 +1,7 @@
 import { normalizeBackgroundPosition, type BackgroundPosition } from './backgroundPosition';
 import { snapshotSettingsData } from './settingsSnapshot';
 import {captureBootPreferenceWrite} from './bootModeGlobalPreferences';
-import { getSettingsGeneration, assertSettingsGeneration, readPersistedDynamicBackgroundEnabled, readSettingsSection, saveSettingsSection, saveWallpaperPosition, saveWallpaperTuning } from './settingsRepository';
+import { getSettingsGeneration, assertSettingsGeneration, readPersistedDynamicBackgroundEnabled, readPersistedUiScopedSwitch, readPersistedWindowPlacement, readSettingsSection, saveSettingsSection, saveWallpaperPosition, saveWallpaperTuning } from './settingsRepository';
 
 export interface UiSettings {
   theme: 'blue-black' | 'red-black' | 'cyberpunk';
@@ -166,6 +166,45 @@ export function setUiSettings(patch: Partial<Omit<UiSettings, 'dynamicBackground
   });
   writeQueue = run.catch(() => {});
   return run;
+}
+
+export type UiScopedSwitch = 'floatingSummonEnabled' | 'fxSoundAutoRepair' | 'radialTestingEnabled' | 'videoBatteryPause' | 'trainerAutoPrepare';
+type UiScopedSwitchPermit = NonNullable<ReturnType<typeof import('./powerLifecycleState').captureSharedPowerPublicationPermit>>;
+
+function runUiScopedPreference<K extends UiScopedSwitch | 'windowPlacement'>(key: K, permit: UiScopedSwitchPermit,
+  read: (check: () => void) => Promise<UiSettings[K]>, requested?: UiSettings[K]): Promise<UiSettings[K]> {
+  const generation = getSettingsGeneration();
+  const origin = requested === undefined ? undefined : captureBootPreferenceWrite({});
+  const check = () => { if (!permit.current()) throw Error('UI_PREFERENCE_POWER_SUPERSEDED'); };
+  const run = writeQueue.then(async () => {
+    assertSettingsGeneration(generation);
+    check();
+    if (origin !== undefined) await saveSettingsSection('ui', { [key]: requested }, generation, origin, check, permit.wire);
+    const saved = await read(check);
+    assertSettingsGeneration(generation);
+    check();
+    if (settings[key] !== saved) {
+      settings = { ...settings, [key]: saved };
+      window.dispatchEvent(new CustomEvent('ui-settings:changed', { detail: getUiSettings() }));
+    }
+    return saved;
+  });
+  writeQueue = run.then(() => {}, () => {});
+  return run;
+}
+
+export function setUiScopedSwitch(key: UiScopedSwitch, requested: boolean, permit: UiScopedSwitchPermit) {
+  return runUiScopedPreference(key, permit, check => readPersistedUiScopedSwitch(key, check), requested);
+}
+export function refreshUiScopedSwitch(key: UiScopedSwitch, permit: UiScopedSwitchPermit) {
+  return runUiScopedPreference(key, permit, check => readPersistedUiScopedSwitch(key, check));
+}
+
+export function setUiWindowPlacement(requested: UiSettings['windowPlacement'], permit: UiScopedSwitchPermit) {
+  return runUiScopedPreference('windowPlacement', permit, readPersistedWindowPlacement, requested);
+}
+export function refreshUiWindowPlacement(permit: UiScopedSwitchPermit) {
+  return runUiScopedPreference('windowPlacement', permit, readPersistedWindowPlacement);
 }
 
 type DynamicBackgroundWritePower = NonNullable<Parameters<typeof saveSettingsSection>[5]>;

@@ -79,12 +79,10 @@ inline ApplicationClassification classifyExecutableFacts(const Context& context,
  };
  const bool emulator=matchesName(emulators());
  const bool gameLibrary=!emulator&&matchesGameLibraryName(executable);
- // Whitelisted executable names are explicit games, including renamed emulators.
- // A game blacklist alone does not exclude ordinary browser/office mouse use.
- const bool game=matchesName(whitelist)||matchesName(configured)||
-  // Keep a positively identified game blocked during a shared observation refresh.
-  // PID, process birth and full path must still identify the current foreground.
-  (context.created!=0&&targetMatches);
+ // A matching PID, process birth and full path already prove this foreground game.
+ // Keep that proof through a shared observation refresh and skip the name rules.
+ // Explicit whitelist and configured names still qualify other foreground games.
+ const bool game=(context.created!=0&&targetMatches)||matchesName(whitelist)||matchesName(configured);
  return {true,emulator,gameLibrary,game};
 }
 inline std::wstring_view applicationFilename(std::wstring_view image){

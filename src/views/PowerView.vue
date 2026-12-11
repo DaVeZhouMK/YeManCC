@@ -5,7 +5,7 @@ import IntegratedPage from '@/components/IntegratedPage.vue';
 import Toggle from '@/components/Toggle.vue';
 import InlineIcon from '@/components/InlineIcon.vue';
 import {computed,ref,reactive,onMounted,onUnmounted,onActivated,onDeactivated,inject,watch,type Ref} from 'vue';
-import {taskExists,toggleTask,searchState,openSearchFolder,openStartupTaskTool,readBootMirrorState,setBootMirrorPreference,BOOT_MIRROR_CHANGED_EVENT,readHardwareGpuSchedule,writeHardwareGpuSchedule,readBootRtssState,toggleBootRtss,deleteAllYemanTasks,restoreAllYemanTasks} from '@/bridge/yeman';
+import {bindScheduledTaskPower,captureTaskBatchPower,taskExists,toggleTask,searchState,openSearchFolder,openStartupTaskTool,readBootMirrorState,setBootMirrorPreference,BOOT_MIRROR_CHANGED_EVENT,readHardwareGpuSchedule,writeHardwareGpuSchedule,readBootRtssState,toggleBootRtss,deleteAllYemanTasks,restoreAllYemanTasks} from '@/bridge/yeman';
 import {isUiVisible,onUiVisibilityChange} from '@/bridge/uiLifecycle';
 import {getSharedPowerLifecycle,onSharedPowerLifecycle,sharedPowerOperationKey,sharedPowerWriteScope} from '@/bridge/powerLifecycleState';
 import {DESKTOP_MODE_BOOT_TASK,DESKTOP_MODE_BOOT_CHANGED_EVENT,setDesktopModeStartup} from '@/bridge/desktopModeStartup';
@@ -19,20 +19,43 @@ const logonTaskKnown=reactive({energyStar:false,cleanMem:false});
 const steamOverlayOnBoot=ref(true);
 const gameBarControllerOn=ref(false),gameBarControllerKnown=ref(false);
 const hardwareGpuSchedule=ref(false),gpuScheduleKnown=ref(false),gpuScheduleReadFailed=ref(false);
-let gpuPresentationCurrent:(()=>boolean)|undefined;
+
 const gpuScheduleDescription=computed(()=>{
  const state=gpuScheduleReadFailed.value?'状态读取失败，请重新进入页面重试；':!gpuScheduleKnown.value?'正在读取系统状态；':`当前设置：${hardwareGpuSchedule.value?'开启':'关闭'}；`;
  return state+'通常建议开启，AMD Ryzen AI Max 385 / Max+ 388、395 建议关闭';
 });
 const tasks=reactive({energyStar:false,cleanMem:false});type TaskKey=keyof typeof tasks;
+type TaskSwitchKey=TaskKey|'boot'|'desktop'|'network'|'rtss'|'gpu';
+type TaskPresentationPower=NonNullable<ReturnType<typeof scheduledTaskPresentationPower>>;
+const taskSwitchOrigin:Partial<Record<TaskSwitchKey,TaskPresentationPower>>={};
+function taskSwitchState(key:TaskSwitchKey,known:boolean,origin?:TaskPresentationPower){
+ taskSwitchOrigin[key]=known?origin:undefined;
+ if(key==='boot')bootMirrorKnown.value=known;
+ else if(key==='desktop')desktopBootKnown.value=known;
+ else if(key==='network')networkBootKnown.value=known;
+ else if(key==='rtss')rtssBootKnown.value=known;
+ else if(key==='gpu')gpuScheduleKnown.value=known;
+ else logonTaskKnown[key]=known;
+}
+function beginTaskSwitch(key:TaskSwitchKey){
+ const origin=taskSwitchOrigin[key];
+ if(busy.value||!canRefresh()||!origin)return;
+ if(origin.current()){
+  try{return {origin,permit:bindScheduledTaskPower(captureTaskBatchPower(),origin.publicationRevision)};}
+  catch{/* The displayed state can only be renewed by a new read. */}
+ }
+ taskSwitchState(key,false);void refresh();
+}
 const searchSt=ref<'hidden'|'trimmed'|'full'|null>(null);
 let searchPresentationCurrent:(()=>boolean)|undefined;
 const busy=ref(false),errMsg=ref(''),taskToolsMsg=ref('');
 const refreshReadFailed=ref(false);
 const startupError=computed(()=>errMsg.value||(refreshReadFailed.value?'部分通用启动状态未能读取，可收回后重新打开。':''));
 const bootRetry = ref<boolean | null>(null);
+let bootRetryCurrent:(()=>boolean)|undefined;
 const networkMaintenanceSlot=ref<NetworkMaintenanceSlot>(0);
-const networkMaintenancePending=ref<{operation:NetworkMaintenanceOperation;slot:NetworkMaintenanceSlot}|null>(null);
+const networkMaintenancePending=ref<{operation:NetworkMaintenanceOperation;slot:NetworkMaintenanceSlot;
+  power:NonNullable<ReturnType<typeof scheduledTaskPresentationPower>>}|null>(null);
 const networkMaintenanceOutcome=ref<{ok:boolean;text:string}|null>(null);
 let networkMaintenanceFlight:AbortController|undefined;
 const networkMaintenanceNames=['Steamcommunity302 V15','Steamcommunity_302'] as const;
@@ -48,7 +71,7 @@ function scheduledTaskPresentationPower(){
   const live=getSharedPowerLifecycle();
   return live?.known===true&&!live.scopeReadbackPending&&sharedPowerOperationKey(live)===key&&live.publicationRevision===publicationRevision;
  };
- return {powerScope,publicationRevision,current,check(){if(!current())throw Error('开机任务状态未确认');}};
+ return {origin,powerScope,publicationRevision,current,check(){if(!current())throw Error('开机任务状态未确认');}};
 }
 function invalidateScheduledTaskPresentation(){
  refreshReadFailed.value=false;
@@ -56,9 +79,9 @@ function invalidateScheduledTaskPresentation(){
  searchSt.value=null;
  gameBarPresentationCurrent=undefined;
  gameBarControllerKnown.value=false;
- gpuPresentationCurrent=undefined;
- gpuScheduleKnown.value=gpuScheduleReadFailed.value=false;
- desktopBootKnown.value=rtssBootKnown.value=bootMirrorKnown.value=networkBootKnown.value=logonTaskKnown.energyStar=logonTaskKnown.cleanMem=false;
+ gpuScheduleReadFailed.value=false;
+ for(const key of ['boot','desktop','rtss','network','gpu','energyStar','cleanMem'] as const)taskSwitchState(key,false);
+ if(bootRetryCurrent?.()===false){bootRetry.value=null;bootRetryCurrent=undefined;}
 }
 // Read-only presentation demand. Writes and their readbacks remain independent.
 let refreshActive=false,refreshStopped=false,refreshDirty=false;
@@ -110,25 +133,24 @@ async function readRefresh(){
  if(revision!==refreshRevision||!canRefresh()||busy.value)return;
  const [energy,memory,community,search,boot,rtss,fan,gpu,desktop,gameBar]=results;
  const taskCurrent=power?.current()===true;
- logonTaskKnown.energyStar=taskCurrent&&energy.status==='fulfilled';
- logonTaskKnown.cleanMem=taskCurrent&&memory.status==='fulfilled';
+ taskSwitchState('energyStar',taskCurrent&&energy.status==='fulfilled',power);
+ taskSwitchState('cleanMem',taskCurrent&&memory.status==='fulfilled',power);
  if(taskCurrent&&energy.status==='fulfilled')tasks.energyStar=energy.value;
  if(taskCurrent&&memory.status==='fulfilled')tasks.cleanMem=memory.value;
  if(networkRevision===networkBootSettingRevision){
-  networkBootKnown.value=taskCurrent&&community.status==='fulfilled';
+  taskSwitchState('network',taskCurrent&&community.status==='fulfilled',power);
   if(taskCurrent&&community.status==='fulfilled')steamCommunityBoot.value=community.value;
  }
  searchSt.value=taskCurrent&&search.status==='fulfilled'?search.value:null;
  searchPresentationCurrent=searchSt.value===null?undefined:power?.current;
- bootMirrorKnown.value=taskCurrent&&boot.status==='fulfilled';if(taskCurrent&&boot.status==='fulfilled')bootOn.value=boot.value;
- rtssBootKnown.value=taskCurrent&&rtss.status==='fulfilled';if(taskCurrent&&rtss.status==='fulfilled')rtssBootOn.value=rtss.value;
+ taskSwitchState('boot',taskCurrent&&boot.status==='fulfilled',power);if(taskCurrent&&boot.status==='fulfilled')bootOn.value=boot.value;
+ taskSwitchState('rtss',taskCurrent&&rtss.status==='fulfilled',power);if(taskCurrent&&rtss.status==='fulfilled')rtssBootOn.value=rtss.value;
  if(fanRevision===fanBootSettingRevision&&fan.status==='fulfilled')fanControlOnBoot.value=fan.value.fanControl===true;
  if(overlayRevision===steamOverlayBootRevision&&fan.status==='fulfilled')steamOverlayOnBoot.value=fan.value.steamOverlayOnBoot===undefined||fan.value.steamOverlayOnBoot===true;
- gpuScheduleKnown.value=taskCurrent&&gpu.status==='fulfilled';
+ taskSwitchState('gpu',taskCurrent&&gpu.status==='fulfilled',power);
  gpuScheduleReadFailed.value=taskCurrent&&gpu.status==='rejected';
- gpuPresentationCurrent=gpuScheduleKnown.value?power?.current:undefined;
  if(taskCurrent&&gpu.status==='fulfilled')hardwareGpuSchedule.value=gpu.value;
- if(desktopRevision===desktopBootSettingRevision){desktopBootKnown.value=taskCurrent&&desktop.status==='fulfilled';if(taskCurrent&&desktop.status==='fulfilled')desktopBootOn.value=desktop.value;}
+ if(desktopRevision===desktopBootSettingRevision){taskSwitchState('desktop',taskCurrent&&desktop.status==='fulfilled',power);if(taskCurrent&&desktop.status==='fulfilled')desktopBootOn.value=desktop.value;}
  if(gameBarRevision===gameBarControllerRevision){
   gameBarControllerKnown.value=taskCurrent&&gameBar.status==='fulfilled';
   gameBarPresentationCurrent=gameBarControllerKnown.value?power?.current:undefined;
@@ -138,28 +160,30 @@ async function readRefresh(){
 }
 async function onDesktopBootToggle(v:boolean,accepted:()=>void) {
  if(!desktopBootKnown.value)return;
- errMsg.value='';busy.value=true;++desktopBootSettingRevision;
- try{await setDesktopModeStartup(v);desktopBootOn.value=v;accepted();}
- catch(error){
-  errMsg.value='桌面模式开机设置失败：'+(error as Error).message;
-  try{desktopBootOn.value=await taskExists(DESKTOP_MODE_BOOT_TASK);}
-  catch{desktopBootKnown.value=false;}
- }
- finally{busy.value=false;}
+ return commitTaskSwitch('desktop', '桌面模式开机设置失败', v, async permit=>{
+  ++desktopBootSettingRevision;
+  await setDesktopModeStartup(v,permit);return v;
+ },value=>{desktopBootOn.value=value;},accepted);
 }
 async function onBootToggle(v: boolean, accepted: () => void) {
-  if (busy.value || !bootMirrorKnown.value) return;
+  if (!bootMirrorKnown.value) return;
+  const operation = beginTaskSwitch('boot');
+  if (!operation) return;
+  const {origin,permit} = operation;
+  bootRetry.value = null;bootRetryCurrent = undefined;
   errMsg.value = '';
   busy.value = true;
   try {
-    bootOn.value = await setBootMirrorPreference(v);
-    bootRetry.value = null;
-    accepted();
+    const observed = await setBootMirrorPreference(v,permit);
+    if (!origin.current() || !canRefresh()) { taskSwitchState('boot',false);void refresh();return; }
+    bootOn.value = observed;
+    taskSwitchState('boot',true,origin);
+    if (observed === v) accepted();
   } catch (e) {
-    bootRetry.value = v;
+    if (origin.current()) { bootRetry.value = v;bootRetryCurrent = origin.current; }
     errMsg.value = '设置控制中心开机启动失败：' + (e as Error).message;
-    // The mutation may have partially committed. Reconcile through the scoped page reader.
-    bootMirrorKnown.value = false;
+    // A read can show a partial commit, but may not renew the original retry.
+    taskSwitchState('boot',false);
     void refresh();
   } finally {
     busy.value = false;
@@ -169,6 +193,7 @@ async function onBootToggle(v: boolean, accepted: () => void) {
 function retryBootToggle(event: MouseEvent) {
   const requested = bootRetry.value;
   if (requested === null || busy.value || !bootMirrorKnown.value || !canRefresh()) return;
+  if (!bootRetryCurrent?.()) { bootRetry.value=null;bootRetryCurrent=undefined;return; }
   const confirm = captureKeyFeedbackControlChange(event);
   if (!confirm) return;
   const epoch = startupFeedbackEpoch;
@@ -232,40 +257,55 @@ async function onFanControlBootToggle(v: boolean, accepted: () => void): Promise
   }
 }
 
+async function commitTaskSwitch(key:TaskSwitchKey, failure:string, requested:boolean,
+ mutate:(permit:ReturnType<typeof captureTaskBatchPower>)=>Promise<boolean>, show:(value:boolean)=>void, accepted:()=>void){
+ const operation=beginTaskSwitch(key);
+ if(!operation)return;
+ const {origin,permit}=operation;
+ errMsg.value='';busy.value=true;
+ try{
+  const result=await mutate(permit);
+  if(!origin.current()||!canRefresh()){taskSwitchState(key,false);void refresh();return;}
+  show(result);taskSwitchState(key,true,origin);
+  if(result===requested)accepted();
+ }catch(error){
+  errMsg.value=failure+'：'+(error as Error).message;
+  taskSwitchState(key,false);void refresh(); // Independent read, never feedback for this write.
+ }finally{busy.value=false;}
+}
 async function toggleTaskSafe(name: string, on: boolean, key: TaskKey, accepted: () => void) {
-  if (!logonTaskKnown[key]) return;
-  errMsg.value = '';
-  busy.value = true;
-  try {
-    let applied = false;
-    try { applied = await toggleTask(name, on) === on; }
-    catch (e) { errMsg.value = '任务计划操作失败：' + (e as Error).message + '（需管理员权限）'; }
-    // Read once after the attempt. An unavailable read is not an OFF result.
-    try {
-      tasks[key] = await taskExists(name);
-      logonTaskKnown[key] = true;
-      if (applied && tasks[key] === on) accepted();
-    } catch (e) {
-      logonTaskKnown[key] = false;
-      if (!errMsg.value) errMsg.value = '任务计划状态读取失败：' + (e as Error).message;
-    }
-  } finally {
-    busy.value = false;
-  }
+ if(!logonTaskKnown[key])return;
+ return commitTaskSwitch(key,'任务计划操作失败（需管理员权限）',on,async permit=>{
+  const applied=await toggleTask(name,on,permit);
+  const readback=await taskExists(name,permit);
+  if(applied!==on||readback!==on)throw Error('任务状态未确认');
+  return readback;
+ },value=>{tasks[key]=value;},accepted);
 }
 
-async function runStartupTool(event: MouseEvent, failure: string, perform: () => Promise<boolean>, refreshTasks = false) {
+type StartupToolResult = { accepted: boolean; message?: string };
+async function runStartupTool(event: MouseEvent, failure: string,
+  perform: (permit: ReturnType<typeof captureTaskBatchPower>) => Promise<StartupToolResult>, refreshTasks = false) {
   if (busy.value || !canRefresh()) return;
+  const origin = scheduledTaskPresentationPower();
+  if (!origin) return;
+  let permit: ReturnType<typeof captureTaskBatchPower>;
+  try { permit = bindScheduledTaskPower(captureTaskBatchPower(), origin.publicationRevision); }
+  catch { return; }
   const confirm = captureKeyFeedbackControlChange(event);
   if (!confirm) return;
   const epoch = startupFeedbackEpoch;
   busy.value = true;
   errMsg.value = '';
   if (refreshTasks) taskToolsMsg.value = '';
+  const ownsResult = () => origin.current() && ownsStartupFeedback(epoch);
   try {
-    if (await perform() && ownsStartupFeedback(epoch)) confirm('DefaultOk');
+    const result = await perform(permit);
+    if (!ownsResult()) return;
+    if (result.message !== undefined) taskToolsMsg.value = result.message;
+    if (result.accepted) confirm('DefaultOk');
   } catch (e) {
-    errMsg.value = failure + '：' + (e as Error).message;
+    if (ownsResult()) errMsg.value = failure + '：' + (e as Error).message;
   } finally {
     if (refreshTasks) void refresh();
     busy.value = false;
@@ -274,84 +314,54 @@ async function runStartupTool(event: MouseEvent, failure: string, perform: () =>
 }
 
 function openBootTaskTool(event: MouseEvent) {
-  return runStartupTool(event, '打开开机启动调节程序失败', async () => {
-    if (await openStartupTaskTool() !== true) throw new Error('系统未接受启动请求');
-    return true;
+  return runStartupTool(event, '打开开机启动调节程序失败', async permit => {
+    if (await openStartupTaskTool(permit) !== true) throw new Error('系统未接受启动请求');
+    return { accepted: true };
   });
 }
 
 function closeAllYemanTasks(event: MouseEvent) {
-  return runStartupTool(event, '关闭全部任务失败', async () => {
+  return runStartupTool(event, '关闭全部任务失败', async permit => {
     bootRetry.value = null;
-    const count = await deleteAllYemanTasks();
-    taskToolsMsg.value = count > 0 ? `已删除「野蛮优化整合系统」目录中的 ${count} 个任务。` : '当前没有任务可关闭。';
-    return count > 0;
+    const count = await deleteAllYemanTasks(permit);
+    return { accepted: count > 0, message: count > 0 ? `已删除「野蛮优化整合系统」目录中的 ${count} 个任务。` : '当前没有任务可关闭。' };
   }, true);
 }
 
 function restoreAllTasks(event: MouseEvent) {
-  return runStartupTool(event, '恢复全部任务失败', async () => {
+  return runStartupTool(event, '恢复全部任务失败', async permit => {
     bootRetry.value = null;
-    const result = await restoreAllYemanTasks();
-    if (result.failed.length) {
-      taskToolsMsg.value = `已恢复 ${result.imported} 个任务，${result.failed.length} 个任务失败：${result.failed.join('、')}`;
-    } else {
-      taskToolsMsg.value = `已从 PowerControl 恢复 ${result.imported} 个任务。`;
-    }
-    return result.failed.length === 0 && result.imported > 0;
+    const result = await restoreAllYemanTasks(permit);
+    const message = result.failed.length
+      ? `已恢复 ${result.imported} 个任务，${result.failed.length} 个任务失败：${result.failed.join('、')}`
+      : `已从 PowerControl 恢复 ${result.imported} 个任务。`;
+    return { accepted: result.failed.length === 0 && result.imported > 0, message };
   }, true);
 }
 
 async function onHardwareGpuSchedule(v: boolean, accepted: () => void) {
-  if (busy.value || !gpuScheduleKnown.value) return;
-  if (gpuPresentationCurrent?.() !== true) {
-    gpuScheduleKnown.value = false;
-    void refresh();
-    return;
-  }
-  ++refreshRevision;
-  busy.value = true;
-  errMsg.value = '';
-  const prev = hardwareGpuSchedule.value;
-  hardwareGpuSchedule.value = v;
-  try {
-    const ok = await writeHardwareGpuSchedule(v);
-    if (!ok) throw new Error('注册表写入或回读验证失败');
-    errMsg.value = '硬件加速GPU计划已更新，重启电脑后生效';
-    accepted();
-  } catch (e) {
-    hardwareGpuSchedule.value = prev;
-    errMsg.value = '硬件加速GPU计划设置失败：' + (e as Error).message;
-  } finally {
-    ++refreshRevision;
-    busy.value = false;
-  }
+ if(!gpuScheduleKnown.value)return;
+ return commitTaskSwitch('gpu','硬件加速GPU计划设置失败',v,async permit=>{
+  if(await writeHardwareGpuSchedule(v,permit)!==true)throw Error('注册表写入或回读验证失败');
+  return v;
+ },value=>{
+  hardwareGpuSchedule.value=value;
+  errMsg.value='硬件加速GPU计划已更新，重启电脑后生效';
+ },accepted);
 }
 
 async function onSteamCommunityBoot(v: boolean, accepted: () => void) {
-  if(!networkBootKnown.value)return;
+ if(!networkBootKnown.value)return;
+ return commitTaskSwitch('network','Steamcommunity_302 开机启动设置失败',v,async permit=>{
   ++networkBootSettingRevision;
-  errMsg.value = '';
-  const prev = steamCommunityBoot.value;
-  steamCommunityBoot.value = v;
-  busy.value = true;
-  try {
-    await setNetworkAccelerationStartup(v);
-    steamCommunityBoot.value = v;
-    accepted();
-  } catch (e) {
-    steamCommunityBoot.value = prev;
-    networkBootKnown.value=false;
-    errMsg.value = 'Steamcommunity_302 开机启动设置失败：' + (e as Error).message;
-  } finally {
-    busy.value = false;
-    if(!networkBootKnown.value)void refresh();
-  }
+  await setNetworkAccelerationStartup(v,permit);return v;
+ },value=>{steamCommunityBoot.value=value;},accepted);
 }
 
 function requestNetworkMaintenance(operation:NetworkMaintenanceOperation){
   if(busy.value||!canRefresh())return;
-  networkMaintenancePending.value={operation,slot:networkMaintenanceSlot.value};
+  const power=scheduledTaskPresentationPower();
+  networkMaintenancePending.value=power?{operation,slot:networkMaintenanceSlot.value,power}:null;
 }
 function retireNetworkMaintenanceIntent(){
   networkMaintenancePending.value=null;
@@ -364,12 +374,14 @@ async function confirmNetworkMaintenance(){
   const request=networkMaintenancePending.value;
   if(!request||busy.value||!canRefresh())return;
   networkMaintenancePending.value=null;
+  // A confirmation visible before sleep cannot authorize work after wake.
+  if(!request.power.current())return;
   const controller=new AbortController();networkMaintenanceFlight=controller;
   ++networkBootSettingRevision;
-  networkBootKnown.value=false;
+  taskSwitchState('network',false);
   networkMaintenanceOutcome.value=null;busy.value=true;
   try{
-    const result=await maintainNetworkAccelerationStartup(request.operation,request.slot,controller.signal);
+    const result=await maintainNetworkAccelerationStartup(request.operation,request.slot,controller.signal,request.power.origin);
     const name=networkMaintenanceNames[request.slot];
     networkMaintenanceOutcome.value={ok:result.ok,text:result.ok
       ? `${name} 的任务定义已${request.operation==='migrate'?'迁移':'回滚'}。未启动任务。`
@@ -384,19 +396,9 @@ async function confirmNetworkMaintenance(){
   }
 }
 async function onBootRtssToggle(v: boolean, accepted: () => void) {
-  if (!rtssBootKnown.value) return;
-  const prev = rtssBootOn.value;
-  rtssBootOn.value = v;
-  busy.value = true;
-  try {
-    rtssBootOn.value = await toggleBootRtss(v);
-    if (rtssBootOn.value === v) accepted();
-  } catch (e) {
-    rtssBootOn.value = prev;
-    errMsg.value = '开机启动 RTSS 监控设置失败：' + (e as Error).message;
-  } finally {
-    busy.value = false;
-  }
+ if(!rtssBootKnown.value)return;
+ return commitTaskSwitch('rtss','开机启动 RTSS 监控设置失败',v,permit=>toggleBootRtss(v,permit),
+  value=>{rtssBootOn.value=value;},accepted);
 }
 
 function onSearch(event: MouseEvent) {
@@ -407,9 +409,9 @@ function onSearch(event: MouseEvent) {
     void refresh();
     return;
   }
-  return runStartupTool(event, '打开搜索维护目录失败', async () => {
-    if (await openSearchFolder(current) !== true) throw new Error('系统未接受启动请求');
-    return true;
+  return runStartupTool(event, '打开搜索维护目录失败', async permit => {
+    if (await openSearchFolder(current, permit) !== true) throw new Error('系统未接受启动请求');
+    return { accepted: true };
   });
 }
 const startupSwitch = {
@@ -421,18 +423,21 @@ const startupSwitch = {
  network:ownStartupSwitch(onSteamCommunityBoot),gpu:ownStartupSwitch(onHardwareGpuSchedule),
 };
 const globalRefreshKey=inject<Ref<number>>('globalRefreshKey');if(globalRefreshKey)watch(globalRefreshKey,()=>{void refresh();});
-function onBootMirrorChanged(){bootMirrorKnown.value=false;void refresh();}
-function onDesktopModeBootChanged(event:Event){const value=(event as CustomEvent<{enabled:boolean}>).detail?.enabled;if(typeof value==='boolean'){++desktopBootSettingRevision;desktopBootOn.value=value;desktopBootKnown.value=true;}}
-function onNetworkAccelerationBootChanged(event:Event){const value=(event as CustomEvent<{enabled:boolean}>).detail?.enabled;if(typeof value==='boolean'){++networkBootSettingRevision;steamCommunityBoot.value=value;networkBootKnown.value=true;}}
+function onBootMirrorChanged(){taskSwitchState('boot',false);void refresh();}
+function onDesktopModeBootChanged(event:Event){const value=(event as CustomEvent<{enabled:boolean}>).detail?.enabled;if(typeof value==='boolean'){++desktopBootSettingRevision;taskSwitchState('desktop',false);void refresh();}}
+function onNetworkAccelerationBootChanged(event:Event){const value=(event as CustomEvent<{enabled:boolean}>).detail?.enabled;if(typeof value==='boolean'){++networkBootSettingRevision;taskSwitchState('network',false);void refresh();}}
 onMounted(()=>{
- let observedScope: string | undefined;
+ let observedScope: string | undefined, observedPublication: number | undefined;
  stopScheduledTaskPower=onSharedPowerLifecycle(state=>{
+  const intent=networkMaintenancePending.value;
+  if(intent&&!intent.power.current())networkMaintenancePending.value=null;
   const next=state.known===true&&!state.scopeReadbackPending?sharedPowerOperationKey(state):undefined;
-  if(next===observedScope)return;
-  observedScope=next;
+  const publication=next?state.publicationRevision:undefined;
+  if(next===observedScope&&publication===observedPublication)return;
+  observedScope=next;observedPublication=publication;
   invalidateScheduledTaskPresentation();
   if(next)void refresh();
- },{observeSuspendSerial:true,observeNotificationSequence:true});
+ },{observeSuspendSerial:true,observeNotificationSequence:true,observePublicationRevision:true});
  stopRefreshVisibility=onUiVisibilityChange(state=>{
   if(refreshVisible===state.visible)return;
   refreshVisible=state.visible;
@@ -458,7 +463,7 @@ onDeactivated(()=>{retireNetworkMaintenanceIntent();startupFeedbackEpoch++;refre
         :commit="startupSwitch.fan"
       />
 <Toggle
-        v-model="rtssBootOn"
+        :model-value="rtssBootOn"
         label="RTSS 监控"
         :description="rtssBootKnown ? '帧率锁定需要，推荐开启' : '开机任务状态未确认'"
         color="accent"

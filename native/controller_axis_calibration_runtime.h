@@ -185,6 +185,8 @@ struct Center {bool active=false;std::string id;Binding source;long long revisio
     std::array<double,512> xs{},ys{};};
 static Center center;
 static std::string watchId;
+static std::optional<PowerPolicyWriteScope> watchPower;
+static std::uint64_t watchInstance=0;
 static std::uint64_t lastWatchAt=0;
 static void refresh(const json& input,const PowerPolicyWriteScope* permit=nullptr) {
     std::lock_guard<std::mutex> refreshLock(refreshMx);
@@ -547,6 +549,9 @@ static json observe(const json& request) {
     std::lock_guard<std::mutex> lock(mx);
     if(request.value("active",false)){
         if(g_exitRequested.load(std::memory_order_acquire)||g_inputCaptureStop.load(std::memory_order_acquire))return {{"watchId",""},{"reason","input-stopped"}};
+        if(!request.contains("powerScope")||!request.contains("powerPublicationRevision"))
+            return {{"watchId",""},{"reason","observation-power-expired"}};
+        PowerPolicyWriteScope power(request);
         // Same WebView/UI IPC owner executes observe synchronously and in
         // request order. A client-known token lets a local response timeout
         // cancel the already-created watch without waiting for its lost ACK.
@@ -559,16 +564,27 @@ static json observe(const json& request) {
                !std::all_of(requested.begin(),requested.end(),[](unsigned char c){return c>=0x21&&c<=0x7e;}))
                 throw std::runtime_error("invalid-axis-watch-token");
         }else requested="axis-watch-"+std::to_string(++ordinal);
-        watchId=std::move(requested);lastWatchAt=0;watchActive.store(true,std::memory_order_release);return {{"watchId",watchId}};}
-    if(request.value("watchId",std::string{})==watchId){watchActive.store(false,std::memory_order_release);watchId.clear();}
+        if(!power.publicationCurrent())return {{"watchId",""},{"reason","observation-power-expired"}};
+        ++watchInstance;
+        watchId=std::move(requested);watchPower=std::move(power);lastWatchAt=0;watchActive.store(true,std::memory_order_release);
+        return {{"watchId",watchId},{"observerInstance",std::to_string(watchInstance)}};}
+    if(request.value("watchId",std::string{})==watchId){watchActive.store(false,std::memory_order_release);watchId.clear();watchPower.reset();}
     return {{"ok",true}};
+}
+static bool watchDeliveryCurrent(const json& data) {
+    const auto id=data.find("observerId");
+    if(id==data.end())return true; // Center and Apply have their own receipts.
+    std::lock_guard<std::mutex> lock(mx);
+    const auto instance=data.find("observerInstance");
+    return watchActive.load(std::memory_order_acquire)&&*id==watchId&&instance!=data.end()&&
+        *instance==std::to_string(watchInstance)&&watchPower&&watchPower->current();
 }
 // Capture and Apply run off the WebView2 apartment. Reuse the existing posted
 // controller-event lane; only its UI-thread consumer may deliver to WebView2.
 static void tick(const InputCaptureGamepadSnapshot& sample) noexcept {
     if(!centerActive.load(std::memory_order_acquire)&&!watchActive.load(std::memory_order_acquire))return;
     try {
-        const auto now=GetTickCount64();json receipt;std::optional<PowerPolicyWriteScope> receiptPower;bool publish=false;std::string observedWatch;
+        const auto now=GetTickCount64();json receipt;std::optional<PowerPolicyWriteScope> receiptPower;std::optional<std::uint64_t> observedWatch;
         {std::lock_guard<std::mutex> lock(mx);
             if(center.active){
                 const auto b=binding(sample,now);const char* reason=nullptr;
@@ -598,8 +614,11 @@ static void tick(const InputCaptureGamepadSnapshot& sample) noexcept {
                     center.active=false;center.power.reset();centerActive.store(false,std::memory_order_release);
                 }
             }
+            if(watchActive.load(std::memory_order_acquire)&&(!watchPower||!watchPower->current())){
+                watchActive.store(false,std::memory_order_release);watchId.clear();watchPower.reset();
+            }
             if(watchActive.load(std::memory_order_acquire)&&gamepadUiInputEligible()&&(!lastWatchAt||now-lastWatchAt>=100)){
-                lastWatchAt=now;publish=true;observedWatch=watchId;
+                lastWatchAt=now;observedWatch=watchInstance;
             }
         }
         if(!receipt.is_null()){
@@ -612,14 +631,13 @@ static void tick(const InputCaptureGamepadSnapshot& sample) noexcept {
             retireStaleReceipt();
             gamepadSerialPostOwnedEvent("controller.axisCalibration.changed",std::move(receipt));
         }
-        if(publish){
+        if(observedWatch){
             auto output=snapshot();
             std::lock_guard<std::mutex> lock(mx);
-            if(watchActive.load(std::memory_order_acquire)&&watchId==observedWatch&&
+            if(watchActive.load(std::memory_order_acquire)&&watchInstance==*observedWatch&&watchPower&&watchPower->current()&&
                !g_exitRequested.load(std::memory_order_acquire)&&!g_inputCaptureStop.load(std::memory_order_acquire)){
-                output["observerId"]=observedWatch;
-                // The exact token travels with queued delivery; the bridge also
-                // rejects a delayed old-view event after unmount/new subscription.
+                output["observerId"]=watchId;
+                output["observerInstance"]=std::to_string(*observedWatch);
                 gamepadSerialPostOwnedEvent("controller.axisCalibration.changed",std::move(output));
             }
         }
@@ -633,7 +651,7 @@ static void stop() noexcept {
     try {std::unique_lock<InputHostMutex> hostLock(g_inputHostMx,std::try_to_lock);
         if(hostLock.owns_lock())accepted={};}catch(...){}
     try {std::lock_guard<std::mutex> lock(mx);center.active=false;center.power.reset();centerActive.store(false,std::memory_order_release);
-        watchActive.store(false,std::memory_order_release);watchId.clear();}catch(...){}
+        watchActive.store(false,std::memory_order_release);watchId.clear();watchPower.reset();}catch(...){}
 }
 } // namespace axisCalibrationRuntime
 static void axisCalibrationRefreshSettings(const json& input) {

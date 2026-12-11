@@ -404,7 +404,9 @@ static void nativeOemKeyboardWorkerCases(int selection) {
         {std::unique_lock<std::mutex> lock(fixtureKeyboardMx);check(fixtureKeyboardCv.wait_for(lock,std::chrono::seconds(2),[]{return std::any_of(fixtureKeyboardTrace.begin(),fixtureKeyboardTrace.end(),[](const auto& e){return e.up&&!e.accepted;});}),
             "actual revoked worker retains a rejected key-up debt");}
         ymcc::keyboardSequence::Plan later;later.steps.push_back({{{'8',false}},40});
-        check(!g_nativeKeyboardSequenceOwner.submit("must-not-run-under-debt",later,[]{return true;},currentPowerGeneration(),GamepadSerialEvent::captureRevision()),"existing release debt blocks a new output slot");
+        ymcc::sleeppower::SharedPowerV1 power;
+        check(captureSharedPowerLifecycle(power),"current fixture power before release-debt admission");
+        check(!g_nativeKeyboardSequenceOwner.submit("must-not-run-under-debt",later,[]{return true;},power,GamepadSerialEvent::captureRevision()),"existing release debt blocks a new output slot");
         g_inputReleaseRequired=false;fixtureKeyboardRejectUps=false;
         check(waitCount(true,2,1000),"original release-only retry returns held keys after sender recovers");
         check(count(false)==2,"restored guard and repaired key-up do not replay cancelled input");

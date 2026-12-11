@@ -5,8 +5,8 @@ import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {freeze, verify} from './fixtures/legion_motion_consumer/extract_main.mjs';
-import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {freeze, verify, functions as parentFunctions} from './fixtures/legion_motion_consumer/extract_main.mjs';
+import {calibrationFixtureChildEnvironment, calibrationToolchainPreamble, makeFreshCalibrationFixtureOutput, reclaimCalibrationFixtureScratch} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {freeze as freezeUi} from './fixtures/legion_motion_calibration_consumer/extract_main.mjs';
 const runner = fileURLToPath(import.meta.url), repo = path.resolve(path.dirname(runner), '..');
 const workspace = path.resolve(repo, '../../..');
@@ -22,10 +22,12 @@ for (let i=2; i<process.argv.length; ++i) {
 assert(options.root === undefined || Object.hasOwn(roots, options.root), 'Use --root runtime');
 const inferred = options.out && Object.entries(roots).find(([,p]) => path.dirname(path.resolve(options.out)).toLowerCase() === p.toLowerCase());
 const root = roots[options.root || inferred?.[0] || 'runtime'];
-const out=path.resolve(options.out || path.join(root,new Date().toISOString().replace(/[:.]/g,'-')+'-'+crypto.randomBytes(3).toString('hex')));
-assert.equal(path.dirname(out).toLowerCase(),root.toLowerCase(),'Use a fresh direct child of the selected approved evidence root');
-fs.mkdirSync(root,{recursive:true}); assert.equal(fs.realpathSync(root).toLowerCase(),path.resolve(root).toLowerCase());
-fs.mkdirSync(out);
+const retained=Boolean(options.out);
+assert(options.root===undefined || retained, '--root selects where to retain an explicit --out');
+const out=path.resolve(options.out || path.join(workspace,'Temp','lc-'+crypto.randomBytes(6).toString('hex')));
+if(retained) assert.equal(path.dirname(out).toLowerCase(),root.toLowerCase(),'Use a fresh direct child of the selected approved evidence root');
+makeFreshCalibrationFixtureOutput(workspace,out);
+const childEnv=calibrationFixtureChildEnvironment(out);
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const relative=f=>path.relative(out,f).replaceAll('\\','/');
 const json=(name,value)=>fs.writeFileSync(path.join(out,name),JSON.stringify(value,null,2)+'\n');
@@ -41,21 +43,22 @@ const receipt={schema:1,status:'running',startedAt:new Date().toISOString(),
   actualHardware:false,actualPbt:false,rawReaderExecuted:false,hostExecuted:false,actualWindowsSensor:false,
   auditedDllExecuted:false,deployment:false,evidenceRoot:root,inputs:[],configurations:[],mutations:[]};
 const save=()=>json('summary.json',receipt);
-const run=(exe,args,log,cwd=out,env=process.env)=>{
+const run=(exe,args,log,cwd=out,env=childEnv)=>{
   const r=spawnSync(exe,args,{cwd,env,windowsHide:true,encoding:'utf8',timeout:60000,maxBuffer:16*1024*1024});
   fs.mkdirSync(path.dirname(path.join(out,log)),{recursive:true});
   fs.writeFileSync(path.join(out,log),(r.stdout||'')+(r.stderr||''));
   if(r.error)throw r.error; assert.equal(r.signal,null,log); return r;
 };
-const success=(r,label)=>{assert.equal(r.status,0,`${label}: exit ${r.status}; ${out}`);return r.stdout;};
+const success=(r,label)=>{assert.equal(r.status,0,`${label}: exit ${r.status}; ${out}\n${((r.stdout||'')+(r.stderr||'')).slice(-6000)}`);return r.stdout;};
 const replaceOnce=(s,a,b)=>{assert.equal(s.split(a).length-1,1,'Mutation anchor ambiguous/missing: '+a);return s.replace(a,b);};
 const walk=dir=>fs.readdirSync(dir,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name)).flatMap(e=>
   e.isDirectory()?walk(path.join(dir,e.name)):e.isFile()?[path.join(dir,e.name)]:[]);
-save();
 try {
+  save();
   const fixture=path.join(repo,'tools/fixtures/legion_motion_calibration_consumer');
   const headers=['controller_motion_bank_sessions.h','controller_motion_session.h','controller_motion_processor.h','legion_motion_source.h',
-    'input_frame_submission.h','windows_motion_submission.h','virtual_output_status.h','legion_input_protocol.h','legion_motion_message_clock.h','controller_motion_calibration.h'];
+    'input_frame_submission.h','windows_motion_submission.h','virtual_output_status.h','legion_input_protocol.h','legion_motion_message_clock.h','controller_motion_calibration.h','input_host_shared_power.h',
+    'sleep_power_state.h','sleep_power_observation.h','sleep_power_revocation.h','touch_haptic_dispatch.h','game_feedback_receipt.h'];
   const files=[runner,...walk(fixture),...walk(path.join(repo,'tools/fixtures/legion_motion_consumer')),...headers.map(n=>path.join(repo,'native',n)),path.join(repo,'deps/json/json.hpp')];
   for(const file of files){
     const p=path.relative(repo,file);const bytes=fs.readFileSync(file);const snapshot=path.join(out,'source',p);
@@ -67,9 +70,11 @@ try {
     persistence:'actual JSON file reads/merge/serialization into evidence-private paths; simulated final platform replacement',
     sourceOnly:'whole Vue/IPC/onGamepad/Host/shutdown/OS lifecycle callers',
     pureHeader:'actual controller_motion_calibration.h; no handwritten Advance or Transaction'};
-  const binding=freeze(repo,out);
-  const uiOut=path.join(out,'ui-bindings');fs.mkdirSync(uiOut);const ui=freezeUi(repo,uiOut);
+  const calibrationFunctions=parentFunctions.filter(name=>!['legionMotionRegisterRawInput','gamepadRegisterRawInput'].includes(name));
+  const binding=freeze(repo,out,{functions:calibrationFunctions});
+  const uiOut=path.join(out,'ui-bindings');fs.mkdirSync(uiOut);const ui=freezeUi(repo,uiOut,{reuseParentMainSnapshot:true});
   assert.equal(ui.binding.sourceSha256,binding.binding.sourceSha256,'Production changed while binding UI evidence');
+  receipt.uiSourceBinding='ui-bindings/main-source-bindings.json';
   receipt.uiExpressionChecks=0; // UI helper/timing verification is independently owned.
   receipt.windowsMarkerSourceIsolation=binding.entries.filter(e=>e.kind==='function'&&e.symbol.startsWith('inputCaptureControllerCalibration')).every(e=>! /\bg_(?:gyroCalib\w*|calibUiStatus|autoCalib\w*|calibSourceAuto)\b/.test(e.code));
   assert(receipt.windowsMarkerSourceIsolation,'Calibration methods reference Windows calibration markers');
@@ -90,11 +95,12 @@ try {
   assert(fs.existsSync(vcvars)&&!/[\r\n"%&|<>^!]/.test(vcvars));
   const setup=path.join(out,'compiler-environment.cmd');assert(!/[\r\n"%&|<>^!]/.test(setup));
   fs.writeFileSync(setup,calibrationToolchainPreamble(vcvars)+'set\r\n');
-  const setupResult=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/c',setup],{encoding:'utf8',windowsHide:true,timeout:30000});
+  const setupResult=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/c',setup],{cwd:out,env:childEnv,encoding:'utf8',windowsHide:true,timeout:30000});
   if(setupResult.error)throw setupResult.error;assert.equal(setupResult.status,0,'MSVC environment');
-  const env={...process.env};
+  const compilerEnv={...childEnv};
   for(const line of setupResult.stdout.split(/\r?\n/)){const at=line.indexOf('=');if(at<=0)continue;
-    const key=line.slice(0,at),old=Object.keys(env).find(k=>k.toLowerCase()===key.toLowerCase());env[old||key]=line.slice(at+1);}
+    const key=line.slice(0,at),old=Object.keys(compilerEnv).find(k=>k.toLowerCase()===key.toLowerCase());compilerEnv[old||key]=line.slice(at+1);}
+  const env=calibrationFixtureChildEnvironment(out,compilerEnv);
   for(const key of Object.keys(env))if(['cl','_cl_','link','_link_'].includes(key.toLowerCase()))delete env[key];
   const compiler=path.join(env.VCToolsInstallDir,'bin/Hostx64/x64/cl.exe');
   receipt.compiler={compiler,sha256:sha(fs.readFileSync(compiler)),vcvars,vcToolsVersion:env.VCToolsVersion,windowsSdkVersion:env.WindowsSDKVersion};
@@ -114,14 +120,24 @@ try {
   };
   const build=(dir,flags,generatedDir)=>{
     fs.mkdirSync(dir,{recursive:true});const exe=path.join(dir,'legion_motion_consumer.exe');
-    const args=['/nologo','/std:c++17','/EHsc','/utf-8','/W4','/WX','/permissive-','/fp:precise','/showIncludes',...flags,
+    const args=['/nologo','/std:c++20','/EHsc','/utf-8','/W4','/WX','/wd4505','/permissive-','/fp:precise','/showIncludes',...flags,
       `/I${generatedDir}`,`/I${path.join(out,'source/native')}`,`/I${path.join(out,'source/deps/json')}`,
       harness,`/Fo${path.join(dir,'harness.obj')}`,`/Fd${path.join(dir,'compiler.pdb')}`,`/Fe${exe}`,'/link','/INCREMENTAL:NO'];
-    const compile=success(run(compiler,args,`${relative(dir)}/compile.log`,dir,env),relative(dir)+' compilation');
-    for(const header of headers)assert(compile.includes(path.join(out,'source/native',header)),'Missing actual header include '+header);
-    const artifacts=path.join(dir,'fx');fs.mkdirSync(artifacts);
-    const result=run(exe,[artifacts,path.join(out,'source/tools/fixtures/legion_motion_calibration_consumer/family-topology.json')],`${relative(dir)}/run.log`,dir,env);
-    const parsed=parse(result.stdout);return {buildArguments:args,executableSha256:sha(fs.readFileSync(exe)),exitCode:result.status,...parsed};
+    // Keep evidence and the executable hash, not a compiler payload per configuration.
+    assert.equal(fs.realpathSync(dir).toLowerCase(),dir.toLowerCase());
+    try {
+      const compile=success(run(compiler,args,`${relative(dir)}/compile.log`,dir,env),relative(dir)+' compilation');
+      for(const header of headers)assert(compile.includes(path.join(out,'source/native',header)),'Missing actual header include '+header);
+      const artifacts=path.join(dir,'fx');fs.mkdirSync(artifacts);
+      const result=run(exe,[artifacts,path.join(out,'source/tools/fixtures/legion_motion_calibration_consumer/family-topology.json')],`${relative(dir)}/run.log`,dir,env);
+      const parsed=parse(result.stdout);return {buildArguments:args,executableSha256:sha(fs.readFileSync(exe)),exitCode:result.status,...parsed};
+    } finally {
+      for(const name of ["harness.obj","compiler.pdb","compiler.idb","legion_motion_consumer.exe","legion_motion_consumer.pdb"]){
+        const file=path.join(dir,name);
+        const artifact=fs.lstatSync(file,{throwIfNoEntry:false});
+        if(artifact){assert(artifact.isFile()&&!artifact.isSymbolicLink(),"Unexpected compiler artifact: "+file);fs.unlinkSync(file);}
+      }
+    }
   };
   for(const [name,flags] of configs){
     const result=build(path.join(out,name),flags,out);receipt.configurations.push({name,...result});save();
@@ -139,7 +155,7 @@ try {
     {name:'pre-request-receipt-trained',from:advance,to:replaceOnce(advance,'sample.capturedAt>=request->requestedAt ? sample.capturedAt : 0','sample.capturedAt'),witness:'pre-request-receipt-no-training'},
     {name:'completion-id-fence-omitted',from:complete,to:replaceOnce(complete,'g_controllerCalibrationRequest->id==request.id','request.id!=0'),witness:'request-replaced-ui-id-fence'},
     {name:'persistent-sensor-aliased-left',from:store,to:replaceOnce(store,'std::to_string(key.sensorIndex)','"0"'),witness:'left-right-persistence-preserves-windows'},
-    {name:'write-failure-claimed-success',from:store,to:replaceOnce(store,'return inputCaptureControllerCalibrationWriteAtomic(path.wstring(),root.dump(2));','(void)inputCaptureControllerCalibrationWriteAtomic(path.wstring(),root.dump(2)); return true;'),witness:'write-failure-rollback-not-saved'},
+    {name:'write-failure-claimed-success',from:store,to:replaceOnce(store,'return inputCaptureControllerCalibrationWriteAtomic(path.wstring(),root.dump(2),current);','(void)inputCaptureControllerCalibrationWriteAtomic(path.wstring(),root.dump(2),current); return true;'),witness:'write-failure-rollback-not-saved'},
     {name:'missing-owner-pending-not-aborted',from:consumer,to:replaceOnce(consumer,missingOwner[0],'if (!selected) return std::nullopt;'),witness:'create-failure-cancels-request'},
     {name:'restored-trust-discarded',from:body('inputCaptureControllerCalibrationRestoreTrust'),to:replaceOnce(body('inputCaptureControllerCalibrationRestoreTrust'),'if (trusted)','if (trusted && key.power==0)'),witness:'saved-trust-restored-new-epoch'},
     {name:'busy-same-key-accepted',from:body('inputCaptureControllerCalibrationRequest'),to:replaceOnce(body('inputCaptureControllerCalibrationRequest'),'g_controllerCalibrationRequest->key==key','!(g_controllerCalibrationRequest->key==key)'),witness:'request-route-busy'},
@@ -158,7 +174,7 @@ try {
     console.log('Mutant compiled and killed in both configurations: '+mutation.name);
   }
   Object.assign(receipt.production,verify(repo,binding));
-  const uiAfter=fs.readFileSync(path.join(repo,'src/views/GyroMotionView.vue'),'utf8');
+  const uiAfter=fs.readFileSync(path.join(repo,'src/views/GyroMotionView.vue'));
   receipt.uiSourceStable=sha(uiAfter)===ui.binding.uiSourceSha256;
   receipt.uiScope='source-only snapshot; native JSON event assertions execute, UI helper/timing is independently owned';
   assert(receipt.production.selectedMethodsStable&&receipt.production.anchorsStable,'Selected main methods/anchors changed; use fresh run');
@@ -175,5 +191,13 @@ try {
     'Binding: '+JSON.stringify(receipt.production)+'. Frozen input stability='+receipt.ownedSourcesStable+'. Exact source bytes/hashes, build arguments, native effects, JSON artifacts and named mutant witnesses are retained.\n');
   const inventory=walk(out).filter(f=>path.basename(f)!=='FILES.json').map(file=>({path:relative(file),bytes:fs.statSync(file).size,sha256:sha(fs.readFileSync(file))}));
   json('FILES.json',{note:'Self inventory excluded',files:inventory});
-  console.log(JSON.stringify({status:receipt.status,evidence:out,configurations:receipt.configurations.map(({name,cases,checks,failures})=>({name,cases,checks,failures})),mutations:receipt.mutations.length},null,2));
-}catch(error){receipt.status='failed';receipt.error=error.stack||String(error);receipt.finishedAt=new Date().toISOString();save();console.error(receipt.error);console.error('Evidence: '+out);process.exitCode=1;}
+  console.log(JSON.stringify({status:receipt.status,evidence:retained?out:null,manifestEntries:inventory.length,
+    summarySha256:sha(fs.readFileSync(path.join(out,'summary.json'))),
+    manifestSha256:sha(fs.readFileSync(path.join(out,'FILES.json'))),configurations:receipt.configurations.map(({name,cases,checks,failures})=>({name,cases,checks,failures})),mutations:receipt.mutations.length},null,2));
+}catch(error){receipt.status='failed';receipt.error=error.stack||String(error);receipt.finishedAt=new Date().toISOString();save();console.error(receipt.error);if(retained)console.error('Evidence: '+out);process.exitCode=1;
+}finally{
+  if(!retained){
+    try{console.log('FIXTURE_SCRATCH_RECLAIMED '+JSON.stringify(reclaimCalibrationFixtureScratch(workspace,out)));}
+    catch(error){console.error('Fixture scratch not fully reclaimed: '+out, error);process.exitCode=1;}
+  }
+}

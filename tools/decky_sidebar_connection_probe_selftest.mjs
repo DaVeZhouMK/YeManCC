@@ -13,8 +13,14 @@ async function check(name,fn){await fn();tests.push(name);}
 const checkSelected=check;
 const peerRejectionCase='host rejection reports bounded scalar evidence without accepting stale snapshot or write';
 const recoveryExhaustionCase='global recovery exhaustion uses the existing manual status without granting repair';
+function loadSidebarUi(){
+ const ipc={invoke:async()=>{},on:()=>()=>{}};
+ const bridge=name=>fs.readFileSync(path.join(root,'src/bridge',name+'.ts'),'utf8');
+ const power=load(bridge('powerLifecycleState'),{'./ipc':ipc});
+ return load(bridge('deckySidebar'),{'./ipc':ipc,'./powerLifecycleState':power});
+}
 function checkRecoveryExhaustion(){
-  const ui=load(fs.readFileSync(path.join(root,'src/bridge/deckySidebar.ts'),'utf8'),{'./ipc':{invoke:async()=>{},on:()=>()=>{}}});
+ const ui=loadSidebarUi();
   const state={enabled:true,steamKnown:true,steamRunning:true,pid:0,revision:1,phase:'frontend-attached',reason:'retained-frontend-connected'};
   assert.equal(ui.deckyConnectionSummary(state).label,'正在接续服务');
   const terminal={...state,recovery:{phase:'manual-required',attempted:true,reason:'global-recovery-exhausted'}};
@@ -127,15 +133,41 @@ function nativeCodeTokens(source){
  }
  return result;
 }
-function assertWatchDiagnosticWiring(source){
- const expected='if(detail.value("bootstrapStage",std::string{})=="failed"&&(ymcc::deckysidebar::recoverableWatchFailure(detail.value("reason",std::string{}))||detail.value("reason",std::string{})=="mirror-retained-frontend-changed"))g_deckySidebarRuntime.requestTransportRecovery();';
- assert.ok(nativeCodeTokens(source).includes(expected),'The actual diagnostic closure must gate transport recovery by failed stage and its original nonfatal whitelist');
-}
-await check('watch recovery wakes the owning worker without joining itself or granting Steam startup',()=>{const signature='bool requestTransportRecovery()',safe=method=>{assert.ok(!method.includes('lock(lifecycleMutex_)'));assert.ok(method.includes('transportRecoveryRequested_=true'));assert.ok(!method.includes('startOwned('));};const method=runtimeMember(runtime,signature);safe(method);
+await check('transport recovery nudge wakes the owning worker without joining it or granting Steam startup',()=>{
+ const signature='bool requestTransportRecovery()';
+ const safe=method=>{
+  const code=nativeCodeTokens(method);
+  assert.doesNotMatch(code,/lifecycleMutex_|startOwned\(/);
+  for(const expected of [
+   'if(exitFenced_.load(std::memory_order_acquire))return false;',
+   'if(pendingSafetyStop_.active(intent_) || stopping_||!state_.enabled||!state_.steamKnown||!state_.steamRunning)return false;',
+   'if(!transportRecoveryNudge_.request(intent_,config_.healthPowerReader,nullptr,&changed))return false;',
+   'if(changed)notifyListenerFacts();',
+  ])assert.ok(code.includes(nativeCodeTokens(expected)),expected);
+ };
+ const method=runtimeMember(runtime,signature);safe(method);
+ for(const injected of ['std::lock_guard lock(lifecycleMutex_);','startOwned(0);'])assert.throws(()=>safe(method.replace(signature+' {',signature+' { '+injected)),assert.AssertionError);
+ assert.throws(()=>safe(method.replace('if(changed)notifyListenerFacts();','notifyListenerFacts();')),assert.AssertionError);
+ assert.throws(()=>runtimeMember(runtime+signature+' {}',signature),/ambiguous/);
+});
+await check('terminal owned watch queues recovery even if page health appears normal; diagnostic callback does not own repair',()=>{
+ const ended=runtimeMember(runtime,'else if(packet.kind==Packet::Kind::ended||packet.kind==Packet::Kind::failed)');
+ const verify=source=>assert.ok(nativeCodeTokens(source).includes(nativeCodeTokens(`
+  if(parkListenerBoundary(reason,intent,process?BindingMode::refresh:BindingMode::retained,true))continue;
+  if(enabled&&known&&steam&&launchAllowed(intent)){
+   connectionFallback.failed(ConnectionRecoveryWindow::Action::reconnect,GetTickCount64());
+   connectionFallback.failed(ConnectionRecoveryWindow::Action::recycle,GetTickCount64());
+   outageWatchRequested=true;outage.begin(GetTickCount64(),intent,{},true);
+  }`)),'Terminal watch recovery must be owned by the worker and fenced by current launch admission');
+ verify(ended);
+ for(const broken of [ended.replace('outageWatchRequested=true;','/* outageWatchRequested=true; */'),ended.replace('&&launchAllowed(intent)','')]){
+  assert.notEqual(broken,ended);assert.throws(()=>verify(broken),assert.AssertionError);
+ }
  const diagnostic=runtimeMember(main,'static void deckySidebarOwnedBindingDiagnostic(const json& detail,const char* packetKind=nullptr)');
  const init=runtimeMember(main,'static void deckySidebarInitialize()');
  assert.ok(nativeCodeTokens(init).includes('config.bindingDiagnosticBorrowed=deckySidebarOwnedBindingDiagnostic;'));
- assertWatchDiagnosticWiring(diagnostic);for(const broken of [diagnostic.replace('g_deckySidebarRuntime.requestTransportRecovery();','/* g_deckySidebarRuntime.requestTransportRecovery(); */'),diagnostic.replaceAll('=="failed"','=="terminal"')]){assert.notEqual(broken,diagnostic);assert.throws(()=>assertWatchDiagnosticWiring(broken),error=>error instanceof assert.AssertionError);}for(const injected of ['std::lock_guard lock(lifecycleMutex_);','startOwned(0);']){const broken=runtime.replace(signature+' {',signature+' { '+injected);assert.notEqual(broken,runtime);assert.throws(()=>safe(runtimeMember(broken,signature)),error=>error instanceof assert.AssertionError);}assert.throws(()=>runtimeMember(runtime+signature+' {}',signature),/ambiguous/);});
+ assert.doesNotMatch(nativeCodeTokens(diagnostic),/requestTransportRecovery\(/);
+});
 await check('startup attachment returns initialization without opening business writes and ready reattaches the same peer',async()=>{
  const host=await createMirrorHostFixture({invoke:async(command)=>command==='deckySidebar.mirrorAttach'?{connected:true,connection:'1',runId,owner:'YMCC-native',pid:123}:true});
  try {const flush=async()=>{for(let i=0;i<200;i++)await Promise.resolve();await new Promise(resolve=>setImmediate(resolve));await new Promise(resolve=>setImmediate(resolve));};await flush();assert.equal(host.counts.attaches,1);assert.equal(host.replies.at(-1).message.snapshot.ready,false);assert.match(host.replies.at(-1).message.snapshot.notice,/正在初始化/);assert.deepEqual(host.replies.at(-1).message.snapshot.provenance,{kind:'ymcc-native',pid:123},'initialization preserves the native connection proof while controls stay unready');
@@ -145,7 +177,7 @@ await check('startup attachment returns initialization without opening business 
 });
 await check(peerRejectionCase,checkHostPeerRejection);
 await check('proven elevated desktop refusal keeps its specific UI reason ahead of stale recovery status',()=>{
- const ui=load(fs.readFileSync(path.join(root,'src/bridge/deckySidebar.ts'),'utf8'),{'./ipc':{invoke:async()=>{},on:()=>()=>{}}});
+ const ui=loadSidebarUi();
  for(const phase of ['recovering','manual-required']){const state={enabled:true,steamKnown:true,steamRunning:true,pid:0,revision:1,phase:'failed',reason:'launch-failed',launchStage:'shell-token-elevated',error:5,recovery:{phase,attempted:true}};
   const summary=ui.deckyConnectionSummary(state);assert.equal(summary.label,'启动权限不满足');assert.match(summary.detail,/Windows 桌面也在以管理员权限运行/);assert.equal(summary.tone,'warning');assert.equal(ui.deckySidebarCanRepair(state),false);}
 });

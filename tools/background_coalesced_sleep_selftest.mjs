@@ -21,7 +21,7 @@ function fixture(backgroundSource='fixed'){
   let live=ready;
   const app=build({videoReady,backgroundSource,backgroundApply:source=>calls.push('apply:'+source),sharedSnapshot:()=>live,video:action=>calls.push(action),timer:(id,ms,run)=>{if(ms===250)timers.push({id,run});}});
   const observe=state=>{live=state;app.observe(state);};
-  return {observe,advance:state=>{live=state;},calls,timers,flush:app.flushTimers};
+  return {observe,advance:state=>{live=state;},calls,timers,flush:app.flushTimers,app};
 }
 const cases=[];
 function row(name,expected,actual){cases.push({name,expected,actual,ok:JSON.stringify(expected)===JSON.stringify(actual)});}
@@ -57,5 +57,15 @@ function row(name,expected,actual){cases.push({name,expected,actual,ok:JSON.stri
  const f=fixture('dynamic');const initial={...ready,hardwareWritesAllowed:true,observedNotificationSequence:10};
  f.observe(initial);f.observe({...initial,suspendSerial:12,observedNotificationSequence:13});
  row('combined dynamic and physical retirement only unloads the original once',['suspend','apply:fixed'],f.calls.slice());
+}
+if (app.includes('let dynamicBackgroundFollowup:')) {
+ const f=fixture();const initial={...ready,hardwareWritesAllowed:true,observedNotificationSequence:10,admissionRevision:0};
+ const refreshes=()=>f.app.calls.filter(x=>x[0]==='background-refresh').length;
+ f.observe(initial);f.app.holdBackgroundFollowup();f.observe({...initial,publicationRevision:21});
+ row('metadata-only publication does not replace the follow-up',0,refreshes());
+ f.observe({...initial,publicationRevision:22,admissionRevision:1});
+ row('coalesced Ready queues a fresh read instead of replaying the old follow-up',1,refreshes());
+ f.observe({...initial,publicationRevision:23,admissionRevision:1});
+ row('repeated Ready does not replay the retired follow-up',1,refreshes());
 }
 const ok=cases.every(row=>row.ok);console.log(JSON.stringify({ok,checks:cases.length,cases,bindings},null,2));process.exitCode=ok?0:1;

@@ -19,7 +19,7 @@ static ymcc::windows_motion::Stamp ownerRaw;
 static bool observedPendingClosed=false,observedDefaultWhilePrivate=false;
 static std::function<void()> ownerPumpHook;
 static void ownerProcess(){
- auto raw=inputCaptureWindowsSensorViewSnapshot();
+ auto raw=fixtureSensorView();
  auto defaultRaw=inputCaptureWindowsDefaultViewSnapshot(false);
  if(raw.privateSource&&defaultRaw.parts[0].usable&&defaultRaw.parts[1].usable)observedDefaultWhilePrivate=true;
  if(!raw.coherent||!raw.parts[0].usable||!raw.parts[1].usable||!ymcc::windows_motion::current(raw.submission))return;
@@ -53,6 +53,7 @@ static void ownerRefreshContext(){
 }
 static void ownerReset(){
  inputCaptureWindowsSelectionLifecycle();g_sensorThreadMailbox.close();g_sensorThreadMailbox.open();resetSdk();resetView();
+ fixturePowerRevision=fixturePowerNotification=1;
  std::atomic_store(&g_windowsDefaultSelectedRoute,std::shared_ptr<const ss::ActiveSource>{});
  g_windowsSelectionWorkerContext.store(std::shared_ptr<const WindowsSelectionWorkerContext>{});
  std::atomic_store(&g_windowsProcessingReceipt,std::shared_ptr<const ymcc::sensors::processing::ReceiptCache>{});
@@ -68,7 +69,7 @@ static json ownerSelect(const std::string& name="B"){
  auto admitted=inputCaptureWindowsSourceSelectionRequest(ownerArgs(name));check(admitted.value("accepted",false),"native owner admits explicit pair to asynchronous queue");
  inputCaptureRunWindowsSelection();return inputCaptureWindowsSourceSelectionStatus();
 }
-static bool ownerOutput(){auto raw=inputCaptureWindowsSensorViewSnapshot();return raw.coherent&&
+static bool ownerOutput(){auto raw=fixtureSensorView();return raw.coherent&&
  ymcc::windows_motion::currentForOutput(ymcc::windows_motion::forProcessing(raw.submission,ownerCpu));}
 static void ownerTests(){
  ownerReset();g_windowsSourceProbeBusy=true;check(!inputCaptureWindowsSourceSelectionRequest(ownerArgs()).value("ok",true)&&opened==0,"an active metadata sampling probe cannot overlap native source selection");g_windowsSourceProbeBusy=false;
@@ -82,16 +83,16 @@ static void ownerTests(){
  check(observedPendingClosed&&observedDefaultWhilePrivate,"candidate publication remains closed while default source stays readable");
  check(g_windowsSelectionLeaseCount==1&&opened-closed==2,"STA registry retains exactly one active gyro/accel lease");
  onPump();check(ownerOutput(),"new snapshots carry committed publication permission");
- auto privateBefore=inputCaptureWindowsSensorViewSnapshot();const auto priorCpu=ownerCpu;
+ auto privateBefore=fixtureSensorView();const auto priorCpu=ownerCpu;
  state=ownerSelect("C");check(state.value("inputProcessingCommitted",false)&&g_windowsSelectionLeaseCount==1&&opened-closed==2,"second private pair commits and closes inactive native capture");
  check(!ymcc::windows_motion::current(privateBefore.submission)&&!priorCpu->load(),"second selection retires prior choice and CPU proof");
  auto restore=inputCaptureWindowsSourceSelectionRequest(json::object(),true);check(restore.value("accepted",false),"default restoration has explicit queue operation");
  inputCaptureRunWindowsSelection();state=inputCaptureWindowsSourceSelectionStatus();
  check(state.value("inputProcessingCommitted",false)&&!state["selected"].value("privateSource",true),"formal default transaction commits actual default processing proof");
  check(g_windowsSelectionLeaseCount==0&&opened==closed&&handlers.empty(),"default commitment releases all private native handles on STA");
- check(inputCaptureWindowsSensorViewSnapshot().calibrationKey=="retained-default-key","default restoration preserves its calibration owner");
+ check(fixtureSensorView().calibrationKey=="retained-default-key","default restoration preserves its calibration owner");
  check(g_inputCaptureSink->activeBindingGeneration==7&&intervalWrites==0&&frameWrites==0,"transactions do not rebind default capture or write native sensor settings");
- auto oldDefault=inputCaptureWindowsSensorViewSnapshot();state=ownerSelect();check(state.value("inputProcessingCommitted",false),"private selection works after managed default restoration");
+ auto oldDefault=fixtureSensorView();state=ownerSelect();check(state.value("inputProcessingCommitted",false),"private selection works after managed default restoration");
  auto oldStamp=oldDefault.submission;oldStamp=ymcc::windows_motion::forProcessing(oldStamp,ownerCpu);check(!ymcc::windows_motion::currentForOutput(oldStamp),"returned-default output cannot revive after later selection");
  for(const std::string fault:{"no-processing","wrong-choice","wrong-key","wrong-model","wrong-source","wrong-fence","wrong-legacy"}){
    ownerReset();ownerFault=fault;state=ownerSelect();
@@ -134,10 +135,50 @@ static void ownerTests(){
  check(!state.value("inputProcessingCommitted",true),"pending suspend cancels actual native source transaction");inputCaptureWindowsSelectionLifecycle();
  check(opened==closed&&handlers.empty()&&g_windowsSelectionLeaseCount==0,"lifecycle drains all STA resources and callbacks");
  check(!inputCaptureWindowsSourceSelectionRequest(ownerArgs()).value("ok",true),"lifecycle and closed model context reject late admission");
- ownerReset();state=ownerSelect();const auto beforeLifecycle=inputCaptureWindowsSensorViewSnapshot();onPump();
+ ownerReset();state=ownerSelect();const auto beforeLifecycle=fixtureSensorView();onPump();
  inputCaptureWindowsSelectionSetStaOpen(false);inputCaptureWindowsSelectionLifecycle();
  check(!ymcc::windows_motion::current(beforeLifecycle.submission)&&opened==closed&&handlers.empty(),"shutdown retires source tokens before private native resources are released");
  check(!inputCaptureWindowsSourceSelectionRequest(ownerArgs()).value("ok",true),"closed admission rejects requests after apartment cleanup");
+ ownerReset();auto withPower=ownerArgs();
+ withPower["powerScope"]=json::array({currentPower,std::uint64_t{1},fixturePowerNotification});
+ withPower["powerPublicationRevision"]=fixturePowerRevision-1;
+ check(!inputCaptureWindowsSourceSelectionRequest(withPower).value("ok",true)&&opened==0,"wire rejects stale publication at the same generation");
+ withPower.erase("powerPublicationRevision");
+ check(!inputCaptureWindowsSourceSelectionRequest(withPower).value("ok",true),"wire rejects partial power scope");
+ withPower["powerPublicationRevision"]=fixturePowerRevision;
+ const auto powerQueued=inputCaptureWindowsSourceSelectionRequest(withPower);
+ ++fixturePowerRevision;
+ inputCaptureRunWindowsSelection();state=inputCaptureWindowsSourceSelectionStatus();
+ check(powerQueued.value("accepted",false)&&state.value("phase",std::string{})=="source-retired"&&
+       state.value("reason",std::string{})=="selection-scope-retired-before-execution"&&opened==0,
+     "same-generation publication change retires queued request before opening sensors");
+ state=ownerSelect();check(state.value("inputProcessingCommitted",false),"fresh selection can commit after stale request retires");
+ const auto priorProjection=g_windowsPrivateConsumerProjection.load();
+ auto powerRestore=inputCaptureWindowsSourceSelectionRequest(json::object(),true);
+ ++fixturePowerNotification;
+ inputCaptureRunWindowsSelection();state=inputCaptureWindowsSourceSelectionStatus();
+ check(powerRestore.value("accepted",false)&&!state.value("inputProcessingCommitted",true)&&priorProjection&&
+       g_windowsPrivateConsumerProjection.load()==priorProjection&&ownerOutput(),"late same-generation notification retires queued default restore without replacing prior route");
+ ownerRefreshContext();
+ g_windowsSelectionOwner.poll(); // Drain old context resources before measuring request effects.
+ const auto opensBeforeReplacement=opened,closesBeforeReplacement=closed;
+ const auto projectionBeforeReplacement=g_windowsPrivateConsumerProjection.load();
+ const auto choiceBeforeReplacement=g_windowsChoiceCounter->activeBindingGeneration.load();
+ const auto replaceQueued=inputCaptureWindowsSourceSelectionRequest(ownerArgs("C"));
+ ++fixturePowerRevision;
+ inputCaptureRunWindowsSelection();state=inputCaptureWindowsSourceSelectionStatus();
+ check(replaceQueued.value("accepted",false)&&state.value("phase",std::string{})=="source-retired"&&
+       g_windowsPrivateConsumerProjection.load()==projectionBeforeReplacement&&opened==opensBeforeReplacement&&closed==closesBeforeReplacement&&
+       g_windowsChoiceCounter->activeBindingGeneration.load()==choiceBeforeReplacement,
+       "stale replacement-context request cannot revoke leases, reserve a choice or publish a replacement route");
+ ownerReset();bool revisedDuringAdoption=false;
+ ownerPumpHook=[&]{if(!revisedDuringAdoption&&g_windowsPrivateConsumerProjection.load()){revisedDuringAdoption=true;++fixturePowerRevision;}};
+ state=ownerSelect();
+ check(revisedDuringAdoption&&!state.value("inputProcessingCommitted",true)&&!ownerOutput()&&opened==closed&&g_windowsSelectionLeaseCount==0,
+     "publication change during tentative processing closes candidate and withholds output");
+ inputCaptureWindowsSelectionLifecycle();++currentPower;ownerRefreshContext();ownerPumpHook={};state=ownerSelect();
+ check(state.value("inputProcessingCommitted",false),"fresh generation can select under its own power publication");
+ inputCaptureWindowsSelectionLifecycle();
  g_windowsSelectionWorkerContext.store(std::shared_ptr<const WindowsSelectionWorkerContext>{});
  std::atomic_store(&g_windowsDefaultSelectedRoute,std::shared_ptr<const ss::ActiveSource>{});g_sensorThreadMailbox.close();
  onPump={};ownerPumpHook={};resetView();

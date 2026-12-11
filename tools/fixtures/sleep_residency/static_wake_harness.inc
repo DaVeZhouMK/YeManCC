@@ -85,6 +85,21 @@ inline unsigned armedParserTests() {
     const auto expect=[&](bool ok,const char* name){++checks;if(!ok)throw std::runtime_error(std::string("STATIC_WAKE_CHECK_FAILED: ")+name);};
     using namespace ymcc::staticwake::native;
     Inventory inv;Node node;node.dn=1;node.id=L"USB\\physical";node.labels={L"known device"};inv.nodes={node};
+    {
+        std::string error;
+        expect(confirmDeviceTarget(inv,"KNOWN DEVICE","usb\\PHYSICAL",error)==&inv.nodes[0]&&error.empty(),"unique case-insensitive original identity is admitted");
+        auto duplicate=inv;duplicate.nodes.push_back(node);duplicate.nodes.back().id=L"other";
+        for(const auto& test:std::vector<std::pair<const Inventory*,std::pair<const char*,const char*>>>{
+            {&inv,{"former name","device-label-not-found"}},
+            {&duplicate,{"known device","device-label-not-unique"}}}) {
+            error.clear();
+            expect(!confirmDeviceTarget(*test.first,test.second.first,"USB\\physical",error)&&error==test.second.second,"missing or duplicate label rejects even when original instance is present");
+        }
+        for(const std::string id:{"USB\\different",""}) {
+            error.clear();
+            expect(!confirmDeviceTarget(inv,"known device",id,error)&&error=="device-instance-id-mismatch","unique label does not admit wrong or unconfirmed ID");
+        }
+    }
     for(const std::string marker:{std::string("NONE"),std::string("\xE6\x97\xA0")}) {
         std::set<std::string> names={"stale"};std::string error;
         expect(parseArmed(marker,inv,names,error)&&names.empty(),"actual armed parser accepts supported single empty marker without inventory collision");

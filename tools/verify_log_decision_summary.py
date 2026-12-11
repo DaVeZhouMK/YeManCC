@@ -2168,6 +2168,105 @@ def verify_fan_keepalive_lease_boundaries(report, zip_paths):
     return result
 
 
+def verify_fan_acl_refusals(report, zip_paths):
+    from log_lane_audit import (FAN_ACL_REFUSAL_EVENT, FAN_ACL_REFUSAL_ROOT_MEMBER, event_name,
+                                fan_acl_refusal_member_evidence, load_rows)
+
+    field = 'fanAclRefusalEvidence'
+    checks, counts, by_archive = {}, Counter(), {}
+    scope = ('Replays retained root fan-lifecycle receipt rows, including rotations and duplicate member occurrences. '
+             'Writer relation uses reported PID and birth from the original ZIP manifest. Exposes up to eight members '
+             'with matching writer witnesses per ZIP, in ZIP member order, not a timeline. '
+             'A known ownerClass is the recorded object owner category, not the refused ACE principal. '
+             'Not verification of ACL state, startup outcome, or root cause.')
+    for item in report['archives']:
+        sha = item.get('zipSha256')
+        if not isinstance(sha, str) or re.fullmatch(r'[0-9a-f]{64}', sha) is None:
+            counts['invalid-fan-acl-archive-identity'] += 1
+            continue
+        declared = {}
+        for row in item['files']:
+            if field not in row:
+                continue
+            name, occurrence = row.get('file'), row.get('archiveEntryOccurrence')
+            if (not isinstance(name, str) or not FAN_ACL_REFUSAL_ROOT_MEMBER.fullmatch(name) or
+                    type(occurrence) is not int or occurrence < 0 or row.get('containerOnly') is not False or
+                    (name, occurrence) in declared):
+                counts['invalid-fan-acl-member-reference'] += 1
+                continue
+            declared[name, occurrence] = json.dumps(row[field], sort_keys=True)
+        if sha in checks:
+            if checks[sha][0][2][1] != declared:
+                counts['conflicting-fan-acl-archive-projections'] += 1
+            continue
+        checks[sha] = [(None, None, (sha, declared))]
+    pending = None
+
+    def verify(archive, _member, reference):
+        nonlocal pending
+        pending = None
+        sha, declared = reference
+        writer, _, _, _, error, _ = _read_mouse_manifest_context(archive)
+        if error:
+            return 'fan-acl-manifest-context-unavailable'
+        occurrences, writer_counts = Counter(), Counter()
+        seen, matched_members = set(), []
+        scanned = matching = 0
+        for member in archive.infolist():
+            name = member.filename
+            if not FAN_ACL_REFUSAL_ROOT_MEMBER.fullmatch(name):
+                continue
+            occurrence = occurrences[name]
+            occurrences[name] += 1
+            scanned += member.file_size
+            if member.file_size > 64 * 1024**2 or scanned > 128 * 1024**2:
+                return 'fan-acl-byte-budget-exceeded'
+            raw = archive.read(member)
+            if len(raw) != member.file_size:
+                return 'fan-acl-member-size-mismatch'
+            rows, _ = load_rows(raw, compact_quality=True)
+            observations = [(line, row) for line, row in rows if event_name(row) == FAN_ACL_REFUSAL_EVENT]
+            if not observations:
+                continue
+            actual = fan_acl_refusal_member_evidence(raw, observations, writer, name, occurrence, sha)
+            key = name, occurrence
+            if json.dumps(actual, sort_keys=True) != declared.get(key):
+                return 'fan-acl-receipt-projection-mismatch'
+            seen.add(key)
+            writer_counts.update(actual['writerRelations'])
+            witnesses = actual['exportWriterWitnessesV1']
+            if witnesses['rows']:
+                if any('rawLineLocationV1' not in row for row in witnesses['rows']):
+                    return 'fan-acl-witness-location-unavailable'
+                matching += 1
+                if len(matched_members) < 8:
+                    verified_rows = {row['line']: dict(row) for row in witnesses['rows']}
+                    for line, observation in observations:
+                        if line in verified_rows:
+                            owner_class = observation.get('ownerClass')
+                            if owner_class in ('current-user', 'system', 'administrators', 'other'):
+                                verified_rows[line]['ownerClass'] = owner_class
+                    matched_members.append(dict(member=name, archiveEntryOccurrence=occurrence,
+                                                exportWriterWitnessesV1={**witnesses, 'rows': list(verified_rows.values())}))
+        if seen != declared.keys():
+            return 'fan-acl-receipt-member-not-replayed'
+        if not seen:
+            return 'verified-no-retained-fan-acl-receipts'
+        pending = dict(receiptMembers=len(seen), writerRelations=dict(writer_counts), members=matched_members,
+                       matchingMembersOmitted=matching-len(matched_members))
+        return 'verified'
+
+    def accept(sha):
+        if pending is not None:
+            by_archive[sha] = pending
+
+    result = _verify_zip_checks(checks, counts, zip_paths, verify, 'no-fan-acl-inputs', scope,
+                                verified_states=('verified', 'verified-no-retained-fan-acl-receipts'),
+                                on_archive_verified=accept)
+    result['byArchiveSha256'] = by_archive if result['state'] == 'verified' else {}
+    return result
+
+
 def verify_foreground_wait_lanes(report, zip_paths):
     from log_lane_audit import (IPC_FAILURE_ROOT_MEMBER, _native_low_writer_bucket,
                                 native_foreground_lane_state)
@@ -4468,6 +4567,13 @@ def main():
             result['nativeBusRateWindowWitnesses'] = verify_native_bus_rate_windows(report, args.zip)
             result['foregroundWaitLaneWitnesses'] = verify_foreground_wait_lanes(report, args.zip)
             result['fanKeepaliveLeaseBoundaryWitnesses'] = verify_fan_keepalive_lease_boundaries(report, args.zip)
+            try:
+                fan_acl = verify_fan_acl_refusals(report, args.zip)
+            except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+                fan_acl = dict(state='incomplete-or-mismatch', countsByState={'invalid-fan-acl-structure': 1})
+            result['fanAclRefusalWitnesses'] = fan_acl
+            if result['state'] == 'verified' and fan_acl['state'] == 'incomplete-or-mismatch':
+                result['state'] = 'fan-acl-refusal-incomplete-or-mismatch'
             if result['state'] == 'verified' and monitor['state'] == 'incomplete-or-mismatch':
                 result['state'] = 'monitor-inventory-failure-encoding-incomplete-or-mismatch'
             try:

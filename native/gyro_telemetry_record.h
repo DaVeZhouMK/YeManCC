@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 #include "json.hpp"
+#include "sleep_power_state.h"
 
 // Owned gyro.telemetry transport between the BUS and UI threads.
 // Each record owns its strings/trees or retains an immutable complete Host value.
@@ -23,6 +24,10 @@ inline json valueOrEmptyObject(const json& object, const char* key) {
 
 struct Record {
     std::uint64_t sequence = 0;
+    sleeppower::SharedPowerV1 sourcePower{}; // Original BUS sample, never restamped by delivery.
+    auto wirePowerScope() const noexcept {
+        return std::array{sourcePower.generation,sourcePower.suspendSerial,sourcePower.observedNotificationSequence};
+    }
     std::string timestampUtc;
     bool sensorPresent = false;
     std::array<double, 3> gyro{}, accel{}, rawAccel{}, gravity{}, processedAcceleration{};
@@ -72,7 +77,7 @@ public:
     // For diagnostics and the original value/type comparator only. Production
     // integration must preserve the existing diagnostic gate observation order.
     json tree() const {
-        return {
+        json data = {
             {"schemaVersion", 1}, {"sequence", static_cast<unsigned long long>(sequence)},
             {"timestampUtc", timestampUtc}, {"sensorPresent", sensorPresent},
             {"gyro", {{"x", gyro[0]}, {"y", gyro[1]}, {"z", gyro[2]}}},
@@ -90,6 +95,8 @@ public:
             {"motionManager", motionManagerValue()}, {"layoutManager", layoutManagerValue()}, {"latency", latencyValue()},
             {"outputKind", "native-canonical-pipe-frame"}, {"hostFrame", hostFrameValue()}
         };
+        if(sleeppower::powerAdmitted(sourcePower))data["inputReceiptPowerScope"]=wirePowerScope();
+        return data;
     }
 
     std::string envelope(json::error_handler_t handler = json::error_handler_t::strict) const {
@@ -129,6 +136,9 @@ public:
         key("\"gravity\""); axes(gravity);
         key("\"gyro\""); axes(gyro);
         key("\"hostFrame\""); value(hostFrameValue());
+        if(sleeppower::powerAdmitted(sourcePower)){
+            key("\"inputReceiptPowerScope\""); value(json(wirePowerScope()));
+        }
         key("\"latency\""); value(latencyValue());
         key("\"layoutContribution\""); value(layoutContributionValue());
         key("\"layoutManager\""); value(layoutManagerValue());

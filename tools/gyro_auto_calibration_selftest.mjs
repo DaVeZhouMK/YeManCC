@@ -22,6 +22,7 @@ function fragment(startMarker, endMarker) {
   return text;
 }
 const tick = fragment('static void inputCaptureGyroCalibrationTick(', 'static void inputCaptureLoadGamepadMotion() {');
+const refresh = fragment('static void inputCaptureGyroCalibrationResubscribe()', 'static void inputCaptureReviewedCalibrationTick(');
 const declarations = fragment('enum class GyroCalibStage : int {', '// 7.44 修订（2026-09-11）：T2b ResetGamepadMotion');
 const scalarNames = ['g_gyroCalibDeadline', 'g_gyroCalibConfidence', 'g_gyroCalibOx'];
 const scalars = scalarNames.map((name) => {
@@ -51,7 +52,7 @@ if (replayInput) {
     if (!rows.length) throw new Error('Empty replay group');
     replayTests += `\n    { static const float samples${index}[][4] = {${rows.join(',')}};\n` +
       `      unsigned oldAccepted=0,newAccepted=0,gained=0; bool agree=true;\n` +
-      `      for (const auto& row : samples${index}) { reset(); ${familySetup} fakeX=row[0]; fakeY=row[1]; fakeZ=row[2]; runAt(1000); runAt(4000);\n` +
+      `      for (const auto& row : samples${index}) { reset(); ${familySetup} fakeX=row[0]; fakeY=row[1]; fakeZ=row[2]; runAt(1000); dwellTo(4000);\n` +
       `        const bool old=fabsf(row[0])+fabsf(row[1])+fabsf(row[2])<(float)(${previousThresholdDps}); const bool current=started();\n` +
       `        oldAccepted+=old;newAccepted+=current;gained+=!old&&current;agree&=current==(row[3]!=0); }\n` +
       `      check("recorded-sample-start-gate-replay-${index}",agree);tests.back()["loggedRows"]=std::size(samples${index});\n` +
@@ -64,21 +65,39 @@ if (replayInput) {
 }
 const cpp = String.raw`
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include "json.hpp"
 #include "gyro_calibration_policy.h"
-using UINT64 = std::uint64_t;
+#define NOMINMAX
+#include "input_host_shared_power.h"
+using namespace ymcc::sleeppower;
+static SharedPowerV1 fixturePower;
+static RevocationMirrors g_sharedPowerRevocations;
+static bool powerKnown=true, revokeAtSave=false, revokeAfterSave=false;
+static int __cdecl readSharedSystemPower(SharedPowerV1* result, std::uint32_t bytes) {
+    if (!powerKnown || bytes!=sizeof(*result)) return 0;
+    *result=fixturePower; return 1;
+}
+struct PowerPolicyWriteScope {
+    SharedPowerV1 original=fixturePower;
+    bool publicationCurrent() const { return powerPublicationCurrent(&readSharedSystemPower,original); }
+    const SharedPowerV1* captured() const { return &original; }
+};
 enum class YmccFamily { Other, MsiClaw };
 static struct { YmccFamily family=YmccFamily::Other; } g_machineIdentity;
 using json = nlohmann::json;
-using ULONGLONG = std::uint64_t;
 static ULONGLONG clockTick = 1000;
+#define GetTickCount64 fixtureTickCount64
 static ULONGLONG GetTickCount64() { return clockTick; }
 static int writes = 0, stores = 0, resets = 0, modes = 0, resubscribe = 0;
 static float fakeX = 0, fakeY = 0, fakeZ = 0, fakeConfidence = 0;
@@ -107,24 +126,66 @@ static auto g_gmGetOffset = &fakeGetOffset;
 static auto g_gmSetOffset = &fakeSetOffset;
 static auto g_gmGetCal = &fakeGetCal;
 static auto g_gmIsSteady = &fakeIsSteady;
-static void inputCaptureStoreCalibration(const std::string&, float, float, float, int, float) { ++stores; }
+static bool inputCaptureStoreCalibration(const std::string&, float, float, float, int, float, const std::function<bool()>& current) {
+    if (revokeAtSave) ++fixturePower.publicationRevision;
+    if (!current()) return false;
+    ++stores;
+    if (revokeAfterSave) ++fixturePower.publicationRevision;
+    return true;
+}
 enum class SensorThreadRequest { Resubscribe };
-static void inputCaptureSensorThreadPost(SensorThreadRequest) { ++resubscribe; }
+static bool inputCaptureSensorThreadPost(SensorThreadRequest, const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& scope) {
+    if (!scope || !scope->current() || scope->power().publicationRevision!=fixturePower.publicationRevision) return false;
+    ++resubscribe;return true;
+}
 static void appendNativeLifecycleLog(const char* event, json detail) { detail["event"] = event; events.push_back(std::move(detail)); }
 static void gamepadSerialPostEvent(const char* event, json detail) { detail["event"] = event; events.push_back(std::move(detail)); }
+enum class GyroJudgeState { Idle, Sampling };
+static GyroJudgeState g_gyroJudgeState=GyroJudgeState::Idle;
+static std::atomic<bool> g_sensorWakePollActive, g_windowsSourceProbeBusy;
+static std::shared_ptr<int> g_windowsDefaultSelectedRoute;
+static std::atomic<std::shared_ptr<int>> g_windowsPrivateConsumerProjection;
+static bool inputCaptureWindowsSelectionHasWork() { return false; }
+static std::string g_calibRestoredDeviceId;
 __DECLARATIONS__
 __SCALARS__
 // This fixture exercises the existing Other/MSI path. Reviewed Windows models
 // have a separate real-DLL/source-owner transaction fixture.
 namespace ymcc::windows_motion { struct Stamp {}; }
-static struct { struct { bool active=false; } transaction; } g_reviewedCalibrationContext;
+static std::chrono::steady_clock::time_point g_gmSessionStart;
+static struct {
+    bool observed=false;
+    struct { bool active=false; } transaction;
+    struct { void* handle=nullptr; std::chrono::steady_clock::time_point session; std::string storageKey; int weight=0; } owner;
+} g_reviewedCalibrationContext;
+static struct { void* handle=nullptr; std::chrono::steady_clock::time_point session; float x=0,y=0,z=0; int weight=0; } g_windowsManualGyroPrior;
+static std::string inputCaptureCalibrationStorageKey(const std::string& id) { return id; }
+static void inputCaptureWindowsProcessingRetire(bool) {}
+static void inputCaptureReviewedCalibrationNoteApplied(const std::string&, int) {}
+static void inputCaptureRestoreManualGyroPrior() {
+    if (g_windowsManualGyroPrior.handle==g_gm && g_windowsManualGyroPrior.session==g_gmSessionStart && meta.gyroDeviceId==g_gyroCalibSessionDeviceId)
+        fakeSetMode(g_gm,0);
+    g_windowsManualGyroPrior={};
+}
+static void inputCaptureReviewedCalibrationReject(const char* reason) {
+    json event={{"ok",false},{"reason",reason}};
+    inputCaptureGyroCalibrationStamp(event);
+    gamepadSerialPostEvent("gyro.calibrate.result",event);
+    inputCapturePostCalibStatus(0);
+    inputCaptureManualGyroRelease();
+    g_calibSourceAuto=false;
+}
 static const void* inputCaptureReviewedCalibrationRecipe() { return nullptr; }
 static const void* inputCaptureSourceQualifiedCalibrationRecipe() { return nullptr; }
 static void inputCaptureReviewedCalibrationObserve(const ymcc::windows_motion::Stamp*, const InputCaptureSensorMeta*, const InputCaptureSensorMeta&) { throw std::runtime_error("Legacy entered reviewed observation"); }
 static void inputCaptureReviewedCalibrationTick(const ymcc::windows_motion::Stamp*, const InputCaptureSensorMeta*, const InputCaptureSensorMeta&) { throw std::runtime_error("Legacy entered reviewed transaction"); }
+__REFRESH__
 __TICK__
 static json tests = json::array();
 static void reset() {
+    fixturePower={}; fixturePower.generation=1; fixturePower.publicationRevision=1; fixturePower.flags=kKnown|kHardwareAllowed;
+    powerKnown=true; revokeAtSave=false; revokeAfterSave=false;
+    inputCaptureManualGyroRelease(); g_windowsManualGyroRequest.store({}); g_windowsManualGyroPrior={};
     clockTick = 1000; fakeX = 0; fakeY = 0; fakeZ = 0; fakeConfidence = 0; fakeSteady = false;
     writes = 0; stores = 0; resets = 0; modes = 0; resubscribe = 0; events.clear();
     meta = {}; g_realStickTest.autoCalibrate = true;
@@ -143,15 +204,20 @@ static void reset() {
     g_gyroCalibOx = g_gyroCalibOy = g_gyroCalibOz = 0;
 }
 static void runAt(ULONGLONG t) { clockTick = t; inputCaptureGyroCalibrationTick(); }
+static void dwellTo(ULONGLONG t) {
+    while (t-clockTick>200) runAt(clockTick+200);
+    runAt(t);
+}
 static bool eventExists(const char* s) { for (const auto& e : events) if (e.value("event", "") == s) return true; return false; }
 static bool started() { return eventExists("gyro-auto-calibrate-start"); }
+static void manualRequest() { g_windowsManualGyroRequest.store(std::make_shared<const WindowsManualGyroCalibration>(WindowsManualGyroCalibration{std::make_shared<PowerPolicyWriteScope>(),1})); }
 static void check(const std::string& name, bool pass) {
     tests.push_back({{"name", name}, {"passed", pass}, {"offsetWrites", writes}, {"stores", stores}, {"attempts", g_autoCalibAttempts.load()}});
     if (!pass) throw std::runtime_error(name);
 }
 static void collectAndFinish(float confidence) {
     reset(); fakeX = .7f; fakeY = .8f; fakeZ = .9f;
-    runAt(1000); runAt(4000); runAt(4008);
+    runAt(1000); dwellTo(4000); runAt(4008);
     fakeConfidence = confidence;
     runAt(4016); runAt(9008); runAt(9016); runAt(9024);
 }
@@ -161,38 +227,45 @@ int main(int argc, char** argv) {
     check("limits-unchanged-except-start-magnitude", kAutoCalibStillMagnitudeDps == 2.5f &&
         kAutoCalibStillMs == 3000 && kAutoCalibStillGraceMs == 250 && kAutoCalibWindowMs == 300000 &&
         kAutoCalibMaxAttempts == 3 && kCalibTrustedConfidence == .99f);
-    reset(); fakeX = .5f; runAt(1000); runAt(3999); check("rog-small-signal-requires-full-3s", !started());
-    runAt(4000); check("rog-small-signal-still-starts", started() && resets == 1 && g_autoCalibAttempts == 1);
-    reset(); fakeX = .7f; fakeY = .8f; fakeZ = .9f; runAt(1000); runAt(4000);
+    reset(); fakeX = .5f; runAt(1000); dwellTo(3999); check("rog-small-signal-requires-full-3s", !started());
+    dwellTo(4000); check("rog-small-signal-still-starts", started() && resets == 1 && g_autoCalibAttempts == 1);
+    reset(); fakeX = .7f; fakeY = .8f; fakeZ = .9f; runAt(1000); dwellTo(4000);
     check("msi-2.4-dps-band-now-starts", started() && g_autoCalibAttempts == 1);
-    reset(); fakeX = std::nextafter(2.5f, 0.f); runAt(1000); runAt(4000);
+    reset(); fakeX = std::nextafter(2.5f, 0.f); runAt(1000); dwellTo(4000);
     check("threshold-immediately-below-2.5-is-included", started());
     reset(); fakeX = 2.5f; runAt(1000); runAt(9000); check("exact-2.5-still-rejected", !started());
     reset(); fakeX = 2.5001f; runAt(1000); runAt(9000); check("above-2.5-rejected", !started());
     reset(); fakeX = 20; runAt(1000); runAt(9000); check("moving-20-dps-never-starts", !started() && g_autoCalibAttempts == 0);
-    reset(); fakeX = -.7f; fakeY = -.8f; fakeZ = -.9f; runAt(1000); runAt(4000); check("negative-axes-use-absolute-sum", started());
+    reset(); fakeX = -.7f; fakeY = -.8f; fakeZ = -.9f; runAt(1000); dwellTo(4000); check("negative-axes-use-absolute-sum", started());
     reset(); fakeX = -1; fakeY = 1; fakeZ = 1; runAt(1000); runAt(9000); check("opposite-signs-cannot-cancel-motion", !started());
     for (float invalid : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()}) {
         reset(); fakeY = invalid; runAt(1000); runAt(9000); check("nonfinite-axis-rejected-" + std::to_string(tests.size()), !started());
     }
-    reset(); fakeX = 2.1f; runAt(1000); runAt(3750); fakeX = 2.7f; runAt(4000);
+    reset(); fakeX = 2.1f; runAt(1000); dwellTo(3750); fakeX = 2.7f; dwellTo(4000);
     check("250ms-noise-grace-does-not-start-on-bad-frame", !started() && g_autoStillSince == 1000);
     fakeX = 2.1f; runAt(4008); check("steady-return-after-grace-starts", started());
-    reset(); fakeX = 2.1f; runAt(1000); runAt(3750); fakeX = 2.7f; runAt(4001);
+    reset(); fakeX = 2.1f; runAt(1000); dwellTo(3750); fakeX = 2.7f; dwellTo(4001);
     check("251ms-instability-resets-start-clock", !started() && g_autoStillSince == 0);
-    fakeX = 2.1f; runAt(4010); runAt(7009); check("fresh-3s-needed-after-reset", !started());
+    fakeX = 2.1f; runAt(4010); dwellTo(7009); check("fresh-3s-needed-after-reset", !started());
     runAt(7010); check("fresh-3s-completes-after-reset", started());
     reset(); g_realStickTest.autoCalibrate = false; runAt(1000); runAt(9000); check("user-auto-off-no-start", !started());
     reset(); meta.gyroPresent = false; runAt(1000); runAt(9000); check("missing-gyro-no-start", !started());
     reset(); g_gmProcessedThisTick = false; runAt(1000); runAt(9000); check("unprocessed-frame-no-start", !started());
-    reset(); g_autoCalibAttempts = 3; runAt(1000); runAt(4000); check("3-attempt-limit-preserved", !started());
-    runAt(301001); runAt(304001); check("5min-budget-rolls-not-permanent-failure", started() && g_autoCalibAttempts == 1);
+    reset(); g_autoCalibAttempts = 3; runAt(1000); dwellTo(4000); check("3-attempt-limit-preserved", !started());
+    runAt(301001); dwellTo(304001); check("5min-budget-rolls-not-permanent-failure", started() && g_autoCalibAttempts == 1);
     reset(); g_autoCalibTrusted = true; runAt(1000); runAt(9000); check("trusted-calibration-does-not-restart", !started());
     reset(); g_autoCalibFinished = true; runAt(1000); runAt(9000); check("finished-calibration-does-not-restart", !started());
     reset(); g_gmGetCal = nullptr; runAt(1000); runAt(9000); check("no-magnitude-api-does-not-fabricate-steady", !started());
     reset(); g_gmGetConf = nullptr; runAt(1000); runAt(9000); check("missing-required-api-no-start", !started());
-    reset(); g_gmProcessedThisTick = false; g_gyroCalibRequested = true; runAt(1000);
+    reset(); g_gmProcessedThisTick = false; manualRequest(); runAt(1000);
     check("manual-request-still-bypasses-auto-magnitude-only", g_gyroCalibStageAtomic == GyroCalibStage::EnterFusion);
+    reset(); manualRequest();
+    check("manual-refresh-consumes-original-request", inputCaptureGyroCalibrationTakeRequest());
+    inputCaptureGyroCalibrationResubscribe();
+    check("manual-refresh-carries-original-publication",resubscribe==1);
+    ++fixturePower.publicationRevision;
+    inputCaptureGyroCalibrationResubscribe();
+    check("manual-refresh-cannot-reacquire-replacement-publication",resubscribe==1);
     collectAndFinish(0.f); check("recorded-confidence0-never-writes-offset", stores == 0 && writes == 0 && !g_autoCalibTrusted);
     collectAndFinish(.584137f); check("msi-confidence58percent-never-saved", stores == 0 && writes == 0 && !g_autoCalibTrusted);
     collectAndFinish(.9846224f); check("rog-confidence98.46percent-never-saved", stores == 0 && writes == 0 && !g_autoCalibTrusted);
@@ -200,7 +273,7 @@ int main(int argc, char** argv) {
     collectAndFinish(.99213463f); check("msi15-58-success-remains-trusted", stores == 1 && writes == 1 && g_autoCalibTrusted && resubscribe == 1);
     collectAndFinish(.9925161f); check("msi19-49-success-remains-trusted", stores == 1 && writes == 1 && g_autoCalibTrusted && resubscribe == 1);
     collectAndFinish(.99182516f); check("rog-success-remains-trusted", stores == 1 && writes == 1 && g_autoCalibTrusted && resubscribe == 1);
-    reset();g_machineIdentity.family=YmccFamily::MsiClaw;fakeX=2.8f;runAt(1000);runAt(4000);
+    reset();g_machineIdentity.family=YmccFamily::MsiClaw;fakeX=2.8f;runAt(1000);dwellTo(4000);
     check("msi-2.8-noise-band-starts-after-3s",started());runAt(4008);
     check("msi-session-window-is-15s",g_gyroCalibDeadline==19008 && g_gyroCalibMsiSession);
     fakeConfidence=.36f;runAt(9008);
@@ -208,11 +281,11 @@ int main(int argc, char** argv) {
     fakeConfidence=1.f;runAt(13008);runAt(13016);runAt(13024);
     check("msi-trusted-before-15s-finishes-early",stores==1 && writes==1 && g_autoCalibTrusted && resubscribe==1);
     for(float magnitude:{3.0f,3.2f,3.5f,3.9f,std::nextafter(4.f,0.f),4.f,4.01f,20.f}) {
-        reset();g_machineIdentity.family=YmccFamily::MsiClaw;fakeX=magnitude;runAt(1000);runAt(4000);
+        reset();g_machineIdentity.family=YmccFamily::MsiClaw;fakeX=magnitude;runAt(1000);dwellTo(4000);
         check("msi-4dps-start-boundary-"+std::to_string(magnitude),started()==(magnitude<4.f));
     }
     for(int invalidation=0;invalidation<4;++invalidation) {
-        reset();g_machineIdentity.family=YmccFamily::MsiClaw;g_gyroCalibRequested=true;runAt(1000);runAt(1008);fakeConfidence=1.f;
+        reset();g_machineIdentity.family=YmccFamily::MsiClaw;manualRequest();runAt(1000);runAt(1008);fakeConfidence=1.f;
         if(invalidation==0)g_gyroCalibFreshPairThisTick=false;
         if(invalidation==1)g_gyroCalibBindingThisTick=3;
         if(invalidation==2)meta.gyroDeviceId="OTHER-MSI";
@@ -220,9 +293,43 @@ int main(int argc, char** argv) {
         runAt(16008);runAt(16016);runAt(16024);
         check("msi-invalid-sensor-pair-cannot-use-stale-confidence-"+std::to_string(invalidation),stores==0 && writes==0 && !g_autoCalibTrusted);
     }
-    reset();g_machineIdentity.family=YmccFamily::MsiClaw;g_gyroCalibRequested=true;runAt(1000);runAt(1008);fakeConfidence=0.f;
+    reset();g_machineIdentity.family=YmccFamily::MsiClaw;manualRequest();runAt(1000);runAt(1008);fakeConfidence=0.f;
     runAt(16008);runAt(16016);runAt(16024);
     check("msi-15s-timeout-confidence0-still-not-saved",stores==0 && writes==0 && g_gyroCalibStageAtomic==GyroCalibStage::None);
+    reset(); runAt(1000); runAt(4000);
+    check("missing-callbacks-do-not-count-as-stillness", !started() && g_autoCalibAttempts==0);
+    dwellTo(7000); check("fresh-stillness-after-callback-gap", started());
+    for (int boundary=0; boundary<5; ++boundary) {
+        reset(); runAt(1000); dwellTo(3500);
+        if (boundary==0) ++fixturePower.publicationRevision;
+        if (boundary==1) { fixturePower.phase=2; fixturePower.flags=kKnown; }
+        if (boundary==2) powerKnown=false;
+        if (boundary==3) fixturePower.flags|=kNotificationPending;
+        if (boundary==4) g_gmProcessedThisTick=false;
+        runAt(3700);
+        fixturePower.phase=0; fixturePower.flags=kKnown|kHardwareAllowed; powerKnown=true; g_gmProcessedThisTick=true;
+        if (boundary!=0) { ++fixturePower.generation; ++fixturePower.publicationRevision; }
+        const auto readyDwellStart=boundary==0?3700ull:4000ull;
+        if (boundary!=0) runAt(readyDwellStart);
+        dwellTo(readyDwellStart+2999);
+        check("old-stillness-not-reused-"+std::to_string(boundary), !started() && g_autoCalibAttempts==0);
+        runAt(readyDwellStart+3000); check("fresh-ready-dwell-starts-"+std::to_string(boundary), started() && g_autoCalibAttempts==1);
+    }
+    for (int boundary=0; boundary<4; ++boundary) {
+        reset(); runAt(1000); dwellTo(4000); runAt(4008);
+        fakeConfidence=1.f;
+        if (boundary==0) ++fixturePower.observedNotificationSequence;
+        runAt(4016);
+        if (boundary==1) ++fixturePower.publicationRevision;
+        if (boundary==2) revokeAtSave=true;
+        if (boundary==3) revokeAfterSave=true;
+        runAt(4024); runAt(4032);
+        check("revoked-auto-calibration-not-applied-"+std::to_string(boundary), stores==(boundary==3?1:0) && writes==0 && !g_autoCalibTrusted && resubscribe==0);
+        bool oldReceipt=false;
+        for (const auto& e:events) if (e.value("event", "")=="gyro.calibrate.result")
+            oldReceipt|=e.value("powerPublicationRevision",0)==1 && e.value("saved",false)==(boundary==3);
+        check("terminal-receipt-carries-original-publication-"+std::to_string(boundary),oldReceipt);
+    }
     const auto admits=[](bool msi,bool api,bool wanted,bool gyro,bool accel,bool provider,bool selector,
         UINT64 gg,UINT64 ag,UINT64 active,bool fresh){return ymcc::gyro_calibration::sensorCalibrationAdmitted(msi,api,wanted,gyro,accel,provider,selector,gg,ag,active,fresh);};
     check("proven-msi-sensors-admit-without-controller",admits(true,true,true,true,true,true,true,2,2,2,true));
@@ -244,7 +351,7 @@ __REPLAY_TESTS__
     std::cout << tests.size() << "/" << tests.size() << " calibration tests passed\n"; return 0;
  } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }
-`.replace('__DECLARATIONS__', declarations).replace('__SCALARS__', scalars).replace('__TICK__', tick).replace('__REPLAY_TESTS__', replayTests);
+`.replace('__DECLARATIONS__', declarations).replace('__SCALARS__', scalars).replace('__REFRESH__', refresh).replace('__TICK__', tick).replace('__REPLAY_TESTS__', replayTests);
 if (/(?:DllImport|LoadLibrary|GetProcAddress|RegSet|CreateProcess|TerminateProcess|\bSleep\s*\()/.test(cpp)) throw new Error('Fixture contains real OS/OEM entry points');
 const fixture = path.join(out, 'fixture.cpp');
 fs.writeFileSync(fixture, cpp);

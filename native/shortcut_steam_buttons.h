@@ -15,6 +15,7 @@ static bool nativeSteamShortcutEmit(ymcc::FrontendButton button,uint64_t sourceE
     const bool quick=button==ymcc::FrontendButton::SteamQuickAccess;
     const auto origin=quick?nativeSteamQamOrigin():NativeSteamQamOrigin{};
     const auto qamTicket=ymcc::qamfollowup::snapshot();
+    const auto statusDemand=g_gamepadStatusOverlay.accessoryDemand();
     const auto allowed=[power,generation,actionEpoch,revision,wmiGeneration,keyboardWmiFallback,producerTokens] {
         return sharedPowerLifecycleCurrent(power) && currentPowerGeneration()==generation && GamepadSerialEvent::currentRevision(revision) &&
             actionEpoch==g_oemShortcutEdgeEpoch.load(std::memory_order_acquire) && oemProducerTokensCurrent(producerTokens) &&
@@ -23,7 +24,7 @@ static bool nativeSteamShortcutEmit(ymcc::FrontendButton button,uint64_t sourceE
             !g_exitRequested.load() && !g_shortcutRecordingActive.load() && !radialHasInputOwner() &&
             g_inputReady.load(std::memory_order_acquire) && sgVirtualWriterAllowedNow();
     };
-    const bool queued=nativeYmccShortcutSubmit([button,power,allowed,qamTicket,coldDeadline,actionEpoch,generation,revision,quick,origin] {
+    const bool queued=nativeYmccShortcutSubmit([button,power,allowed,qamTicket,coldDeadline,actionEpoch,generation,revision,quick,origin,statusDemand] {
         if(!allowed()) {
             nativeFrontendButtonReceipt(button,false,"input-power-gate",json(),&power);return;
         }
@@ -36,6 +37,7 @@ static bool nativeSteamShortcutEmit(ymcc::FrontendButton button,uint64_t sourceE
             {"powerGeneration",std::to_string(generation)},{"powerSource","native-before-action-queue"}};
         }catch(...){} // Diagnostics must not change the original receipt or key.
         const bool ok=result.value("ok",false);
+        if(ok&&(statusDemand&3u)==1&&allowed())gamepadStatusSteamShortcut(quick,power,statusDemand);
         nativeFrontendButtonReceipt(button,ok,ok?"steam-native-button-sent":
             result.value("mutated",false)?"steam-menu-result-uncertain":"steam-menu-unavailable",result,&power);
     },SerialJobKind::ExternalInjection,sourceEpoch,wmiGeneration,wmiSequence,keyboardWmiFallback,producerTokens);

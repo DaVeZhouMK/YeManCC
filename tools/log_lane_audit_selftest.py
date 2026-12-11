@@ -2,6 +2,7 @@
 import json
 import hashlib
 import io
+import struct
 import tempfile
 import unittest
 import zipfile
@@ -19,6 +20,157 @@ from log_lane_audit import restore_controller_boundary_windows
 
 def fixture_directory(*, prefix='ymcc-lane-audit-'):
     return fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix=prefix)
+
+
+class ShortZipReadTests(unittest.TestCase):
+    def test_short_read_is_not_coverage_or_manifest_identity(self):
+        manifest, ledger = 'YeManCC-export-manifest.txt', 'fan-host-fault.log'
+        unaffected = 'native-lifecycle.log'
+        with fixture_directory(prefix='ymcc-short-zip-read-') as root:
+            path = Path(root) / 'test.zip'
+            with zipfile.ZipFile(path, 'x', zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(manifest, 'processId=37\n\n')
+                archive.writestr(ledger, '{"eventName":"hc.initialization.failure"}\n\n')
+                archive.writestr(unaffected, '{"pid":37,"event":"unaffected"}\n')
+            self.assertTrue(audit_zip(path, {'baseEvents': []})['memberReadCoverageComplete'])
+            original = path.read_bytes()
+            for short in (manifest, ledger):
+                with self.subTest(member=short):
+                    # These entries have no ZIP64, extra fields or comments.
+                    raw = bytearray(original)
+                    with zipfile.ZipFile(io.BytesIO(original)) as archive:
+                        entry = archive.getinfo(short)
+                        central = archive.start_dir + (46 + len(manifest) if short == ledger else 0)
+                    self.assertEqual(raw[central:central + 4], b'PK\x01\x02')
+                    self.assertEqual(raw[entry.header_offset:entry.header_offset + 4], b'PK\x03\x04')
+                    struct.pack_into('<I', raw, central + 24, entry.file_size + 1)
+                    struct.pack_into('<I', raw, entry.header_offset + 22, entry.file_size + 1)
+                    path.write_bytes(raw)
+                    with zipfile.ZipFile(path) as archive:
+                        self.assertEqual(len(archive.read(short)), entry.file_size)
+                        self.assertEqual(archive.getinfo(short).file_size, entry.file_size + 1)
+                    report = audit_zip(path, {'baseEvents': []})
+                    self.assertFalse(report['memberReadCoverageComplete'])
+                    failure, = report['memberReadFailures']
+                    self.assertEqual((failure['entry'], failure['stage'], failure['errorType']),
+                                     (short, 'outer-member-read', 'BadZipFile'))
+                    self.assertEqual(report['crcFirstBadEntry'], short)
+                    names = [row['file'] for row in report['files']]
+                    self.assertIn(unaffected, names)
+                    if short == manifest:
+                        self.assertIsNone(report['manifest']['processId'])
+                    else:
+                        self.assertNotIn(ledger, names)
+                        self.assertEqual(report['manifest']['processId'], '37')
+                    with zipfile.ZipFile(path) as archive, self.assertRaises(zipfile.BadZipFile):
+                        list(iter_log_members(archive))
+        self.assertFalse(Path(root).exists())
+
+
+class FanAclRefusalReceiptTests(unittest.TestCase):
+    def test_root_carriers_only_legacy_and_wrong_identity_not_promoted(self):
+        at = dict(event='fan-session-acl-refused', object='fan-directory', reason='FAN_SESSION_ACL_FOREIGN_OWNER',
+                  pid=37, writerProcessCreation100ns='10')
+        op = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10',
+                  ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        def raw(*rows):
+            return ''.join(json.dumps(row) + '\n' for row in rows)
+        with fixture_directory(prefix='fan-acl-receipt-') as directory:
+            path = Path(directory) / 'fixture.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('YeManCC-export-manifest.txt', f'processId=37\nexportOperation={json.dumps(op)}\n')
+                z.writestr('fan-lifecycle.log', raw(at, dict(at, object='session-sidecar', writerProcessCreation100ns='11'),
+                    dict(at, writerProcessCreation100ns=None, producerWriterProcessCreation100ns='10'),
+                    dict(at, pid=None, hostPid=37, writerPid=37)))
+                z.writestr('fan-lifecycle.log.1', raw(dict(at, object='pending-sidecar', reason='FAN_SESSION_ACL_FOREIGN_ALLOW')))
+                z.writestr('fan-lifecycle.log.previous', raw(dict(at, event='lifecycle.start-failed', object=None)))
+                z.writestr('nested/fan-lifecycle.log', raw(at))
+                z.writestr('fan-api.log', raw(at))
+            before = hashlib.sha256(path.read_bytes()).digest()
+            out = audit_zip(path, {'baseEvents': []})
+            self.assertEqual(hashlib.sha256(path.read_bytes()).digest(), before)
+        by_name = {row['file']: row['fanAclRefusalEvidence'] for row in out['files'] if 'fanAclRefusalEvidence' in row}
+        self.assertEqual(set(by_name), {'fan-lifecycle.log', 'fan-lifecycle.log.1'})
+        view = by_name['fan-lifecycle.log']
+        self.assertEqual(view['reportedRows'], 4)
+        self.assertEqual(view['writerRelations'], {'export-writer':1, 'other-writer':1, 'writer-unresolved':2})
+        self.assertEqual(view['examples'][1]['object'], 'session-sidecar')
+        self.assertEqual(view['examples'][1]['writerProcessCreation100ns'], '11')
+        self.assertNotIn('writerPid', view['examples'][2])
+        self.assertNotIn('writerPid', view['examples'][3])
+        self.assertEqual(by_name['fan-lifecycle.log.1']['countsByObjectReason'], {'pending-sidecar/FAN_SESSION_ACL_FOREIGN_ALLOW':1})
+
+    def test_current_writer_witnesses_survive_old_rows_filling_the_example_budget(self):
+        from log_lane_audit import fan_acl_refusal_evidence
+        row = dict(event='fan-session-acl-refused', object='fan-directory', reason='FAN_SESSION_ACL_FOREIGN_OWNER',
+                   pid=37, writerProcessCreation100ns='10')
+        rows = [dict(row, writerProcessCreation100ns='9')]*17 + [row]*6 + [dict(row, pid=38)]
+        result = fan_acl_refusal_evidence(enumerate(rows, 1), ('37', '10'))
+        self.assertEqual(result['writerRelations'], {'other-writer':18, 'export-writer':6})
+        self.assertTrue(all(r['writerRelation']=='other-writer' for r in result['examples']))
+        current = result['exportWriterWitnessesV1']
+        self.assertEqual(current['omittedRows'], 2)
+        self.assertEqual([r['line'] for r in current['rows']], [20,21,22,23])
+        self.assertTrue(all(r['writerProcessCreation100ns']=='10' for r in current['rows']))
+        self.assertEqual(fan_acl_refusal_evidence(enumerate(rows, 1), None)['exportWriterWitnessesV1']['rows'], [])
+
+    def test_joint_replay_checks_duplicate_occurrences_and_original_line_bytes(self):
+        import copy
+        import warnings
+        from verify_log_decision_summary import verify_fan_acl_refusals
+
+        op = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10',
+                  ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        row = dict(event='fan-session-acl-refused', object='fan-directory', reason='FAN_SESSION_ACL_FOREIGN_OWNER',
+                   pid=37, writerProcessCreation100ns='10')
+        name = 'fan-lifecycle.log.1'
+        with fixture_directory(prefix='fan-acl-joint-') as directory:
+            path = Path(directory) / 'fixture.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('YeManCC-export-manifest.txt', f'processId=37\nexportOperation={json.dumps(op)}\n')
+                z.writestr(name, json.dumps(dict(row, ownerClass='other')) + '\n')
+                with warnings.catch_warnings():
+                    warnings.filterwarnings('ignore', message='Duplicate name:', category=UserWarning)
+                    z.writestr(name, '{}\n' + json.dumps(dict(row, object='pending-sidecar', ownerClass='unrecognized-private-value')))
+            original = audit_zip(path, {'baseEvents': []})
+            report = {'archives': [original]}
+            replay = verify_fan_acl_refusals(report, [path])
+            self.assertEqual(replay['state'], 'verified', replay)
+            members = replay['byArchiveSha256'][original['zipSha256']]['members']
+            self.assertEqual([e['exportWriterWitnessesV1']['rows'][0].get('ownerClass') for e in members], ['other', None])
+            locations = [e['exportWriterWitnessesV1']['rows'][0]['rawLineLocationV1'] for e in members]
+            self.assertEqual([(r['archiveEntryOccurrence'], r['line'], r['byteOffset'], r['spanIncludesLf'])
+                              for r in locations], [(0, 1, 0, True), (1, 2, 3, False)])
+            for mutation in ('occurrence', 'line-hash', 'omit'):
+                with self.subTest(mutation=mutation):
+                    changed = copy.deepcopy(report)
+                    first = next(e for e in changed['archives'][0]['files'] if 'fanAclRefusalEvidence' in e)
+                    locator = first['fanAclRefusalEvidence']['exportWriterWitnessesV1']['rows'][0]['rawLineLocationV1']
+                    if mutation == 'occurrence':
+                        locator['archiveEntryOccurrence'] = 1
+                    elif mutation == 'line-hash':
+                        locator['rawLineSha256'] = '0' * 64
+                    else:
+                        del first['fanAclRefusalEvidence']
+                    rejected = verify_fan_acl_refusals(changed, [path])
+                    self.assertEqual(rejected['state'], 'incomplete-or-mismatch', rejected)
+                    self.assertEqual(rejected['byArchiveSha256'], {})
+            missing = verify_fan_acl_refusals(report, [])
+            self.assertEqual(missing['countsByState'], {'matching-zip-not-provided': 1})
+            self.assertEqual(missing['byArchiveSha256'], {})
+
+    def test_bounded_and_noncanonical_inputs_are_not_copied(self):
+        from log_lane_audit import fan_acl_refusal_evidence
+        row = dict(event='fan-session-acl-refused', object='fan-directory', reason='FAN_SESSION_ACL_FOREIGN_OWNER',
+                   pid=37, writerProcessCreation100ns='10', path='fixture-path', sid='fixture-sid', token='fixture-token')
+        invalid = [dict(row, object={'private':'fixture-object'}), dict(row, reason=['fixture-reason']),
+                   dict(row, event='lifecycle.start-failed')]
+        view = fan_acl_refusal_evidence(enumerate(invalid + [row]*33, 1), ('37', None))
+        self.assertEqual((view['reportedRows'], view['invalidRows'], view['omittedExamples']), (33, 3, 20))
+        self.assertEqual(len(view['examples']), 16)
+        self.assertEqual(view['writerRelations'], {'export-writer-unresolved':33})
+        self.assertEqual(view['examples'][0], {'line':1, 'state':'invalid-receipt'})
+        self.assertNotIn('fixture-', json.dumps(view))
 
 
 class ActiveNativeIpcFailureTests(unittest.TestCase):
@@ -1316,6 +1468,32 @@ class FocusResumeCompletionEvidenceTests(unittest.TestCase):
 
 
 class DeckyModePublicationEvidenceTests(unittest.TestCase):
+    def test_panel_receipts_require_live_bigpicture_and_exact_export_writer(self):
+        seed = dict(event='steam-mode-read', diagnosticSchema=2, launchMode='bigpicture', modeKnown=True,
+                    modeRunning=True, modeIdentityConfirmed=True, modeReadPath='live-path',
+                    processPid=37, writerProcessCreation100ns='10', deckyQamPanelState='unobserved')
+        op = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10',
+                  ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        rows = [seed] * 6 + [dict(seed, deckyQamPanelState='native-ready-commit', writerProcessCreation100ns='9'),
+                             dict(seed, deckyQamPanelState='committed', writerProcessCreation100ns=None),
+                             dict(seed, modeReadPath='budget-cache'), dict(seed, modeKnown=1),
+                             dict(seed, deckyQamPanelState='private-unknown'),
+                             {k: v for k, v in seed.items() if k != 'deckyQamPanelState'}]
+        with fixture_directory() as directory:
+            path = Path(directory) / 'decky.zip'
+            with zipfile.ZipFile(path, 'x') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(op))
+                for name in ('decky-sidebar.log', 'nested/decky-sidebar.log', 'native-lifecycle.log'):
+                    archive.writestr(name, ''.join(json.dumps(row) + '\n' for row in rows))
+            report = audit_zip(path, {'baseEvents': []})
+        [(name, view)] = [(row['file'], row['deckyQamPanelEvidenceV1']) for row in report['files']
+                          if 'deckyQamPanelEvidenceV1' in row]
+        self.assertEqual(name, 'decky-sidebar.log')
+        self.assertEqual(view['counts'], {'unobserved': 6, 'native-ready-commit': 1, 'committed': 1, 'unqualified': 3})
+        self.assertEqual(view['exportWriterCounts'], {'unobserved': 6})
+        self.assertEqual(view['exampleLines']['unobserved'], [1, 2, 3, 4])
+        self.assertNotIn('private-unknown', json.dumps(view))
+
     def test_mode_signals_keep_reported_missing_and_unverified_separate(self):
         import warnings
 
@@ -4133,6 +4311,47 @@ class HidHideWriterObservationTests(unittest.TestCase):
                 self.assertEqual(result['childExitComparison'], dict(state=state,
                     failureExitClass='nonzero' if code == 5 else None, settlementExitClasses=expected))
                 self.assertIsNone(result['postSettlementFailure'])
+
+    def test_legacy_pipe_create_stage_retains_only_exact_child_settlement_context(self):
+        from log_lane_audit import hidhide_failure_writer_links
+
+        owned = self.row(writerResidentSettlementV1='pending-reap')
+        failure = dict(event='hidhide.command-failed', pid=owned['pid'],
+                       writerProcessCreation100ns=owned['writerProcessCreation100ns'],
+                       writerAttemptId=owned['attemptId'], operation='--dev-list', stage='pipe-create',
+                       error=258, childExitCode=None)
+        compact = {k: v for k, v in owned.items() if k not in ('scope', 'jobName', 'parentPid', 'parentBirth')}
+        compact['writerReceiptDefaultsV2'] = 2
+        childless = dict(compact, childPid=0, childBirth='')
+        for rows, state, references in (
+            ([compact], 'same-attempt-settlement-reports-child', [20]),
+            ([childless] * 5 + [compact], 'same-attempt-settlement-reports-child', [25]),
+            ([compact] * 5 + [dict(compact, childBirth='999'), dict(compact, childBirth='1000')],
+             'conflicting-reported-child-tuples', [20, 25]),
+            ([childless], 'matched-settlement-without-validated-child', []),
+            ([dict(compact, writerResidentSettlementV1='normal-nonzero-exit', writerNormalCommandV1='!bad')],
+             'matched-settlement-without-validated-child', []),
+            ([dict(compact, childBirth='0')], 'reservation-marker-only', []),
+            ([dict(compact, writerProcessCreation100ns='2')], 'reservation-marker-only', []),
+            ([], 'reservation-marker-only', []),
+        ):
+            with self.subTest(state=state, references=references):
+                view = hidhide_failure_writer_links([
+                    ('native-lifecycle.log', [(3, failure), (4, dict(failure, stage='pre-resume-admission'))], {}),
+                    ('native-detail.log.1', list(enumerate(rows, 20)), {'archiveEntryOccurrence': 1}),
+                    ('nested/native-detail.log', [(10, compact)], {}),
+                    ('virtual-gamepad.log', [(10, compact)], {})])
+                old, new = view['observations']
+                self.assertEqual(old['reportedFailure'], dict(operation='--dev-list', stage='pipe-create',
+                                                              error=258, childExitCode=None))
+                self.assertNotIn('legacyPipeCreateContext', new)
+                self.assertIsNone(old['postSettlementFailure'])
+                self.assertFalse(old['readOperationComparison']['childOrRequestSuccessProven'])
+                self.assertEqual(old['legacyPipeCreateContext'], dict(state=state,
+                    childSettlementReferences=[dict(file='native-detail.log.1', line=line,
+                                                    archiveEntryOccurrence=1) for line in references],
+                    pipeCreationFailureProven=False, replacementStage=None))
+
 
     def test_failure_writer_links_require_same_reported_writer_attempt(self):
         receipt = self.row()
@@ -7363,6 +7582,50 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
                     report.write_text(''.join(json.dumps(frame) + '\n' for frame in frames), encoding='utf-8')
                     self.assertEqual(verify_compact_summary(path, report)['state'], 'verified')
 
+    def test_ai_reader_short_snapshot_cannot_seed_receipt_comparison(self):
+        from unittest.mock import patch
+        from ai_log_reader import _steam_current_snapshot
+
+        name = 'steam-game-link-current.json'
+        operation = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10',
+            ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        current = dict(schemaVersion=1, implementation='steam-running-link-v1', readOnly=True,
+            evidenceScope='same-original-game-and-steam-running-link', phase='idle', active=False, linked=False,
+            reason='waiting-unique-original-instance', fresh=True, observedAtTick=100, snapshotAtTick=405)
+        row = dict(event='steam-game-link-state', logProjection='steam-original-target-diagnostic-v1',
+            schemaVersion=1, pid=37, writerProcessCreation100ns='10', phase='idle', linked=False,
+            reason='waiting-unique-original-instance', observedAtTick=100)
+        with fixture_directory(prefix='ymcc-short-zip-read-') as folder:
+            path = Path(folder) / 'snapshot.zip'
+            with zipfile.ZipFile(path, 'x', zipfile.ZIP_DEFLATED) as bundle:
+                bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
+                bundle.writestr('native-lifecycle.log', json.dumps(row) + '\n')
+                bundle.writestr(name, json.dumps(current))
+            raw = bytearray(path.read_bytes())
+            with zipfile.ZipFile(path) as bundle:
+                entry = bundle.getinfo(name)
+                original = bundle.read(entry)
+                central = bundle.start_dir + sum(46 + len(item.filename) for item in bundle.infolist()[:-1])
+                self.assertEqual(raw[central:central + 4], b'PK\x01\x02')
+                struct.pack_into('<I', raw, central + 24, entry.file_size + 1)
+                struct.pack_into('<I', raw, entry.header_offset + 22, entry.file_size + 1)
+            comparison = 'steamGameLinkCurrentReceiptComparisonV1'
+            options = dict(include_steam_current_receipt_comparison=True)
+            valid = list(iter_ai_records(path, **options))[-1]
+            self.assertEqual(valid[comparison]['state'], 'same-tick-rows-observed')
+            path.write_bytes(raw)
+            with zipfile.ZipFile(path) as bundle:
+                self.assertEqual(bundle.read(name), original)
+            with patch('ai_log_reader._steam_current_snapshot', wraps=_steam_current_snapshot) as parse:
+                records = list(iter_ai_records(path, **options))
+                parse.assert_not_called()
+            self.assertFalse(records[-1]['coverageComplete'])
+            self.assertIn(row, [record['value'] for record in records if record['record'] == 'json_record'])
+            errors = [record for record in records if record['record'] == 'coverage_error']
+            self.assertEqual([(error['entry'], error['stage'], error['errorType']) for error in errors],
+                             [(name, 'outer-member-read', 'BadZipFile')])
+            self.assertNotIn('sameTickCoreCoverageV1', records[-1][comparison])
+
     def test_ai_reader_cross_checks_selection_refusal_against_native_observation(self):
         from ai_log_reader import iter_summary_records, verify_compact_summary
 
@@ -7750,10 +8013,15 @@ class FocusAndSummonPreflightTests(unittest.TestCase):
                     encode(5, gate, dict(retired, writerProcessCreation100ns='11'), dict(retired, powerGeneration=10),
                            dict(retired, pending=0), dict(retired, resultScope='local-switch-verification'), final) +
                     encode(6, final, retired, gate) + encode(7, retired) +
-                    encode(8, final) + encode(9, final, final) + encode(10, dict(final, outcome='success')) +
+                    encode(8, final) + encode(9, final, final) +
+                    encode(10, dict(base, event='focus-isolation-submit-failed', outcome='skipped',
+                                   epoch=0, hostGen=0, failures=0, rejected=0, skipped=145981),
+                           dict(final, outcome='success', finalReason='current-intent-host-and-fresh-source-verified')) +
                     encode(11, gate, dict(final, outcome='success')) +
                     encode(12, gate, retired, final, dict(final, outcome='success')) + encode(13, gate, retired, final) +
-                    encode(14, gate, gate, gate, retired) + encode(15, gate, retired, retired) +
+                    encode(14, gate, gate, gate, retired, dict(final, stage='inspection',
+                           outcome='', state='evidence-unknown', evidence='host-liveness-unproven',
+                           candidateIsFinal=False)) + encode(15, gate, retired, retired) +
                     encode(16, gate, dict(retired, writerProcessCreation100ns='11')))
                 with self.assertWarnsRegex(UserWarning, 'Duplicate name'):
                     bundle.writestr('native-lifecycle.log', encode(2, retired))
@@ -9840,6 +10108,32 @@ class PhysicalIdentityLaneTests(unittest.TestCase):
         self.assertNotIn(key, files['native-detail.log'])
         self.assertNotIn(key, files.get('nested/native-lifecycle.log', {}))
 
+    def test_interleaved_gamepad_interfaces_keep_separate_source_generations(self):
+        first = dict(self.state, **{self.marker: 1}, hidPathV1=1, powerGeneration=4,
+                     deviceInstanceId=r'HID\VID_045E&PID_028E&IG_01\9&FIXTURE&0&0000',
+                     baseContainerDeviceInstanceId='shared-fixture-container',
+                     vendorId=0x045E, productId=0x028E, usagePage=1, usage=5)
+        del first['sourcePath']
+        second = dict(first, deviceInstanceId=first['deviceInstanceId'].replace('IG_01', 'IG_02'))
+        rows = [first, second, dict(first, sourceGeneration=8, sourceGenerationNotification='raw-input-device-change'),
+                dict(second, sourceGeneration=8, sourceGenerationNotification='raw-input-device-change'), first]
+        with fixture_directory() as directory:
+            path = Path(directory) / 'identity.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(row) + '\n' for row in rows))
+            report = audit_zip(path, {'baseEvents': [self.event]})
+            restored = [row['physicalIdentityHidPath']['restoredFields']['sourcePath']
+                        for row in iter_ai_records(path) if 'physicalIdentityHidPath' in row]
+        self.assertIn('&ig_01#', restored[0])
+        self.assertEqual(restored[1], restored[0].replace('&ig_01#', '&ig_02#'))
+        self.assertEqual(restored, [restored[0], restored[1], restored[0], restored[1], restored[0]])
+        evidence = report['files'][0]['physicalIdentityGenerationEvidence']
+        self.assertEqual({state: group['exampleLines'] for state, group in evidence['states'].items()}, {
+            'first-reported-identity': [1, 2], 'additional-reported-generation': [3, 4],
+            'same-reported-generation': [5]})
+        self.assertEqual(evidence['reportedNotificationsByState']['additional-reported-generation'],
+                         {'raw-input-device-change': 2})
+
     def test_hid_path_restoration_preserves_lane_and_identity_join(self):
         packed = dict(self.state, **{self.marker: 1}, deviceInstanceId='HID\\VID_ABCD&PID_1234\\4&AB&0',
                       baseContainerDeviceInstanceId='base', vendorId=1, productId=2, usagePage=1, usage=5,
@@ -10835,15 +11129,17 @@ class AuditTests(unittest.TestCase):
     def test_hidhide_raw_bytes_selection_and_hostile_payload_are_bounded(self):
         regular=self.hidhide_failure_row();unknown=self.hidhide_failure_row(stage='exit-query',outputBytes=self.hidhide_byte_sample(observed=False))
         rows=[(n+1,regular) for n in range(50000)];rows[24999]=(25000,unknown)
-        rare = ('post-settlement-deadline', 'post-settlement-request-stale')
+        rare = ('post-settlement-deadline', 'post-settlement-request-stale', 'job-prepare', 'writer-reservation',
+                'pre-create-admission', 'pipe-write-close', 'writer-child-publication', 'pre-resume-admission',
+                'process-resume', 'primary-thread-close')
         for ordinal, stage in enumerate(rare, 25001):
             rows[ordinal-1] = (ordinal, {**regular, 'stage': stage})
         view=hidhide_output_bytes_evidence([('native-lifecycle.log',rows,{})],None)
         ordinals={q['encounterOrdinal'] for q in view['observations']}
         self.assertTrue(set(range(1,9)).issubset(ordinals));self.assertTrue(set(range(49993,50001)).issubset(ordinals));self.assertIn(25000,ordinals)
-        self.assertEqual([q['reported']['stage'] for q in view['observations'] if q['encounterOrdinal'] in (25001,25002)], list(rare))
+        self.assertEqual([q['reported']['stage'] for q in view['observations'] if 25001 <= q['encounterOrdinal'] < 25001 + len(rare)], list(rare))
         self.assertEqual(view['receiptRowsObserved'],50000)
-        self.assertEqual(view['maxListedObservations'],36)
+        self.assertEqual(view['maxListedObservations'],44)
         self.assertLessEqual(len(view['observations']),view['maxListedObservations'])
         self.assertEqual(view['rowsNotListed'],50000-len(view['observations']))
         huge=self.hidhide_failure_row(outputBytes=self.hidhide_byte_sample(data='x'*1000000),output='x'*1000000,operation='x'*1000000)
@@ -14410,6 +14706,29 @@ class AuditTests(unittest.TestCase):
                           for v in report['violations']], [(0,12,list(range(1,9))), (1,1,[1])])
         self.assertEqual([f['fanResumeObserveLaneEvidence']['countsByMarker']['periodic']['bytes']
                           for f in report['files'] if 'fanResumeObserveLaneEvidence' in f], [12*len(line),len(line)-1])
+
+    def test_win5_boot_slot_baseline_is_distinct_from_later_reported_edges(self):
+        # Win5 2026-12-09 boot-no-pad export shape; inert writer and device path.
+        common = dict(event='xinput-slot-devices', pid=37, writerProcessCreation100ns='123',
+                      powerGeneration=9016, pendingDelete=True, physicalStable=True,
+                      virtualEndpointMask=0, hidGamepads=[{'path': 'fixture-hid', 'usage': 5}])
+        rows = [dict(common, connectedMask=1, prevMask=None, admittedMask=1, prevAdmittedMask=0,
+                     addedSlots=[], removedSlots=[], slotGateCauseV1=5),
+                dict(common, connectedMask=0, prevMask=1, admittedMask=0, prevAdmittedMask=1,
+                     addedSlots=[], removedSlots=[0], slotGateCauseV1=6),
+                dict(common, connectedMask=1, prevMask=0, admittedMask=1, prevAdmittedMask=0,
+                     addedSlots=[0], removedSlots=[], slotGateCauseV1=6)]
+        with fixture_directory() as directory:
+            archive_path = Path(directory) / 'win5-boot-slot.zip'
+            with zipfile.ZipFile(archive_path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(row) + '\n' for row in rows))
+            report = audit_zip(archive_path, {'baseEvents': [common['event']]})
+        receipt = report['files'][0]['xinputSlotGateEvidence']
+        lines = lambda groups: {key: group['exampleLines'] for key, group in groups.items()}
+        self.assertEqual(lines(receipt['groups']), {'raw-baseline': [1], 'both-changed': [2, 3]})
+        self.assertEqual(lines(receipt['slotDeltaConsistency']), {
+            'baseline-with-empty-lists': [1], 'lists-match-masks': [2, 3]})
+        self.assertEqual(lines(receipt['reportedGateConsistency']), {'matches-masks': [1, 2, 3]})
 
     def test_xinput_slot_gate_groups_same_row_mask_changes(self):
         from log_lane_audit import xinput_slot_gate_evidence
@@ -26968,6 +27287,44 @@ class AiReaderTests(unittest.TestCase):
                 self.assertEqual(failures[0]['stage'],'nested-volume-validation')
                 self.assertTrue('JSON' in failures[0]['reason'])
 
+    def test_nested_volume_requires_exact_member_lengths(self):
+        name, valid = self.volume()
+        later = 'native-lifecycle.log'
+
+        def open_outer(volume):
+            out = io.BytesIO()
+            with zipfile.ZipFile(out, 'w') as archive:
+                archive.writestr(name, volume)
+                archive.writestr(later, b'{}\n')
+            return zipfile.ZipFile(out)
+
+        with open_outer(valid) as archive:
+            self.assertEqual([row[0] for row in iter_log_members(archive)],
+                             [name, name + '!input-host-cost.log', later])
+        with zipfile.ZipFile(io.BytesIO(valid)) as archive:
+            central = archive.start_dir
+            for entry in archive.infolist():
+                with self.subTest(member=entry.filename):
+                    raw = bytearray(valid)
+                    self.assertEqual(raw[central:central + 4], b'PK\x01\x02')
+                    struct.pack_into('<I', raw, central + 24, entry.file_size + 1)
+                    struct.pack_into('<I', raw, entry.header_offset + 22, entry.file_size + 1)
+                    with zipfile.ZipFile(io.BytesIO(raw)) as volume:
+                        self.assertEqual(volume.read(entry.filename), archive.read(entry))
+                        self.assertEqual(volume.getinfo(entry.filename).file_size, entry.file_size + 1)
+                    failures = []
+                    with open_outer(raw) as outer:
+                        rows = list(iter_log_members(outer, on_member_error=failures.append))
+                    self.assertEqual([row[0] for row in rows], [name, later])
+                    self.assertEqual(rows[0][1], raw)
+                    failure, = failures
+                    self.assertEqual(failure['stage'], 'nested-volume-validation')
+                    self.assertEqual(failure['container'], name)
+                    self.assertTrue(failure['zipIntegrityFailure'])
+                    with open_outer(raw) as outer, self.assertRaises(zipfile.BadZipFile):
+                        list(iter_log_members(outer))
+                central += 46 + len(entry.filename)  # Fixture uses ASCII names with no extras or comments.
+
     def test_summary_replays_bad_second_nested_volume_without_its_payload(self):
         from ai_log_reader import iter_summary_records, verify_compact_summary
 
@@ -27054,6 +27411,42 @@ class AiReaderTests(unittest.TestCase):
                     error['outerDirectoryEntryCount'] = count
                     summary.write_text(''.join(json.dumps(frame) + '\n' for frame in frames), encoding='utf-8')
                     self.assertEqual(verify_compact_summary(archive, summary, allow_incomplete=True)['state'], expected)
+
+    def test_short_preread_cannot_establish_index_or_manifest_trust(self):
+        from ai_log_reader import EXPORT_MANIFEST_NAME, _reader_manifest_export_operation
+        data, _, index = self.metadata_fixture()
+        operation = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10',
+                         ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        manifest = ('processId=37\nexportOperation=' + json.dumps(operation) + '\n').encode()
+        with fixture_directory(prefix='ymcc-short-zip-read-') as root:
+            path = Path(root) / 'fixture.zip'
+            for name, value in ((EXPORT_MANIFEST_NAME, manifest), ('ai-log-index.jsonl', index.encode())):
+                with self.subTest(member=name):
+                    out = io.BytesIO()
+                    with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as archive:
+                        archive.writestr(name, value)
+                        archive.writestr('native-lifecycle.log', data)
+                    raw = bytearray(out.getvalue())
+                    with zipfile.ZipFile(out) as archive:
+                        entry = archive.getinfo(name)
+                        struct.pack_into('<I', raw, archive.start_dir + 24, len(value) + 1)
+                        struct.pack_into('<I', raw, entry.header_offset + 22, len(value) + 1)
+                        if name == EXPORT_MANIFEST_NAME:
+                            self.assertEqual(_reader_manifest_export_operation(archive, None, require_index_entry=False)[0],
+                                             'manifest-operation-selected')
+                    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                        self.assertEqual(archive.read(name), value)
+                        if name == EXPORT_MANIFEST_NAME:
+                            self.assertEqual(_reader_manifest_export_operation(archive, None, require_index_entry=False),
+                                             ('manifest-read-failed', None))
+                            continue
+                    path.write_bytes(raw)
+                    records = list(iter_ai_records(path))
+                    self.assertFalse(records[-1]['indexTrustValid'])
+                    self.assertFalse(records[-1]['coverageComplete'])
+                    self.assertTrue(any(row['record'] == 'coverage_error' and row['stage'] == 'export-index-validation'
+                                        for row in records))
+                    self.assertEqual([row['value'] for row in records if row['record'] == 'json_record'], [json.loads(data)])
 
     def test_index_invalid_frames_preserve_readable_logs_and_raw_metadata(self):
         data,frames,index=self.metadata_fixture()
@@ -29722,6 +30115,47 @@ class PreviousAttemptTerminalTests(unittest.TestCase):
                 self.assertNotIn(key,value['reported']);self.assertIn(key+':invalid-type-range-or-length',value['fieldIssues'])
 
 class ForegroundRefreshProgressTests(unittest.TestCase):
+    def test_win5_disable_timing_keeps_helper_call_and_status_observation_separate(self):
+        from log_lane_audit import native_foreground_helper_record
+
+        status = dict(State='observed', LocateResult=0, SameNode=True, StatusResult=0,
+                      Status=25174026, Problem=0, PostLocateResult=0, PostSameNode=True,
+                      LocateElapsedMs=0, StatusElapsedMs=0, PostLocateElapsedMs=0)
+        facts = dict(Schema=1, Kind='ymcc.gameRefresh.failure', Stage='disable', Result=6,
+                     TimingClock='monotonic', DisableCallEntered=True, DisableResult=23,
+                     EnableCallEntered=False, DisableCallElapsedMs=5330,
+                     DisableFailureObservationElapsedMs=0, DisableFailureStatus=status)
+        row = dict(event='native-foreground-isolation', phase='refresh-failed', helperPending=False,
+                   helperExitCode=6, helperFailure='helper-terminal-nonzero-exit', cycleAccepted=False,
+                   configurationReturned=True, foregroundHelperAcceptedDefaultsV1=1)
+
+        def view(f):
+            return native_foreground_helper_record(dict(row, helperDiagnostic=dict(
+                state='record-accepted', stdoutBytes=938, reportedFacts=f)))
+
+        record = view(facts)
+        projected = record['helperDiagnostic']['reportedFacts']
+        for field in ('TimingClock', 'DisableCallElapsedMs', 'DisableFailureObservationElapsedMs'):
+            self.assertEqual(projected['reported'][field], facts[field])
+        self.assertEqual(projected['disableFailureStatus']['reported'], status)
+        self.assertFalse(record['helperDiagnostic']['reported']['hardwareSuccessProven'])
+        self.assertFalse(record['outerState']['reported']['cycleAccepted'])
+        for duration in (False, -1, 1 << 63, 0.0, '0', None, 0):
+            with self.subTest(duration=duration):
+                p = view(dict(facts, DisableCallElapsedMs=duration,
+                              DisableFailureStatus=dict(status, StatusElapsedMs=duration)))
+                f = p['helperDiagnostic']['reportedFacts']
+                expected = 'null' if duration is None else 'recorded' if type(duration) is int and duration == 0 else 'invalid-type-or-range'
+                self.assertEqual(f['fieldStates']['DisableCallElapsedMs'], expected)
+                self.assertEqual(f['disableFailureStatus']['fieldStates']['StatusElapsedMs'], expected)
+        for bad, expected in ((None, 'null'), ([], 'invalid-type')):
+            v = view(dict(facts, DisableFailureStatus=bad))['helperDiagnostic']['reportedFacts']
+            self.assertEqual(v['disableFailureStatus']['containerState'], expected)
+            self.assertEqual(v['disableFailureStatus']['reported'], {})
+        v = view(dict(Schema=1, Kind='ymcc.gameRefresh.failure'))['helperDiagnostic']['reportedFacts']
+        self.assertNotIn('disableFailureStatus', v)
+        self.assertNotIn('TimingClock', v['fieldStates'])
+
     def test_accepted_helper_defaults_restore_without_needing_a_standalone_row(self):
         from log_lane_audit import (foreground_authority_failure_facts, native_foreground_helper_record,
                                     restore_foreground_helper_accepted_defaults)
@@ -29955,6 +30389,342 @@ class ForegroundRefreshProgressTests(unittest.TestCase):
         result = cross_archive_foreground_return_followup([wait, close, disagree])
         self.assertEqual(result['followupStates'], {'conflicting-close-witnesses': 1})
         self.assertEqual(len(result['examples'][0]['closeWitnesses']), 2)
+
+    def test_configuration_return_repeated_target_distinguishes_attempt_edges(self):
+        from log_lane_audit import foreground_configuration_return_progress
+
+        event, birth = 'native-foreground-isolation', '134401866149618551'
+        returned = dict(event=event, pid=37, writerProcessCreation100ns=birth, powerGeneration=4,
+                        edge=35, sourceRoot='source', configurationReturned=True, phase='config-returned')
+
+        def attempt(serial, launch_edge, finish_edge):
+            name = f'refresh-37-{serial}'
+            writer = dict(attemptId=name, jobName='Local\\YMCC.Native.Refresh.'+name, parentPid=37,
+                          childPid=400+serial, phase='created-in-exact-job', reserved=True, settled=False,
+                          writerFence='inherited-exclusive-owner-file-v1')
+            wait = dict(returned, phase='restore-wait', reason='port-refresh-pending', cycleForRestore=True,
+                        refreshSeriesActive=True, refreshTargetIndex=1, refreshTargetCount=2,
+                        nativeRefreshWriter=writer, refreshAttemptEdge=launch_edge)
+            terminal = dict(wait, phase='refresh-failed', reason='same-helper-terminal-receipt',
+                            helperExitCode=6, helperPending=False, helperFailure='helper-terminal-nonzero-exit',
+                            nativeRefreshWriter=dict(writer, phase='durably-settled', settled=True),
+                            refreshAttemptEdge=finish_edge)
+            return wait, terminal
+
+        def view(*rows):
+            rows = [returned, *rows]
+            raw = b''.join((json.dumps(row)+'\r\n').encode() for row in rows)
+            result = foreground_configuration_return_progress(raw, event, enumerate(rows, 1), ('37', birth))
+            return result['rows'][0]['portRefreshSeriesEvidence']
+
+        a, b = attempt(1, 39, 39), attempt(2, 42, 42)
+        v = view(*a, *b)
+        self.assertEqual(v['state'], 'conflicting-or-repeated-target-evidence')
+        self.assertEqual(v['attemptEdgeEvidence']['matchedTerminalAttemptsByEdge'], {'39': 1, '42': 1})
+        self.assertEqual(v['attemptEdgeEvidence']['sameEdgeRepeatedTargetGroups'], 0)
+        self.assertEqual([x['refreshAttemptEdge'] for x in v['attempts']], [39, 42])
+        self.assertFalse(v['attemptEdgeEvidence']['retryCauseProven'])
+        v = view(*a, *attempt(2, 39, 39))
+        self.assertEqual(v['attemptEdgeEvidence']['sameEdgeRepeatedTargetGroups'], 1)
+        second_target = tuple(dict(row, refreshTargetIndex=2) for row in attempt(2, 39, 39))
+        v = view(*a, *second_target)
+        self.assertEqual(v['attemptEdgeEvidence']['matchedTerminalAttemptsByEdge'], {'39': 2})
+        self.assertEqual(v['attemptEdgeEvidence']['sameEdgeRepeatedTargetGroups'], 0)
+        for end in (42, True, 0, 1 << 64, '39', None):
+            v = view(*attempt(1, 39, end))
+            self.assertEqual(v['attemptEdgeEvidence']['matchedTerminalAttemptsByEdge'], {})
+            self.assertNotIn('refreshAttemptEdge', v['attempts'][0])
+        v = view(a[0], dict(a[0], refreshAttemptEdge=47), a[1])
+        self.assertEqual(v['attemptEdgeEvidence']['matchedTerminalAttemptsByEdge'], {})
+        self.assertEqual(v['attemptEdgeEvidence']['attemptsWithUnverifiedEdge'], 1)
+        v = view(a[0], a[1], dict(a[1]))
+        self.assertEqual(v['attemptEdgeEvidence']['matchedTerminalAttemptsByEdge'], {})
+        historical = [dict((key,value) for key,value in row.items() if key!='refreshAttemptEdge') for row in a]
+        self.assertNotIn('attemptEdgeEvidence', view(*historical))
+
+    def test_configuration_return_overlay_marker_requires_exact_attempt_edge(self):
+        from log_lane_audit import foreground_configuration_return_progress
+
+        event, birth = 'native-foreground-isolation', '134401866149618551'
+        writer = dict(attemptId='refresh-37-1', jobName='Local\\YMCC.Native.Refresh.refresh-37-1',
+                      parentPid=37, childPid=38, phase='created-in-exact-job', reserved=True,
+                      settled=False, writerFence='inherited-exclusive-owner-file-v1')
+        returned = dict(event=event, pid=37, writerProcessCreation100ns=birth, powerGeneration=4, edge=35,
+                        sourceRoot='source', configurationReturned=True, phase='config-returned')
+        wait = dict(returned, phase='restore-wait', reason='port-refresh-pending', cycleForRestore=True,
+                    refreshSeriesActive=True, refreshTargetIndex=1, refreshTargetCount=2, nativeRefreshWriter=writer,
+                    refreshAttemptEdge=39)
+        end = dict(wait, phase='refresh-failed', reason='same-helper-terminal-receipt', helperExitCode=6,
+                   helperPending=False, helperFailure='helper-terminal-nonzero-exit',
+                   nativeRefreshWriter=dict(writer, phase='durably-settled', settled=True))
+        mark = dict(event='native-foreground-admission', phase='overlay-edge', schema=1, pid=37,
+                    writerProcessCreation100ns=birth, powerGeneration=4, isolationPower=4, edge=39,
+                    summonGeneration=8, uiOutputOwnedAtEdge=True,
+                    scope='requested-edge-not-worker-delivery-or-game-input-proof')
+
+        def view(*rows):
+            raw = b''.join((json.dumps(row)+'\n').encode() for row in rows)
+            foreground = [(i,r) for i,r in enumerate(rows,1) if r['event']==event]
+            admission = [(i,r) for i,r in enumerate(rows,1) if r['event']!=event]
+            v = foreground_configuration_return_progress(raw,event,foreground,('37',birth),admission_rows=admission)
+            item, = v['rows'][0]['portRefreshSeriesEvidence']['attempts']
+            return item['overlayEdgeContext']
+
+        v = view(returned,mark,wait,end)
+        self.assertEqual(v['state'], 'prior-exact-overlay-edge')
+        self.assertEqual((v['marker']['line'],v['summonGeneration']), (2,8))
+        self.assertFalse(v['retryCauseProven'])
+        self.assertEqual(view(mark,returned,wait,end)['state'], 'prior-exact-overlay-edge')
+        self.assertEqual(view(returned,wait,mark,end)['state'], 'matching-marker-after-wait')
+        self.assertEqual(view(returned,mark,dict(mark,summonGeneration=9),wait,end)['state'], 'ambiguous-markers')
+        for wrong in (dict(edge=35),dict(edge=40),dict(isolationPower=5,powerGeneration=5),
+                      dict(powerGeneration=5),dict(writerProcessCreation100ns='134401866149618552'),
+                      dict(pid=38),dict(schema=True),dict(phase='worker-decision'),dict(summonGeneration=0)):
+            v = view(returned,dict(mark,**wrong),wait,end)
+            self.assertEqual(v['state'], 'no-exact-overlay-marker-in-member')
+            self.assertNotIn('marker',v)
+
+    def test_isolation_to_return_handoff_requires_three_ordered_exact_rows(self):
+        from log_lane_audit import foreground_configuration_return_progress
+        event,birth='native-foreground-isolation','134401866149618551'
+        writer=dict(attemptId='refresh-37-1',jobName='Local\\YMCC.Native.Refresh.refresh-37-1',
+                    parentPid=37,childPid=38,phase='created-in-exact-job',reserved=True,
+                    settled=False,writerFence='inherited-exclusive-owner-file-v1')
+        returned=dict(event=event,pid=37,writerProcessCreation100ns=birth,powerGeneration=4,edge=35,
+                      sourceRoot='source',configurationReturned=True,phase='config-returned',cycleForRestore=False,
+                      nativeRefreshWriter=writer,helperPending=True,helperExitCode=259,refreshAttemptEdge=35)
+        end=dict(returned,phase='refresh-failed',reason='same-helper-terminal-receipt',helperExitCode=6,
+                 helperPending=False,helperFailure='helper-terminal-nonzero-exit',
+                 nativeRefreshWriter=dict(writer,phase='durably-settled',settled=True),
+                 helperExitQuery=dict(schema=1,api='GetExitCodeProcess',attempted=True,succeeded=True,errorDomain=None,error=None))
+        next_writer=dict(writer,attemptId='refresh-37-2',jobName='Local\\YMCC.Native.Refresh.refresh-37-2',childPid=39)
+        wait=dict(returned,phase='restore-wait',reason='port-refresh-pending',cycleForRestore=True,
+                  nativeRefreshWriter=next_writer,refreshAttemptEdge=39,refreshSeriesActive=True,
+                  refreshTargetIndex=1,refreshTargetCount=2)
+        retry=dict(wait,refreshAttemptEdge=42,nativeRefreshWriter=dict(next_writer,attemptId='refresh-37-3',
+                   jobName='Local\\YMCC.Native.Refresh.refresh-37-3',childPid=40))
+        def view(*rows):
+            raw=[(json.dumps(row)+'\n').encode() for row in rows]
+            result=foreground_configuration_return_progress(b''.join(raw),event,enumerate(rows,1),('37',birth))
+            row=next(r for r in result['rows'] if r['edge']==35)
+            return row.get('isolationToReturnHandoffV1'),raw
+        item,raw=view(returned,end,wait,retry)
+        self.assertIsNotNone(item)
+        self.assertEqual(item['state'],'reported-isolation-terminal-before-distinct-return-wait')
+        self.assertFalse(item['physicalReturnProven'] or item['causationProven'])
+        for key,line in [('configurationReturnedWhileIsolationPending',1),('isolationTerminal',2),('firstReturnWait',3)]:
+            self.assertEqual(item[key]['line'],line)
+            self.assertEqual(item[key]['rawLineSha256'],hashlib.sha256(raw[line-1]).hexdigest())
+        self.assertEqual(item['isolationRefreshAttemptEdge'],35)
+        self.assertEqual(item['returnRefreshAttemptEdge'],39)
+        self.assertEqual(item['isolationExitCode'],6)
+        idle=dict(schema=1,api='GetExitCodeProcess',attempted=False,succeeded=None,errorDomain=None,error=None)
+        self.assertIsNotNone(view(dict(returned,helperExitQueryIdleV1=1),end,dict(wait,helperExitQuery=idle))[0])
+        for invalid in (dict(cycleForRestore=False),dict(cycleForRestore=None),dict(configurationReturned=False),
+                        dict(helperExitQuery=end['helperExitQuery']),dict(helperExitQuery=None),
+                        dict(helperExitQueryIdleV1=True),dict(helperExitQueryIdleV1=1,helperExitQuery=idle),
+                        dict(cycleAccepted=True),dict(helperFailure='helper-terminal-nonzero-exit')):
+            with self.subTest(first_wait=invalid):
+                self.assertIsNone(view(returned,end,dict(wait,**invalid),retry)[0])
+        self.assertIsNone(view(dict(returned,helperExitQuery=end['helperExitQuery']),end,wait)[0])
+        for foreign in (dict(powerGeneration=5),dict(sourceRoot='other'),dict(writerProcessCreation100ns='134401866149618552')):
+            self.assertIsNotNone(view(returned,end,dict(wait,cycleForRestore=False,**foreign),wait)[0])
+        # A same-attempt terminal that contradicts configuration return is
+        # still a retained terminal claim; it must not disappear before matching.
+        for config in (False, None, 1):
+            bad=dict(end,configurationReturned=config)
+            for terminals in ((bad,end),(end,bad)):
+                with self.subTest(duplicate_configuration=tuple(row['configurationReturned'] for row in terminals)):
+                    self.assertIsNone(view(returned,*terminals,wait)[0])
+            self.assertIsNone(view(returned,bad,wait)[0])
+        missing={k:v for k,v in end.items() if k!='configurationReturned'}
+        with self.subTest(duplicate_configuration='absent'):
+            self.assertIsNone(view(returned,end,wait,missing)[0])
+        for foreign in (dict(powerGeneration=5),dict(edge=36),dict(sourceRoot='other'),
+                        dict(writerProcessCreation100ns='134401866149618552'),
+                        dict(nativeRefreshWriter=dict(end['nativeRefreshWriter'],attemptId='refresh-37-9'))):
+            self.assertIsNotNone(view(returned,end,dict(end,configurationReturned=False,**foreign),wait)[0])
+        malformed=dict(wait,helperPending=False)
+        for rows in ((returned,wait,end), (returned,end,end,wait), (returned,returned,end,wait),
+                     (dict(returned,cycleForRestore=True),end,wait), (returned,end,dict(wait,nativeRefreshWriter=writer)),
+                     (returned,dict(end,refreshAttemptEdge=36),wait), (returned,end,dict(wait,refreshAttemptEdge=35)),
+                     (returned,dict(end,helperExitQuery=None),wait), (returned,dict(end,writerProcessCreation100ns='134401866149618552'),wait),
+                     (returned,end,malformed,retry), (returned,end,dict(wait,refreshTargetIndex=2),retry),
+                     (returned,malformed,end,wait), (returned,end,dict(wait,helperExitCode=259.0),retry)):
+            with self.subTest(rows=rows):self.assertIsNone(view(*rows)[0])
+
+    def test_return_cache_only_compares_exact_terminal_and_wait_observations(self):
+        from log_lane_audit import foreground_configuration_return_progress
+        event, birth='native-foreground-isolation', '134401866149618551'
+        writer=dict(attemptId='refresh-37-1', jobName='Local\\YMCC.Native.Refresh.refresh-37-1',
+                    parentPid=37, childPid=38, phase='created-in-exact-job', reserved=True,
+                    settled=False, writerFence='inherited-exclusive-owner-file-v1')
+        returned=dict(event=event, pid=37, writerProcessCreation100ns=birth, powerGeneration=4, edge=35,
+                      sourceRoot='source', configurationReturned=True, phase='config-returned')
+        wait=dict(returned,phase='restore-wait',reason='port-refresh-pending',cycleForRestore=True,
+                  refreshSeriesActive=True,refreshTargetIndex=1,refreshTargetCount=2, nativeRefreshWriter=writer,
+                  refreshAttemptEdge=39)
+        end=dict(wait,phase='refresh-failed',reason='same-helper-terminal-receipt',helperExitCode=6,
+                 helperPending=False, helperFailure='helper-terminal-nonzero-exit',
+                 nativeRefreshWriter=dict(writer,phase='durably-settled',settled=True))
+        sample=dict(captured=True,inputSource='xinput',connectedMask=1,primarySlot=0,sampleSequence=1,
+                    powerGeneration=4,topologyGeneration=7,identityGeneration=2,currentIdentityGeneration=2,
+                    captureBeginTick=100,readStartedTick=100,clockCopiesV1=15,cacheReadDefaultsV1=1)
+        later=dict(sample,sampleSequence=2,captureBeginTick=200,readStartedTick=200)
+        def view(*rows):
+            raw=b''.join((json.dumps(row)+'\n').encode() for row in rows)
+            result=foreground_configuration_return_progress(raw,event,enumerate(rows,1),('37',birth))
+            return result['rows'][0]['portRefreshSeriesEvidence']['attempts'][0]
+        def pair(first,second):return view(returned,dict(wait,inputBoundary=first),dict(end,inputBoundary=second))['canonicalCacheComparison']
+        out=pair(sample,later)
+        self.assertEqual(out['state'],'later-cache-read-at-terminal-receipt')
+        self.assertEqual(out['terminal']['readCompletedTick'],200)
+        self.assertTrue(out['terminal']['readWindowCurrent'])
+        self.assertFalse(out['afterHelperExitProven'])
+        self.assertFalse(out['physicalIdentityOrGameConsumptionProven'])
+        self.assertEqual(pair(sample,sample)['state'],'same-cache-sample')
+
+        query=dict(schema=1,api='GetExitCodeProcess',attempted=True,succeeded=True,errorDomain=None,error=None)
+        def terminal_clock(tick, cache=later, **fields):
+            terminal=dict(end,inputBoundary=cache,helperTerminalObservedTick=tick,helperExitQuery=query)|fields
+            return view(returned,dict(wait,inputBoundary=sample),terminal)['terminalObservationClockV1']
+        good=dict(end,inputBoundary=later,helperTerminalObservedTick=199,helperExitQuery=query)
+        for invalid in (dict(configurationReturned=False),dict(cycleForRestore=False),dict(phase='restored'),
+                        dict(helperPending=True),dict(helperExitQuery=None)):
+            bad=dict(good,**invalid)
+            for terminals in ((bad,good),(good,bad)):
+                with self.subTest(conflicting_terminal=invalid,first_is_valid=terminals[0] is good):
+                    joined=view(returned,dict(wait,inputBoundary=sample),*terminals)
+                    self.assertEqual(joined['outcome'],'ambiguous')
+                    self.assertIsNone(joined['terminal'])
+                    for absent in ('refreshAttemptEdge','terminalObservationClockV1','canonicalCacheComparison'):
+                        self.assertNotIn(absent,joined)
+        for foreign in (dict(edge=36),dict(sourceRoot='other'),dict(powerGeneration=5),
+                        dict(writerProcessCreation100ns='134401866149618552'),dict(refreshTargetIndex=2),
+                        dict(nativeRefreshWriter=dict(good['nativeRefreshWriter'],childPid=71))):
+            with self.subTest(foreign_terminal=foreign):
+                bad=dict(good,configurationReturned=False,**foreign)
+                joined=view(returned,dict(wait,inputBoundary=sample),bad,good)
+                self.assertEqual((joined['outcome'],joined['refreshAttemptEdge']),('reported-nonzero-exit',39))
+        pending=dict(wait,inputBoundary=sample,helperPending=True,helperExitCode=259)
+        for invalid in (dict(helperPending=False),dict(helperExitCode=6),dict(helperExitCode=259.0),
+                        dict(helperExitQuery=query),dict(helperExitQueryIdleV1=True),dict(cycleAccepted=True),
+                        dict(helperFailure='helper-terminal-nonzero-exit')):
+            bad=dict(pending,**invalid)
+            for waits,lineno in (((bad,),2),((bad,pending),2),((pending,bad),3)):
+                with self.subTest(conflicting_wait=invalid,line=lineno,rows=len(waits)):
+                    joined=view(returned,*waits,good)
+                    self.assertEqual(joined['outcome'],'reported-nonzero-exit')
+                    reference=joined['conflictingWaitStatusV1']
+                    self.assertEqual(reference['line'],lineno)
+                    self.assertEqual(reference['rawLineSha256'],hashlib.sha256((json.dumps(bad)+'\n').encode()).hexdigest())
+                    for absent in ('refreshAttemptEdge','terminalObservationClockV1','canonicalCacheComparison'):
+                        self.assertNotIn(absent,joined)
+        for valid in (pending,dict(pending,helperExitQueryIdleV1=1),wait):
+            self.assertEqual(view(returned,valid,good)['refreshAttemptEdge'],39)
+        positive=terminal_clock(199)
+        self.assertEqual(positive['state'],'cache-read-started-after-native-terminal-observation')
+        self.assertEqual(positive['observedTick'],199)
+        self.assertFalse(positive['exactProcessExitTimeProven'])
+        self.assertFalse(positive['gameConsumptionProven'])
+        self.assertEqual(terminal_clock(200)['state'],'cache-window-overlaps-or-touches-observation')
+        spanning=dict(later,readStartedTick=198,readCompletedTick=200,clockCopiesV1=13)
+        self.assertEqual(terminal_clock(199,spanning)['state'],'cache-window-overlaps-or-touches-observation')
+        older=dict(later,readStartedTick=198,captureBeginTick=198)
+        del older['cacheReadDefaultsV1']
+        older.update(captureEndTick=200,clockCopiesV1=14,readAgeMs=2,live=True,readContextStable=True,readWindowCurrent=True)
+        self.assertEqual(terminal_clock(197,older)['state'],'cache-read-started-after-native-terminal-observation')
+        self.assertEqual(terminal_clock(199,older)['state'],'observation-after-capture-start')
+        older.update(captureBeginTick=200)
+        self.assertEqual(terminal_clock(199,older)['state'],'cache-read-finished-before-native-terminal-observation')
+        self.assertEqual(terminal_clock(True)['state'],'invalid-terminal-observation-tick')
+        self.assertEqual(terminal_clock(199,helperExitCode=1,helperExitQuery=dict(query,succeeded=False,errorDomain='win32-last-error',error=5))['state'],'terminal-query-not-qualified')
+        self.assertEqual(terminal_clock(199,{'captured':False})['state'],'cache-window-not-qualified')
+        for boundary in (dict(captured=True,captureBeginTick=198,captureEndTick=200,live=False),
+                         dict(captured=True,captureBeginTick=198,clockCopiesV1=1,live=False)):
+            with self.subTest(terminal_capture=boundary):
+                self.assertEqual(terminal_clock(199,boundary)['state'],'observation-after-capture-start')
+                self.assertEqual(terminal_clock(198,boundary)['state'],'cache-window-not-qualified')
+                self.assertEqual(pair(sample,boundary)['state'],'cache-observations-unqualified')
+        for boundary in (dict(captured=False,captureBeginTick=198,captureEndTick=200),
+                         dict(captured=True,captureBeginTick=198,captureEndTick=200,clockCopiesV1=1),
+                         dict(captured=True,captureBeginTick=198,captureEndTick=197),
+                         dict(captured=True,captureBeginTick=True,captureEndTick=200)):
+            with self.subTest(invalid_terminal_capture=boundary):
+                self.assertEqual(terminal_clock(199,boundary)['state'],'cache-window-not-qualified')
+        self.assertNotIn('terminalObservationClockV1',view(returned,dict(wait,inputBoundary=sample),dict(end,inputBoundary=later)))
+        marked=dict(end,inputBoundary=later,helperTerminalObservedTick=199,helperExitQuery=query)
+        self.assertNotIn('terminalObservationClockV1',view(returned,dict(wait,inputBoundary=sample),marked,marked))
+        for wrong_edge in (None,42,True,0,1 << 64):
+            with self.subTest(terminal_edge=wrong_edge):
+                item=view(returned,dict(wait,inputBoundary=sample),dict(marked,refreshAttemptEdge=wrong_edge))
+                self.assertNotIn('terminalObservationClockV1',item)
+                self.assertIsNotNone(item['terminal'])  # Keep the raw helper witness.
+        for rows in (({k:v for k,v in wait.items() if k!='refreshAttemptEdge'},marked),
+                     (wait,{k:v for k,v in marked.items() if k!='refreshAttemptEdge'}),
+                     (wait,dict(wait,refreshAttemptEdge=47),marked)):
+            with self.subTest(edges=[r.get('refreshAttemptEdge') for r in rows]):
+                self.assertNotIn('terminalObservationClockV1',view(returned,*rows))
+        wait_late=dict(sample,captureBeginTick=200,readStartedTick=200)
+        late=view(returned,dict(wait,inputBoundary=wait_late),marked)['terminalObservationClockV1']
+        self.assertEqual(late['state'],'observation-before-wait-capture-end')
+        self.assertNotIn('observedTick',late)
+        clock_only=dict(captured=True,captureBeginTick=200,clockCopiesV1=1,live=False)
+        for boundary in (clock_only,dict(captured=True,captureBeginTick=198,captureEndTick=200,live=False)):
+            item=view(returned,dict(wait,inputBoundary=boundary),marked)
+            self.assertEqual(item['canonicalCacheComparison']['state'],'cache-observations-unqualified')
+            clock=item['terminalObservationClockV1']
+            self.assertEqual(clock['state'],'observation-before-wait-capture-end')
+            self.assertEqual(clock['conflictingWaitCapture']['line'],2)
+        for boundary in (dict(clock_only,captured=False),dict(clock_only,captureEndTick=200),
+                         dict(clock_only,captureBeginTick=True),dict(captured=True,captureBeginTick=201,captureEndTick=200)):
+            item=view(returned,dict(wait,inputBoundary=boundary),marked)
+            self.assertEqual(item['terminalObservationClockV1']['state'],
+                             'cache-read-started-after-native-terminal-observation')
+        repeated=view(returned,dict(wait,inputBoundary=sample),dict(wait,inputBoundary=wait_late),marked)
+        self.assertEqual(repeated['terminalObservationClockV1']['state'],'observation-before-wait-capture-end')
+        self.assertEqual(repeated['wait']['line'],2)  # Retain the original wait witness.
+        live=dict(wait,reason='same-cycle-helper-still-live',helperPending=True,helperExitCode=259,inputBoundary=wait_late)
+        item=view(returned,dict(wait,inputBoundary=sample),live,marked)
+        observation=item['terminalObservationClockV1']
+        self.assertEqual(observation['state'],'observation-before-wait-capture-end')
+        self.assertEqual(observation['conflictingWaitCapture']['line'],3)
+        self.assertEqual(observation['conflictingWaitCapture']['rawLineSha256'],
+                         hashlib.sha256((json.dumps(live)+'\n').encode()).hexdigest())
+        self.assertEqual(item['wait']['line'],2)
+        item=view(returned,dict(wait,inputBoundary=sample),dict(live,inputBoundary=clock_only),marked)
+        self.assertEqual(item['terminalObservationClockV1']['conflictingWaitCapture']['line'],3)
+        self.assertEqual(item['canonicalCacheComparison']['state'],'later-cache-read-at-terminal-receipt')
+        for invalid in (dict(helperPending=False), dict(helperExitCode=6), dict(helperExitQuery=query)):
+            with self.subTest(conflicting_live_wait=invalid):
+                bad=dict(live,**invalid)
+                item=view(returned,dict(wait,inputBoundary=sample),bad,marked)
+                self.assertEqual(item['outcome'],'reported-nonzero-exit')
+                self.assertEqual(item['wait']['line'],2)
+                ref=item['conflictingWaitStatusV1']
+                self.assertEqual(ref['line'],3)
+                self.assertEqual(ref['rawLineSha256'],hashlib.sha256((json.dumps(bad)+'\n').encode()).hexdigest())
+                self.assertFalse({'refreshAttemptEdge','terminalObservationClockV1','canonicalCacheComparison'} & item.keys())
+        for unbound in (dict(live,refreshAttemptEdge=47),
+                        dict(live,refreshAttemptEdge=47,helperPending=False),
+                        dict(live,nativeRefreshWriter=dict(writer,childPid=40)),
+                        dict(live,writerProcessCreation100ns='134401866149618552')):
+            item=view(returned,dict(wait,inputBoundary=sample),unbound,marked)
+            self.assertEqual(item['terminalObservationClockV1']['state'],
+                             'cache-read-started-after-native-terminal-observation')
+        self.assertEqual(view(returned,dict(wait,inputBoundary=sample),marked,live)['terminalObservationClockV1']['state'],
+                         'cache-read-started-after-native-terminal-observation')
+        wait_tied=dict(sample,captureBeginTick=199,readStartedTick=199)
+        self.assertEqual(view(returned,dict(wait,inputBoundary=wait_tied),marked)['terminalObservationClockV1']['state'],
+                         'cache-read-started-after-native-terminal-observation')
+        self.assertEqual(pair(sample,dict(later,topologyGeneration=8))['state'],'cache-context-changed')
+        self.assertEqual(pair(sample,dict(later,readStartedTick=99,captureBeginTick=99))['state'],'cache-order-unverified')
+        for changed in (dict(later,readCompletedTick=200),dict(later,identityGeneration=True),
+                        dict(later,cacheReadDefaultsV1=True),dict(later,powerGeneration=5),dict(later,connectedMask=2)):
+            with self.subTest(changed=changed):self.assertEqual(pair(sample,changed)['state'],'cache-observations-unqualified')
+        self.assertNotIn('canonicalCacheComparison',view(returned,dict(wait,inputBoundary=sample)))
+        self.assertNotIn('canonicalCacheComparison',view(returned,dict(wait,inputBoundary=sample),
+            dict(end,inputBoundary=later),dict(end,inputBoundary=later)))
 
     def test_configuration_return_separates_last_wait_helper_and_old_root_close(self):
         from log_lane_audit import foreground_configuration_return_progress
@@ -37832,6 +38602,47 @@ class MonitorTemperatureExportTests(unittest.TestCase):
                     self.assertFalse(report['violations'])
 
 
+class MonitorGamepadStatusExportTests(unittest.TestCase):
+    def test_zip_projects_only_saved_gamepad_status_preferences(self):
+        name = 'monitor-export-state.json'
+        key = 'monitorGamepadStatusPreferences'
+        base = dict(schemaVersion=2, settingsStatus='parsed', savedMonitorPreferencesPresent=True,
+                    evidenceScope='bounded-export-metadata-only-raw-snapshots-in-detailed-log')
+        prefs = dict(gamepadStatusEnabled=False, gamepadStatusAppearance='follow', gamepadStatusScale=160.0,
+                     gamepadStatusPosition=dict(x=0, y=1, revision=123, extra='private'),
+                     ymcc=dict(dragLocked=False), liveVisible=True)
+        expected = dict(gamepadStatusEnabled=False, gamepadStatusAppearance='follow', gamepadStatusScale=160,
+                        gamepadStatusPosition=dict(x=0, y=1, revision=123), dragLocked=False)
+        malformed = dict(gamepadStatusEnabled=1, gamepadStatusAppearance='private', gamepadStatusScale=100.5,
+                         gamepadStatusPosition=dict(x=True, y=0, revision=123), ymcc=dict(dragLocked=True))
+        cases = (
+            (base, prefs, False, expected),
+            (base, malformed, False, None),
+            (base, dict(malformed, gamepadStatusEnabled=True), False,
+             dict(gamepadStatusEnabled=True, dragLocked=True)),
+            (base, dict(gamepadStatusPosition=dict(x=0.1, y=0.2, revision=2**53)), False, None),
+            (base, dict(ymcc=dict(dragLocked=True)), False, None),
+            (dict(base, savedMonitorPreferencesPresent=False), prefs, False, None),
+            (dict(base, settingsStatus='invalid'), prefs, False, None),
+            (base, prefs, True, None),
+        )
+        with fixture_directory() as directory:
+            for i, (header, fields, duplicate, wanted) in enumerate(cases):
+                with self.subTest(case=i):
+                    path = Path(directory) / f'{i}.zip'
+                    payload = json.dumps(dict(header, savedMonitorPreferences=fields))
+                    with zipfile.ZipFile(path, 'w') as archive:
+                        archive.writestr(name, payload)
+                        if duplicate:
+                            with self.assertWarns(UserWarning):
+                                archive.writestr(name, payload)
+                    view = audit_zip(path, {'baseEvents': []})['commonEvidence'].get(key)
+                    if wanted is None:
+                        self.assertIsNone(view)
+                    else:
+                        self.assertEqual(view, dict(wanted, scope='saved preferences only; no live overlay proof'))
+
+
 class TdpDetailPrefixTests(unittest.TestCase):
     def test_complete_counts_exclude_every_kind_of_unterminated_tail(self):
         from log_lane_audit import load_rows
@@ -38076,6 +38887,303 @@ class CrossArchiveRendererReplyTests(unittest.TestCase):
                          {'conflicting-renderer-replies': 1})
         self.assertEqual(ordinary_export_renderer_reply_cohort([view, view])['coverage'],
                          {'multiple-selected-receipts': 1})
+
+
+class Win5ReturnSlotContextTests(unittest.TestCase):
+    pid=37
+    birth='134401866149618551'
+
+    def guide(self, tick, seq, **changed):
+        return dict(event='win5-menu-guide-read',schema=1,pid=self.pid,writerProcessCreation100ns=self.birth,
+                    readStartedTick=tick,observedTick=tick,readEpochsStable=True,readPower=7,readTopology=8,
+                    readIdentity=9,effectiveInputSource='xinput',configuredPersona='disabled',xinputSelectedSlot=0,
+                    sequence=seq,selectedPhysicalCache={'root':'ROOT','xusbPath':'XUSB-PATH'},
+                    slots=[dict(slot=0,admitted=True,classifiedVirtual=False,identityUnknown=False,
+                                canonicalRc=0,canonicalPacket=400,slotEpisode=61,slotIdentityResolvedEpoch=9,
+                                slotPhysicalPath='xusb-path'),*({'slot':i} for i in range(1,4))]) | changed
+
+    def report(self, *members):
+        from log_lane_audit import win5_return_slot_context
+        sample=dict(state='reported-current-xinput-cache', primarySlot=0,powerGeneration=7,
+                    topologyGeneration=8,identityGeneration=9,captureBeginTick=10000,captureEndTick=10001,
+                    sampleSequence=205624,readStartedTick=9997,readCompletedTick=9999)
+        attempt=dict(outcome='reported-nonzero-exit',refreshAttemptEdge=47,terminal={'line':1159},
+                     canonicalCacheComparison={'terminal':sample})
+        progress=dict(reportedExportWriter=dict(writerPid=self.pid,writerProcessCreation100ns=self.birth),
+                      rows=[dict(sourceRoot='root',portRefreshSeriesEvidence={'attempts':[attempt]})])
+        return win5_return_slot_context([{'file':'native-lifecycle.log','archiveEntryOccurrence':0,
+            'nativeForegroundConfigurationReturnProgress':{'native-foreground-isolation':progress}}],members)
+
+    def view(self,*rows):
+        return self.report(('native-detail.log.1',enumerate(rows,1),{'archiveEntryOccurrence':3}))['observations'][0]
+
+    def test_distinct_guide_reads_bracket_without_proving_exact_frame_or_game(self):
+        first=self.guide(9990,1);last=self.guide(10020,2)
+        change=dict(last['slots'][0],canonicalPacket=401)
+        last['slots'][0]=change
+        out=self.view(last,first)
+        self.assertEqual(out['state'],'same-episode-bracket')
+        self.assertEqual((out['before']['line'],out['after']['line']), (2,1))
+        self.assertEqual(out['after']['archiveEntryOccurrence'],3)
+        self.assertTrue(out['canonicalPacketChanged'])
+        report=self.report(('native-detail.log',enumerate((first,last),1),{}))
+        self.assertFalse(report['terminalFrameIdentityProven'])
+        self.assertFalse(report['gameConsumptionProven'])
+        self.assertFalse(report['continuousPresenceProven'])
+        self.assertNotIn('xusb-path',json.dumps(report))
+
+    def test_same_attempt_requires_explicit_read_id_in_addition_to_clock_and_path(self):
+        guide=self.guide(9997,31,observedTick=9998)
+        self.assertEqual(self.view(guide)['sameReadAttempt']['state'],'not-observed')
+        for wrong in (True, '205624', 205625):
+            self.assertEqual(self.view(dict(guide,canonicalReadAttemptSequence=wrong))['sameReadAttempt']['state'],
+                             'not-observed')
+        exact=dict(guide,canonicalReadAttemptSequence=205624)
+        result=self.view(exact,dict(exact,pid=38),dict(exact,writerProcessCreation100ns='99'))
+        self.assertEqual(result['sameReadAttempt']['state'],'same-read-attempt-cached-root-match')
+        self.assertEqual(result['sameReadAttempt']['sampleSequence'],205624)
+        report=self.report(('native-detail.log',enumerate((exact,),1),{}))
+        self.assertFalse(report['terminalFrameIdentityProven'])
+        self.assertFalse(report['gameConsumptionProven'])
+
+    def test_reported_read_window_conflict_is_not_a_return_witness(self):
+        exact=self.guide(9997,31,observedTick=9998,canonicalReadAttemptSequence=205624)
+        early=self.guide(9990,29,observedTick=9996)
+        after=self.guide(10020,32)
+        for good in ({'readWindowDerivedV1':1}, {'readWindowMs':1,'embeddedMenuVerified':False}):
+            self.assertEqual(self.view(dict(exact,**good))['sameReadAttempt']['state'],
+                             'same-read-attempt-cached-root-match')
+        for bad in ({'readWindowDerivedV1':True}, {'readWindowDerivedV1':1,'readWindowMs':1},
+                    {'readWindowMs':42,'embeddedMenuVerified':False}, {'embeddedMenuVerified':False}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.view(dict(exact,**bad))['sameReadAttempt']['state'], 'read-window-encoding-mismatch')
+                view=self.view(self.guide(9980,28),dict(early,**bad),after)
+                self.assertEqual(view['state'],'bracket-unverified')
+                self.assertEqual((view['before']['line'],view['before']['state']), (2,'read-window-encoding-mismatch'))
+
+    def test_repeated_explicit_neighbor_attempt_is_not_an_independent_bracket(self):
+        before=self.guide(9990,30,canonicalReadAttemptSequence=205623)
+        after=self.guide(10020,32,canonicalReadAttemptSequence=205623)
+        view=self.view(before,after)
+        self.assertEqual(view['state'],'bracket-unverified')
+        self.assertEqual(view['bracketConflict'],'same-explicit-neighbor-read-attempt')
+        self.assertIsNone(view['canonicalPacketChanged'])
+        self.assertEqual(self.view(before,dict(after,canonicalReadAttemptSequence=205625))['state'],
+                         'same-episode-bracket')
+
+    def test_inverted_explicit_neighbor_order_is_not_an_independent_bracket(self):
+        older=self.guide(9980,29,canonicalReadAttemptSequence=205622)
+        before=self.guide(9990,30,canonicalReadAttemptSequence=205623)
+        after=self.guide(10020,32,canonicalReadAttemptSequence=205625)
+        newer=self.guide(10030,33,canonicalReadAttemptSequence=205626)
+        legacy_before=self.guide(9990,30)
+        legacy_after=self.guide(10020,32)
+        for left,right in ((dict(before,canonicalReadAttemptSequence=205626),after),
+                           (before,dict(after,canonicalReadAttemptSequence=205622)),
+                           (dict(before,canonicalReadAttemptSequence=205626),legacy_after),
+                           (legacy_before,dict(after,canonicalReadAttemptSequence=205622))):
+            with self.subTest(left=left.get('canonicalReadAttemptSequence'),right=right.get('canonicalReadAttemptSequence')):
+                view=self.view(older,left,right,newer)
+                self.assertEqual(view['state'],'bracket-unverified')
+                self.assertEqual(view['bracketConflict'],'inverted-explicit-neighbor-read-attempt')
+                self.assertEqual((view['before']['line'],view['after']['line']), (2,3))
+                self.assertIsNone(view['canonicalPacketChanged'])
+        for left,right in ((legacy_before,after),(before,legacy_after)):
+            self.assertEqual(self.view(left,right)['state'],'same-episode-bracket')
+
+    def test_invalid_explicit_neighbor_id_does_not_become_legacy_or_skip_nearest(self):
+        older=self.guide(9980,29)
+        before=self.guide(9990,30)
+        after=self.guide(10020,32)
+        newer=self.guide(10030,33)
+        for bad in (None,True,'205623',0,-1,1<<64):
+            for side in ('before','after'):
+                with self.subTest(bad=bad,side=side):
+                    left=dict(before,canonicalReadAttemptSequence=bad) if side=='before' else before
+                    right=dict(after,canonicalReadAttemptSequence=bad) if side=='after' else after
+                    view=self.view(older,left,right,newer)
+                    self.assertEqual(view['state'],'bracket-unverified')
+                    self.assertEqual(view[side]['state'],'invalid-explicit-read-attempt')
+                    self.assertEqual((view['before']['line'],view['after']['line']), (2,3))
+                    self.assertIsNone(view['canonicalPacketChanged'])
+
+    def test_same_attempt_conflicts_do_not_fall_back_or_choose_a_duplicate(self):
+        exact=self.guide(9997,31,observedTick=9998,canonicalReadAttemptSequence=205624)
+        for bad in (dict(readStartedTick=9996),dict(observedTick=10000),dict(observedTick=True)):
+            self.assertEqual(self.view(dict(exact,**bad))['sameReadAttempt']['state'],'read-window-mismatch')
+        self.assertEqual(self.view(dict(exact,readTopology=99))['sameReadAttempt']['state'],
+                         'scope-or-encoding-mismatch')
+        self.assertEqual(self.view(exact,dict(exact,observedTick=False))['sameReadAttempt']['state'],
+                         'ambiguous-read-attempt')
+        self.assertEqual(self.view(exact,exact)['sameReadAttempt']['state'],'ambiguous-read-attempt')
+
+    def test_raw_span_budget_writer_and_member_occurrence_do_not_leak_into_join(self):
+        from log_lane_audit import _win5_guide_raw_locations
+        guide=self.guide(9997,31,observedTick=9998,canonicalReadAttemptSequence=205624)
+        foreign=dict(guide,writerProcessCreation100ns='99')
+        chunks=[(json.dumps(row)+'\r\n').encode() for row in (foreign,guide,guide)]
+        name='native-detail.log.1'
+        locations,count=_win5_guide_raw_locations(b''.join(chunks),enumerate((foreign,guide,guide),1),
+                                                name,3,'a'*64,(str(self.pid),self.birth),1)
+        self.assertEqual((count,list(locations)),(1,[2]))
+        raw=locations[2]
+        self.assertEqual((raw['byteOffset'],raw['byteLength'],raw['rawLineSha256'],raw['spanIncludesLf']),
+                         (len(chunks[0]),len(chunks[1]),hashlib.sha256(chunks[1]).hexdigest(),True))
+        meta={'archiveEntryOccurrence':3,'win5GuideRawLocations':locations}
+        members=((name,[(2,guide)],meta),(name,[(2,foreign)],{'archiveEntryOccurrence':0}))
+        match=self.report(*members)['observations'][0]['sameReadAttempt']
+        self.assertEqual(match['rawLineLocationV1'],raw)
+        duplicate=self.report(*members,(name,[(2,guide)],{'archiveEntryOccurrence':1}))['observations'][0]
+        self.assertEqual(duplicate['sameReadAttempt'],{'state':'ambiguous-read-attempt'})
+
+    def test_unlinked_guide_inside_cache_read_is_not_a_distinct_before_sample(self):
+        # A Guide offer may precede the cache receipt while still coming from
+        # the same read. Without the explicit ID, even equal ticks cannot tell.
+        early = self.guide(9990, 30, observedTick=9996)
+        overlap = self.guide(9997, 31, observedTick=9998)
+        after = self.guide(10020, 32)
+        only = self.view(overlap, after)
+        self.assertEqual(only['before']['state'], 'not-observed')
+        self.assertTrue(only['overlappingGuideWindowSeen'])
+        self.assertEqual(only['sameReadAttempt']['state'], 'not-observed')
+        self.assertEqual(only['state'], 'bracket-unverified')
+        bracket = self.view(early, overlap, after)
+        self.assertEqual(bracket['state'], 'same-episode-bracket')
+        self.assertEqual(bracket['before']['sequence'], 30)
+        self.assertEqual(bracket['before']['distanceMs'], 1)
+        self.assertEqual(self.view(dict(early, observedTick=9997), after)['before']['state'],
+                         'not-observed')
+
+    def test_context_mismatch_at_nearest_is_not_rescued_by_older_row(self):
+        before=self.guide(9990,1);later=self.guide(10040,3)
+        for conflict in (dict(readPower=8),dict(readTopology=9),dict(readIdentity=True),dict(configuredPersona='xbox'),
+                         dict(xinputSelectedSlot=1),dict(selectedPhysicalCache={'root':'foreign','xusbPath':'xusb-path'}),
+                         dict(slots=[dict(later['slots'][0],classifiedVirtual=True),*later['slots'][1:]])):
+            with self.subTest(conflict=conflict):
+                v=self.view(before,self.guide(10020,2,**conflict),later)
+                self.assertEqual(v['state'],'bracket-unverified')
+                self.assertEqual(v['after']['line'],2)
+
+    def test_other_writer_duplicate_window_episode_change_and_equal_tick(self):
+        before=self.guide(9990,1);after=self.guide(10020,2)
+        self.assertEqual(self.view(before,dict(after,pid=38),dict(after,writerProcessCreation100ns='99'))['after']['state'],'not-observed')
+        self.assertEqual(self.view(before,after,after)['after']['state'],'ambiguous-nearest')
+        changed=dict(after,slots=[dict(after['slots'][0],slotEpisode=62),*after['slots'][1:]])
+        self.assertEqual(self.view(before,changed)['state'],'episode-changed')
+        self.assertEqual(self.view(before,dict(after,sequence=1))['state'],'bracket-unverified')
+        at=self.view(before,self.guide(10001,2))
+        self.assertTrue(at['overlappingGuideWindowSeen'])
+        self.assertEqual(at['after']['state'],'not-observed')
+        self.assertEqual(self.view(before,self.guide(15002,2))['after']['state'],'not-observed')
+
+    def test_compact_path_receipt_and_hidden_member(self):
+        before=self.guide(9990,1);after=self.guide(10020,2)
+        compact=dict(after,slotDefaultsV1=1,slotPathFromCacheV1=1)
+        compact['slots']=[dict(v) for v in compact['slots']]
+        compact['slots'][0].pop('slotPhysicalPath')
+        compact['slots'][0].update(status='up',ordinalGuideDown=False,ordinalRc=0,ordinalEventCount=0)
+        for i in range(1,4):compact['slots'][i]['status']='not-polled'
+        self.assertEqual(self.view(before,compact)['state'],'same-episode-bracket')
+        self.assertFalse(self.view(before,compact)['canonicalPacketChanged'])
+        compact['slots'][0]['slotPhysicalPath']='xusb-path'
+        self.assertEqual(self.view(before,compact)['after']['state'],'scope-or-encoding-mismatch')
+        result=self.report(('native-detail.log',enumerate((before,after),1),{'containerOnly':True}))
+        self.assertEqual(result['observations'][0]['state'],'bracket-unverified')
+
+
+class HWiNFORecoveryAttemptAuditTests(unittest.TestCase):
+    def rows(self, attempt=6, *, pid=37, birth='134393004648269027'):
+        base=dict(pid=pid, writerProcessCreation100ns=birth, recoveryAttemptId=attempt, owner='ymcc-native')
+        return (dict(base, event='hwinfo-recovery-launch', result='queued', startupConfirmed=False),
+                dict(base, event='hwinfo-management-failed', code=15, recoveryPowerGeneration=8876,
+                     recoveryDemandGeneration=3, powerGeneration=9999, detail='omit-provider-detail'),
+                dict(base, event='hwinfo-recovery-result-discarded', code=15, completedGeneration=8876,
+                     currentGeneration=8876, completedDemandGeneration=3, demandGeneration=4, powerReady=True))
+
+    def view(self, *members):
+        from log_lane_audit import hwinfo_recovery_attempt_evidence
+        return hwinfo_recovery_attempt_evidence(members)
+
+    def native(self, *rows, name='native-lifecycle.log', **meta):
+        return name, iter(enumerate(rows, 1)), meta
+
+    def test_explicit_id_matches_across_root_lanes_without_using_order_or_observed_power(self):
+        queued, managed, discarded=self.rows()
+        view=self.view(self.native(discarded, queued, archiveEntryOccurrence=2),
+                       self.native(managed, name='native-detail.log.1', archiveEntryOccurrence=3))
+        self.assertEqual(view['countsByState'], {'matched-reports':1})
+        attempt,=view['attempts']
+        self.assertEqual(attempt['recoveryAttemptId'],6)
+        self.assertEqual(attempt['stages']['management']['file'],'native-detail.log.1')
+        self.assertEqual(attempt['stages']['management']['archiveEntryOccurrence'],3)
+        self.assertEqual(attempt['stages']['consumer']['line'],1)
+        self.assertNotIn('omit-provider-detail', json.dumps(view))
+        self.assertFalse(view['runtimeCauseOrRecoveryProven'])
+
+    def test_legacy_manual_and_malformed_identity_never_gain_an_id(self):
+        queued, managed, discarded=self.rows()
+        legacy=[{k:v for k,v in row.items() if k!='recoveryAttemptId'} for row in (queued, managed, discarded)]
+        view=self.view(self.native(*legacy, dict(queued,recoveryAttemptId=True), dict(queued,recoveryAttemptId=0),
+            dict(managed,writerProcessCreation100ns=None,producerWriterProcessCreation100ns=queued['writerProcessCreation100ns']),
+            dict(discarded,pid=None,writerPid=37)))
+        self.assertEqual(view['attempts'],[])
+        self.assertEqual(view['countsByRowQualification'], {'unmarked':3,'invalid-attempt-id':2,'invalid-writer':2})
+
+    def test_reused_id_under_other_writer_or_birth_never_cross_joins(self):
+        queued, managed, _=self.rows()
+        _, _, other_birth=self.rows(birth='134393004648269028')
+        _, _, other_pid=self.rows(pid=38)
+        self.assertEqual(self.view(self.native(queued,managed,other_birth,other_pid))['countsByState'],
+                         {'partial-reports':3})
+
+    def test_duplicate_members_or_two_consumer_decisions_are_ambiguous(self):
+        queued, managed, discarded=self.rows()
+        retry=dict(managed,event='hwinfo-recovery-retry-scheduled',producerPowerGeneration=8876)
+        for extra in (managed,retry):
+            out=self.view(self.native(queued,managed,discarded,archiveEntryOccurrence=0),
+                          self.native(extra,archiveEntryOccurrence=1))
+            self.assertEqual(out['countsByState'],{'ambiguous-stages':1})
+            self.assertEqual(sum(out['attempts'][0]['stageCounts'].values()),4)
+
+    def test_code_and_captured_scope_mismatch_prevent_match(self):
+        queued, managed, discarded=self.rows()
+        for change in (dict(code=0),dict(completedGeneration=9999),dict(completedDemandGeneration=4),dict(powerReady=1)):
+            with self.subTest(change=change):
+                out=self.view(self.native(queued,managed,dict(discarded,**change)))
+                self.assertEqual(out['countsByState'],{'conflicting-reports':1})
+
+    def test_retry_uses_producer_power_and_declines_hidden_or_nested_carriers(self):
+        queued, managed, _=self.rows()
+        retry=dict(managed,event='hwinfo-recovery-retry-scheduled',producerPowerGeneration=8876,powerGeneration=9999)
+        out=self.view(self.native(queued,managed,retry),self.native(retry,containerOnly=True),
+                      self.native(retry,name='nested/native-detail.log'))
+        self.assertEqual(out['countsByState'],{'matched-reports':1})
+        self.assertEqual(out['rowsObserved'],3)
+        out=self.view(self.native(queued,managed,dict(retry,producerPowerGeneration=9999)))
+        self.assertEqual(out['countsByState'],{'conflicting-reports':1})
+
+    def test_zip_audit_preserves_raw_member_and_line_for_matched_receipts(self):
+        queued, managed, discarded=self.rows()
+        with fixture_directory(prefix='hwinfo-attempt-audit-') as directory:
+            path=Path(directory)/'attempt.zip'
+            with zipfile.ZipFile(path,'w') as archive:
+                archive.writestr('native-detail.log.1', '\n'+json.dumps(managed)+'\n')
+                archive.writestr('native-lifecycle.log',json.dumps(queued)+'\n\n'+json.dumps(discarded)+'\n')
+            before=hashlib.sha256(path.read_bytes()).hexdigest()
+            summary=audit_zip(path, {'baseEvents':[]})['commonEvidence']['hwinfoRecoveryAttemptEvidence']
+            self.assertEqual(summary['countsByState'],{'matched-reports':1})
+            stages=summary['attempts'][0]['stages']
+            self.assertEqual((stages['management']['file'],stages['management']['line']),('native-detail.log.1',2))
+            self.assertEqual((stages['consumer']['file'],stages['consumer']['line']),('native-lifecycle.log',3))
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),before)
+
+    def test_cap_keeps_checking_tracked_id_for_duplicates(self):
+        queued, managed, discarded=self.rows(1)
+        left=[self.rows(i)[0] for i in range(2,150)]
+        out=self.view(self.native(queued,managed,discarded,*left, managed))
+        self.assertEqual(len(out['attempts']), out['maxTrackedAttempts'])
+        self.assertGreater(out['rowsOutsideAttemptCap'],0)
+        self.assertEqual(out['attempts'][0]['state'],'ambiguous-stages')
 
 
 class FiniteNativeOutcomeTests(unittest.TestCase):
@@ -38606,6 +39714,137 @@ class UiPresentationReaderTests(unittest.TestCase):
 
 
 class RtssConfigExportTests(unittest.TestCase):
+    def test_global_export_projects_only_unambiguous_stable_frame_limit_fields(self):
+        import base64
+        from log_lane_audit import rtss_config_export_evidence
+
+        def inspect(raw, **changes):
+            size = len(raw)
+            row = dict(entry='Profiles/Global', encoding='base64-original-bytes',
+                       bytesBase64=base64.b64encode(raw).decode('ascii'), capturedBytes=size,
+                       captureComplete=True, metadataStable=True, status='captured',
+                       sourceBytesBefore=size, sourceBytesAfter=size)
+            row.update(changes)
+            value = dict(schemaVersion=1, pathSource='existing-validated-directory-cache',
+                         status='observed', evidenceScope='export-time-file-handle-bytes;not-live-RTSS-readback-or-atomic-session',
+                         discoveryPerformed=False, configurationWrites=False, sdkCalls=False,
+                         activeProcessMatchChecked=False, files=[row, dict(entry='Plugins/Client/OverlayEditor.cfg')])
+            return rtss_config_export_evidence(value)['files'][0]
+
+        profile = b'[Other]\nLimit=149\nPrivate=value\n[Framerate]\nLimit=80\nLimitDenominator=1\n'
+        indented = b'[Other]\r\nLimit=149\r\n  [Framerate]\r\n\tLimit=80\r\n  LimitDenominator=1\r\n'
+        unicode_profile = profile.replace(b'Private=value', 'Private=\u4e2d\u6587'.encode('utf-8'))
+        bom_whitespace_profile = profile.replace(b'Limit=80', b'\xef\xbb\xbfLimit\xef\xbb\xbf=80\xef\xbb\xbf')
+        for raw in (profile, indented, unicode_profile, bom_whitespace_profile, b'\xef\xbb\xbf' + profile,
+                    profile.decode('ascii').encode('utf-16')):
+            result = inspect(raw)
+            self.assertEqual(result['savedFrameLimitFields'], dict(limit=80, limitDenominator=1))
+            self.assertNotIn('Private', json.dumps(result))
+            self.assertNotIn('bytesBase64', result)
+        self.assertEqual(inspect(b'[Framerate]\nLimit=0')['savedFrameLimitFields'], dict(limit=0))
+        self.assertEqual(inspect(b'[Framerate]\nLimit=161\nLimitDenominator=2')['savedFrameLimitFields'],
+                         dict(limit=161, limitDenominator=2))
+        for raw in (profile + b'limit=65\n', profile + b'[FRAMERATE]\nLimit=65\n',
+                    profile + b'[ Framerate ]\nLimit=65\n',
+                    b'[\tFRAMERATE\t]\r\nLimit=65\r\n' + profile,
+                    b'[\xc2\xa0FRAMERATE\xc2\xa0]\nLimit=65\n' + profile,
+                    profile + b'[\xe2\x80\x82FRAMERATE\xe2\x80\x82]\nLimit=65\n',
+                    profile + b'[ ]\nLimit=65\n',
+                    profile + b'[\xc2\xa0]\nLimit=65\n',
+                    b'[ Framerate ]\nLimit=80\n',
+                    profile + b'Other=keep\n  Limit=65\n',
+                    profile + b'Other=keep\n  [FRAMERATE]\n  Limit=65\n',
+                    profile + b'Other=keep\n  LimitDenominator=2\n',
+                    profile.replace(b'Limit=80', b'Limit=2147483648'),
+                    profile.replace(b'Limit=80', b'Limit=80\n  65'),
+                    profile.replace(b'LimitDenominator=1', b'LimitDenominator=0'),
+                    b'[Other]\nLimit=80', b'[DEFAULT]\nLimit=80\n[Framerate]\n',
+                    profile.replace(b'Limit=80', b'Limit=80\x1c'),
+                    profile.replace(b'Limit=80', b'\x1fLimit=80'),
+                    profile.replace(b'LimitDenominator=1', b'LimitDenominator=1\xc2\x85'),
+                    profile + b'\x1e[FRAMERATE]\nLimit=65\n',
+                    profile + b'\xef\xbb\xbfLimit=65\n',
+                    profile + b'Limit\xef\xbb\xbf=65\n',
+                    profile + b'\xef\xbb\xbf[FRAMERATE]\nLimit=65\n',
+                    profile + b'\x00', profile + b'\xff'):
+            with self.subTest(raw=raw):
+                result = inspect(raw)
+                self.assertEqual(result['state'], 'retained-bytes-verified')
+                self.assertNotIn('savedFrameLimitFields', result)
+        self.assertNotIn('savedFrameLimitFields', inspect(profile, metadataStable=False))
+        self.assertNotIn('savedFrameLimitFields', inspect(profile, captureComplete=False))
+
+    def test_all_current_native_stages_preserve_independent_sanitized_replies(self):
+        from log_lane_audit import rtss_config_export_evidence
+        stages = ('prepare', 'load', 'profile-reload', 'osd-on', 'osd-off', 'start', 'exclusions')
+        replies = [dict(stage=stage, ok=True, observedAtMonotonicMs=100 - i)
+                   for i, stage in enumerate(stages)]
+        replies[2].update(ok=False, profileReloadRequest='frame-limit-explicit',
+                          profileDispatchCompleted=True, frameLimitUiRefreshed=False)
+        replies[5].update(alreadyRunning=False, launchDispatched=True, startupCleanupPending=1,
+                          exclusionVerifiedMask=3, path='private/path')
+        replies[6].update(exclusionCommittedMask=0, exclusionVerifiedMask=3,
+                          exclusionDirectoryCreated=False, alreadyRunning=True, win32Error=0)
+        value = dict(schemaVersion=2, pathSource='existing-validated-directory-cache',
+                     status='directory-unregistered', files=[],
+                     evidenceScope='export-time-file-handle-bytes;not-live-RTSS-readback-or-atomic-session',
+                     discoveryPerformed=False, configurationWrites=False, sdkCalls=False,
+                     activeProcessMatchChecked=False,
+                     nativeReplyScope='last-reply-per-stage-this-ymcc-process;not-one-switch',
+                     nativeReplies=replies)
+        evidence = rtss_config_export_evidence(value)
+        self.assertEqual(evidence['nativeReplyScope'], value['nativeReplyScope'])
+        self.assertEqual(evidence['nativeReplies'], replies[:5] + [
+            {k: v for k, v in replies[5].items() if k not in ('startupCleanupPending', 'exclusionVerifiedMask', 'path')},
+            {k: v for k, v in replies[6].items() if k != 'alreadyRunning'},
+        ])
+        for stage in ('start', 'unknown'):
+            invalid = replies[:5] + [replies[5], dict(replies[6], stage=stage)]
+            self.assertNotIn('nativeReplies', rtss_config_export_evidence(dict(value, nativeReplies=invalid)))
+        replies[2].pop('frameLimitUiRefreshed')
+        replies[2].update(ok=True, frameLimitUiNotificationCompleted=False)
+        self.assertEqual(rtss_config_export_evidence(value)['nativeReplies'][2], replies[2])
+        for requested in (0, 80, 2147483647):
+            replies[2]['requestedFrameLimitFps'] = requested
+            self.assertEqual(rtss_config_export_evidence(value)['nativeReplies'][2], replies[2])
+        for requested in (True, -1, 80.0, '80', 2147483648, None):
+            replies[2]['requestedFrameLimitFps'] = requested
+            self.assertNotIn('requestedFrameLimitFps', rtss_config_export_evidence(value)['nativeReplies'][2])
+        replies[2].update(profileReloadRequest='profile-only', requestedFrameLimitFps=80)
+        self.assertNotIn('requestedFrameLimitFps', rtss_config_export_evidence(value)['nativeReplies'][2])
+        replies[2].update(ok=False, profileReloadRequest='private/path', profileDispatchCompleted=1,
+                          frameLimitUiRefreshed=0, frameLimitUiNotificationCompleted=0)
+        self.assertEqual(rtss_config_export_evidence(value)['nativeReplies'][2],
+                         dict(stage='profile-reload', ok=False, observedAtMonotonicMs=98))
+
+    def test_latest_frame_limit_reply_is_optional_and_independent_of_ordinary_reload(self):
+        from log_lane_audit import rtss_config_export_evidence
+        ordinary = dict(stage='profile-reload', ok=True, observedAtMonotonicMs=101,
+                        profileReloadRequest='profile-only', profileDispatchCompleted=True)
+        frame = dict(stage='profile-reload', ok=False, observedAtMonotonicMs=100,
+                     profileReloadRequest='frame-limit-explicit', requestedFrameLimitFps=80)
+        value = dict(schemaVersion=2, pathSource='existing-validated-directory-cache',
+                     status='directory-unregistered', files=[],
+                     evidenceScope='export-time-file-handle-bytes;not-live-RTSS-readback-or-atomic-session',
+                     discoveryPerformed=False, configurationWrites=False, sdkCalls=False,
+                     activeProcessMatchChecked=False,
+                     nativeReplyScope='last-reply-per-stage-this-ymcc-process;not-one-switch',
+                     nativeReplies=[ordinary])
+        read = rtss_config_export_evidence
+        self.assertNotIn('latestFrameLimitReply', read(value))
+        projected = read(dict(value, latestFrameLimitReply=dict(frame, fpsMeasured=119, path='private')))
+        self.assertEqual(projected['latestFrameLimitReply'], frame)
+        self.assertEqual(projected['nativeReplies'], [ordinary])
+        for invalid in (None, [], dict(frame, observedAtMonotonicMs=102),
+                        dict(frame, profileReloadRequest='profile-only'), dict(frame, ok=0)):
+            with self.subTest(invalid=invalid):
+                projected = read(dict(value, latestFrameLimitReply=invalid))
+                self.assertNotIn('latestFrameLimitReply', projected)
+                self.assertEqual(projected['nativeReplies'], [ordinary])
+        self.assertEqual(read(dict(value, nativeReplies=[frame], latestFrameLimitReply=frame))['latestFrameLimitReply'], frame)
+        self.assertNotIn('latestFrameLimitReply', read(dict(value, nativeReplies=[frame],
+                         latestFrameLimitReply=dict(frame, requestedFrameLimitFps=60))))
+
     def test_unique_member_validates_bytes_without_projecting_content(self):
         name = 'rtss-config-export.json'
         first = dict(entry='Profiles/Global', encoding='base64-original-bytes', bytesBase64='YQ==',
@@ -38646,6 +39885,19 @@ class RtssConfigExportTests(unittest.TestCase):
             return rtss_config_export_evidence(value)['files'][2]
         self.assertEqual(shared_view(), dict(entry='Profiles/Config', state='reported-redacted',
                                             sharedOsdVisibility='disabled'))
+        original = shared.copy()
+        shared.update(capturedBytes=0, sourceBytesBefore=0, sourceBytesAfter=0)
+        for visibility in ('enabled', 'disabled', 'invalid', 'decode-error'):
+            with self.subTest(empty_capture_visibility=visibility):
+                shared['sharedOsdVisibility'] = visibility
+                self.assertEqual(shared_view(), dict(entry='Profiles/Config', state='invalid-shared-visibility-receipt'))
+        shared['sharedOsdVisibility'] = 'missing'
+        self.assertEqual(shared_view(), dict(entry='Profiles/Config', state='reported-redacted',
+                                            sharedOsdVisibility='missing'))
+        shared.update(original)
+        shared['sharedOsdVisibility'] = 'invalid'
+        self.assertEqual(shared_view(), dict(entry='Profiles/Config', state='reported-redacted',
+                                            sharedOsdVisibility='invalid'))
         shared['bytesBase64'] = 'YQ=='
         self.assertEqual(shared_view(), dict(entry='Profiles/Config', state='invalid-shared-visibility-receipt'))
         del shared['bytesBase64']
@@ -38653,6 +39905,29 @@ class RtssConfigExportTests(unittest.TestCase):
         self.assertEqual(shared_view()['state'], 'invalid-shared-visibility-receipt')
         shared.update(status='changed-during-read', sharedOsdVisibility='unavailable')
         self.assertEqual(shared_view()['state'], 'unavailable')
+        shared.update(status='partial-read', metadataStable=True)
+        self.assertEqual(shared_view()['state'], 'invalid-shared-visibility-receipt')
+        shared.update(capturedBytes=0, captureComplete=False)
+        self.assertEqual(shared_view()['state'], 'unavailable')
+        shared['status'] = 'read-error'
+        self.assertEqual(shared_view()['state'], 'invalid-shared-visibility-receipt')
+        shared['win32Error'] = 30
+        self.assertEqual(shared_view()['state'], 'unavailable')
+        base = dict(entry='Profiles/Config', encoding='redacted-shared-visibility-only',
+                    capturedBytes=0, captureComplete=False, metadataStable=False,
+                    sharedOsdVisibility='unavailable')
+        for status, detail, contradiction in (
+                ('missing', {'win32Error': 2}, {'capturedBytes': 1}),
+                ('open-error', {'win32Error': 5}, {'win32Error': 3}),
+                ('not-regular-file', {}, {'captureComplete': True}),
+                ('metadata-error', {'win32Error': 6}, {'sourceBytesAfter': 0}),
+                ('over-limit', {'sourceBytesBefore': (1 << 20) + 1}, {'sourceBytesBefore': 1 << 20})):
+            with self.subTest(status=status):
+                shared.clear()
+                shared.update(base, status=status, **detail)
+                self.assertEqual(shared_view()['state'], 'unavailable')
+                shared.update(contradiction)
+                self.assertEqual(shared_view()['state'], 'invalid-shared-visibility-receipt')
         value['files'][1] = value['files'][0]
         self.assertEqual(rtss_config_export_evidence(value)['state'], 'unverified-files')
 
@@ -38783,6 +40058,51 @@ class WebViewPostShowNudgeReaderTests(unittest.TestCase):
 
 
 class VirtualSwitchRequestReaderTests(unittest.TestCase):
+    def test_field_shaped_hidhide_timeout_no_attempt_and_local_off_stay_separate(self):
+        from log_lane_audit import audit_input_counts, lane_audit_decision_summary
+
+        # Shapes from the Win5 172222 feedback; synthetic identity and timestamps.
+        writer = dict(pid=89, writerProcessCreation100ns='100')
+        failure = dict(writer, event='hidhide.command-failed', stage='capture-or-wait', error=258,
+                       childExitCode=None, physicalReturnObserved='UNKNOWN')
+        disconnected = dict(writer, event='hidhide.unplugged-unhide', reason='xinput-disconnect',
+                            state='no-journaled-physical', journalActive=False, baseIdentityPresent=False,
+                            instanceIdentityPresent=False, instance='', unhideAttempted=False,
+                            unhideOutcome='not-attempted', unhideOk=False, repeatNoJournalObservation=False)
+        final = dict(writer, event='input-host-switch-verification', stage='final',
+                     resultScope='local-switch-verification', outcome='success', finalReason='local-success',
+                     powerGeneration=3, requestId=1, persona='disabled', physicalReturnVerified=False,
+                     gameInputVerified=False)
+        operation = dict(schema=1, id='89-310-1', writerPid=89, writerProcessCreation100ns='100',
+                         ordinal='1', startedTickMs='310', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        rows = [dict(failure, operation='--dev-list'),
+                *(dict(failure, operation='--dev-unhide') for _ in range(5)),
+                disconnected, *(dict(disconnected, repeatNoJournalObservation=True) for _ in range(3)),
+                final, dict(final, writerProcessCreation100ns='99', physicalReturnVerified=True)]
+        with fixture_directory() as directory:
+            archive_path = Path(directory) / 'win5-return-shape.zip'
+            with zipfile.ZipFile(archive_path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', 'processId=89\nexportOperation=' + json.dumps(operation))
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(row) + '\n' for row in rows))
+            audited = audit_zip(archive_path, {'baseEvents': [disconnected['event']]})
+        no_attempt_repeats = [row for row in audited['violations']
+                              if row['kind'] == 'known-detail-in-native-low' and row['event'] == disconnected['event']]
+        self.assertEqual([row['exampleLines'] for row in no_attempt_repeats], [[8, 9, 10]])
+        failures = audited['commonEvidence']['hidHideOutputBytesEvidence']
+        self.assertEqual(failures['receiptRowsObserved'], 6)
+        self.assertEqual([row['reported']['operation'] for row in failures['observations']],
+                         ['--dev-list'] + ['--dev-unhide'] * 5)
+        for row in failures['observations']:
+            self.assertEqual((row['reported']['error'], row['reported']['physicalReturnObserved']), (258, 'UNKNOWN'))
+            self.assertIsNone(row['reported']['childExitCode'])
+        decision = lane_audit_decision_summary([audited], audit_input_counts([audited]))
+        outcomes = decision['inputs'][0]['virtualSwitchRequestOutcomesV1']
+        self.assertEqual(outcomes['indexedRequestsByState'], {'reported-local-success': 1})
+        self.assertEqual(outcomes['qualifiedFinalEffectReportCoverage']['byStage']['local-final-success'],
+                         dict(physicalReturnVerified={'reported-false': 1}, gameInputVerified={'reported-false': 1}))
+
+
+
     def test_copy_cohort_requires_distinct_zips_and_binds_manifest_writer(self):
         from log_lane_audit import audit_input_counts, lane_audit_decision_summary, virtual_switch_final_copy_cohort
         from verify_log_decision_summary import verify_virtual_switch_requests
@@ -40184,6 +41504,19 @@ class OverlayRendererProbeReaderTests(unittest.TestCase):
         self.assertIs(example['reply']['hasFocus'],False)
         self.assertFalse(report['dispatchOrScriptReplyProvesInputOrPixels'])
 
+    def test_successive_renderer_replies_and_foreground_dismissal_do_not_prove_pixels(self):
+        request = self.row('renderer-requested', session=29, requestedTick=6802218,
+                           screenVisibleVerified=False)
+        reply = self.reply(session=29, requestedTick=6802218, replyTick=6802325,
+                           screenVisibleVerified=False)
+        hidden = self.row('hidden', session=29, reason='target-not-foreground',
+                          screenVisibleVerified=False)
+        next_request = self.row('renderer-requested', session=31, requestedTick=6804593,
+                                screenVisibleVerified=False)
+        view = self.view([request, reply, hidden, next_request])
+        self.assertEqual(view['keysByState'], {'paired-current-renderer-object': 1, 'request-only': 1})
+        self.assertFalse(view['dispatchOrScriptReplyProvesInputOrPixels'])
+
     def test_pid_birth_session_and_tick_all_needed(self):
         for fields in ({'pid':90},{'writerProcessCreation100ns':'9007199254740994'},{'session':13},{'requestedTick':301}):
             with self.subTest(fields=fields):
@@ -40659,8 +41992,13 @@ class FanHostOutcomeEvidenceTests(unittest.TestCase):
         def failure(n, **details):
             return row('hc.initialization.failure', n, stage='validation', **details)
 
+        # The older ROG report identifies the validator, not which ACL check failed.
+        legacy_failure = failure(2, dependencyFailures=[{
+            'targetSite': 'YeManFanHost.RealHcBackend.ValidateFormalSessionCapabilityAcl',
+            'exceptionType': 'System.InvalidOperationException', 'stage': 'validation',
+        }])
         records = [start(1), failure(1, formalSessionAclFailure='directory-not-private'),
-                   failure(2), start(3), failure(3, formalSessionAclFailure=None), start(3),
+                   legacy_failure, start(3), failure(3, formalSessionAclFailure=None), start(3),
                    row('host.instance-started', 4), failure(4, formalSessionAclFailure='unrecognized'),
                    failure(5), start(5)]
         with fixture_directory() as directory:

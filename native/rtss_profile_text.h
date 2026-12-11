@@ -8,7 +8,7 @@
 #include <functional>
 #include <stdexcept>
 
-// Explicit RTSS layout transactions only. Profile APIs accept UTF-16LE, but
+// Explicit RTSS overlay transactions only. Profile APIs accept UTF-16LE, but
 // misread a UTF-8 BOM / UTF-16BE header and may append a second Settings section.
 // Preserve the decoded document while making only those unambiguous encodings
 // interoperable. The first raw preimage is a fixed, bounded backup, never a
@@ -129,15 +129,51 @@ template<class Commit> Status normalize(const std::wstring&path,Commit&&commit,c
 }
 inline std::wstring trim(std::wstring value){const auto space=[](wchar_t c){return c==0xfeff||iswspace(c)!=0;};std::size_t first=0,last=value.size();while(first<last&&space(value[first]))++first;while(last>first&&space(value[last-1]))--last;return value.substr(first,last-first);}
 inline bool equalAscii(const std::wstring&left,const wchar_t*right){std::wstring a=left,b=right;for(auto&c:a)if(c>=L'A'&&c<=L'Z')c+=L'a'-L'A';for(auto&c:b)if(c>=L'A'&&c<=L'Z')c+=L'a'-L'A';return a==b;}
+enum class ValueMatch {Missing, Mismatch, Match, Duplicate};
+inline ValueMatch uniqueValueMatch(const std::wstring& text,const wchar_t* section,const wchar_t* key,const std::wstring& wanted){
+    bool active=false, sectionSeen=false, found=false, matches=false;
+    std::size_t at=0;
+    while(at<=text.size()){
+        const auto end=text.find(L'\n',at);auto line=trim(text.substr(at,end==std::wstring::npos?text.size()-at:end-at));
+        if(!line.empty()&&line.front()==L'['){
+            const auto close=line.find(L']',1);
+            const auto name=line.substr(1,close==std::wstring::npos?close:close-1);
+            const auto trimmed=trim(name);
+            const bool boundary=close==line.size()-1&&!trimmed.empty();
+            const bool target=equalAscii(trimmed,section);
+            if((active&&!boundary)||(target&&(!boundary||trimmed!=name)))return ValueMatch::Mismatch;
+            active=boundary&&target;
+            if(active){
+                if(sectionSeen)return ValueMatch::Duplicate;
+                sectionSeen=true;
+            }
+        }else if(active){
+            const auto eq=line.find(L'=');
+            if(eq!=std::wstring::npos&&equalAscii(trim(line.substr(0,eq)),key)){
+                if(found)return ValueMatch::Duplicate;
+                found=true;
+                matches=trim(line.substr(eq+1))==wanted;
+            }
+        }
+        if(end==std::wstring::npos)break;at=end+1;
+    }
+    return !found?ValueMatch::Missing:matches?ValueMatch::Match:ValueMatch::Mismatch;
+}
 inline Status verifyLayout(const std::wstring&path,const std::string&layout){
     Snapshot snapshot;auto result=read(path,snapshot);if(!result.ok)return result;if(snapshot.missing)return fail("RTSS_CONFIG_LAYOUT_MISSING",ERROR_FILE_NOT_FOUND);
     std::wstring text;result=decode(snapshot.bytes,text);if(!result.ok)return result;
-    bool settings=false;std::size_t at=0;const std::wstring wanted(layout.begin(),layout.end());
-    while(at<=text.size()){
-        const auto end=text.find(L'\n',at);auto line=trim(text.substr(at,end==std::wstring::npos?text.size()-at:end-at));
-        if(line.size()>=2&&line.front()==L'['&&line.back()==L']')settings=equalAscii(line.substr(1,line.size()-2),L"Settings");
-        else if(settings){const auto eq=line.find(L'=');if(eq!=std::wstring::npos&&equalAscii(trim(line.substr(0,eq)),L"Layout"))return trim(line.substr(eq+1))==wanted?Status{}:fail("RTSS_CONFIG_LAYOUT_MISMATCH");}
-        if(end==std::wstring::npos)break;at=end+1;
-    }return fail("RTSS_CONFIG_LAYOUT_MISSING");
+    const auto match=uniqueValueMatch(text,L"Settings",L"Layout",std::wstring(layout.begin(),layout.end()));
+    if(match==ValueMatch::Match)return {};
+    if(match==ValueMatch::Duplicate)return fail("RTSS_CONFIG_LAYOUT_DUPLICATE");
+    return fail(match==ValueMatch::Missing?"RTSS_CONFIG_LAYOUT_MISSING":"RTSS_CONFIG_LAYOUT_MISMATCH");
+}
+inline bool verifyOsdSupportEnabled(const wchar_t* path) noexcept {
+    try {
+        Snapshot snapshot;
+        std::wstring text;
+        return GetPrivateProfileIntW(L"OSD",L"EnableOSD",0,path)==1 &&
+            read(path,snapshot).ok && !snapshot.missing && decode(snapshot.bytes,text).ok &&
+            uniqueValueMatch(text,L"OSD",L"EnableOSD",L"1")==ValueMatch::Match;
+    } catch (...) { return false; }
 }
 }

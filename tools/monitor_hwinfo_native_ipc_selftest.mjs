@@ -20,10 +20,11 @@ const part=(start,end)=>{const a=main.indexOf(start),b=main.indexOf(end,a+start.
 const registration=part('    ipc_on("monitor.hwinfo.manage",','    const auto monitorRequestPower=');
 const asyncFn=part('static bool ipc_cmd_async(','\n}\n')+'\n}';
 const captured=baseline?'':part('struct HWiNFOQueuedPower {','static ymcc::hwinfo::Result nativeHWiNFOManage(');
-const manager=part('static ymcc::hwinfo::Result nativeHWiNFOManage(','static bool monitorLaunchHWiNFORecovery()');
+const manager=part('static ymcc::hwinfo::Result nativeHWiNFOManage(','static bool monitorLaunchHWiNFORecovery(');
 const binding=baseline?'':part('static json monitorHWiNFOManageRequest(','static IpcFn bindMonitorHWiNFOManageRequest(')+
   part('static IpcFn bindMonitorHWiNFOManageRequest(','\n}\n')+'\n}';
-const selection=main.match(/^ +IpcFn fn = (?:cmd=="monitor\.hwinfo\.manage" \? bindMonitorHWiNFOManageRequest\(\) : )?it->second;$/m)?.[0];
+const previousSelection=main.match(/^ +IpcFn fn = (?:cmd=="monitor\.hwinfo\.manage" \? bindMonitorHWiNFOManageRequest\(\) : )?it->second;$/m)?.[0];
+const selection=previousSelection??(!baseline?main.match(/^ +IpcFn fn = vibration \? std::move\(vibration\) : receiverBound \? receiverBound :\n +cmd=="monitor\.hwinfo\.manage" \? bindMonitorHWiNFOManageRequest\(\) : it->second;$/m)?.[0]:undefined);
 assert(selection&&(baseline?!selection.includes('bindMonitor'):selection.includes('bindMonitor')));
 const fixture=fs.readFileSync('tools/fixtures/monitor_hwinfo_native_ipc.cpp.in','utf8');
 const source=fixture.replace('// MANAGER_SCOPE',captured).replace('// MANAGER_BODY',manager)

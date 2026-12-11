@@ -7,6 +7,62 @@
   "objective": "对onexplayer全家族的能力继续正反推导排查补完能力总库",
   "goalComplete": false,
   "allFamilySoftwareCoverageComplete": false,
+  "apexAirIntelEngineeringFieldSample20261210": {
+    "displayLabel": "APEX AIR Intel G3E【工程机型】",
+    "classificationSource": "reporter-correction",
+    "previousArchiveFilenameMislabeledModelAsOp3": true,
+    "sampleOnly": true,
+    "reportedSymptom": "风扇无法控制",
+    "archive": {
+      "name": "YeManCC-logs-20261210-181805-7508-361468-1-AIR-intel-G3E-工程机-风扇无法控制.zip",
+      "previousName": "YeManCC-logs-20261210-181805-7508-361468-1-OP3-intel-风扇无法控制.zip",
+      "bytes": 389120,
+      "sha256": "d012f7a30b198d8ac0a7a2e6143111e0b5081254fbe3328d4587eef4d4e54509",
+      "status": "UNREADABLE_ALL_ZERO"
+    },
+    "dmiVerified": false,
+    "fanFailureStageVerified": false,
+    "retailApplicabilityVerified": false,
+    "runtimeAdmissionChanged": false,
+    "fanReuseBoundary": {
+      "airFanWriterRegistered": false,
+      "oemStaticAccessType": "OxpWMI",
+      "comparisonTransport": "WmiBankedEc",
+      "controlRegister": "0x044A",
+      "dutyRegister": "0x044B",
+      "maximum": 184,
+      "oemSourceReadback": {
+        "archiveScope": "HC-CODEX-080-ONEX-REQUIREMENTS-CONSUMPTION-AUDIT/oem-official",
+        "backgroundJsSha256": "2eb89e3244f44baeb508ccfaa6d98c73cc1849e4b7bdb08eba71b165aae52726",
+        "backgroundJsUtf16Offsets": {"fanDefaults": 6212664, "commonModeDefault": 6216145, "airProduct": 6248552, "airScale": 6250250, "accessSelection": 6265828, "fanInitArguments": 6266709},
+        "compatLayerIlSha256": "b76e3f9cb919a097250249a31bccf686d5a2d5ec23e00bc2f5eb9d98fadbfdd8",
+        "oemWmiReadWriteBodiesVisible": false,
+        "airTemperatureRegisterVerified": false
+      },
+      "engineeringUnitReplyVerified": false,
+      "fieldReadProbe": {
+        "script": "tools/apex-air-fan-read-probe.ps1",
+        "fixture": "tools/fixtures/test-apex-air-fan-read-probe.ps1",
+        "mockCasesPassed": 14,
+        "smbiosFirmwareRecordedWhenAvailable": true,
+        "positionalMockReadAndCleanupPassed": true,
+        "invocationModes": ["cim-named", "system-management-positional"],
+        "hostStyleSuccessfulFieldRunObserved": false,
+        "fieldRunObserved": false,
+        "consumerInvocationVerified": false,
+        "writeMethodsInvoked": false
+      },
+      "automaticReturnVerified": false
+    },
+    "comparison": {
+      "filenameOp3ArchiveCount": 8,
+      "additionalOnexplayer3ArchiveCount": 3,
+      "amdApexArchiveCount": 9,
+      "amdX2MiniProArchiveCount": 1,
+      "verifiedIntelArchiveCount": 0,
+      "unreadableArchiveCount": 1
+    }
+  },
   "oneXCommonKeyboardSignal20261209": {
     "runtimeProfile": "OneXCommonKeyboard",
     "scope": "Reusable OneX family signal; opt in independently of model identification and other hardware transports",

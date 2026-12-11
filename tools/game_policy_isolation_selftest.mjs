@@ -69,7 +69,8 @@ const hc = load('src/bridge/hcInputUtils.ts');
 const personas = load('src/bridge/controllerPersona.ts');
 const baseline = load('src/bridge/settingsBaseline.ts', { '../../PowerControl/settings-baseline.json': JSON.parse(fs.readFileSync(path.join(root,'PowerControl/settings-baseline.json'),'utf8')) });
 const shortcuts = load('src/bridge/bootModeSharedShortcuts.ts', { './settingsSnapshot': load('src/bridge/settingsSnapshot.ts') });
-const repo = load('src/bridge/settingsRepository.ts', { './controllerPersona': personas, './bootModeGlobalPreferences': load('src/bridge/bootModeGlobalPreferences.ts',{'./inputConfigHash':hash,'./settingsBaseline':baseline}), './bootModeSharedShortcuts': shortcuts, './settingsBaseline': baseline, './settingsSnapshot': load('src/bridge/settingsSnapshot.ts'), './api': {}, './inputStartupPolicy': load('src/bridge/inputStartupPolicy.ts', { './controllerPersona': personas }), './inputConfigHash': hash, './hcInputUtils': hc, './quickAppDefaults': load('src/bridge/quickAppDefaults.ts') });
+const repositoryPower = load('src/bridge/powerLifecycleState.ts', {'./ipc':{invoke:()=>{throw Error('Unexpected offline repository power read');},on:()=>()=>{}}});
+const repo = load('src/bridge/settingsRepository.ts', { './controllerPersona': personas, './bootModeGlobalPreferences': load('src/bridge/bootModeGlobalPreferences.ts',{'./inputConfigHash':hash,'./settingsBaseline':baseline}), './bootModeSharedShortcuts': shortcuts, './settingsBaseline': baseline, './settingsSnapshot': load('src/bridge/settingsSnapshot.ts'), './api': {}, './powerLifecycleState':repositoryPower, './inputStartupPolicy': load('src/bridge/inputStartupPolicy.ts', { './controllerPersona': personas }), './inputConfigHash': hash, './hcInputUtils': hc, './quickAppDefaults': load('src/bridge/quickAppDefaults.ts') });
 const A = { pid: 101, processCreated: '1001', name: 'a.exe', path: 'C:\\Games\\a.exe', ts: 0 };
 const B = { pid: 202, processCreated: '2002', name: 'b.exe', path: 'C:\\Games\\b.exe', ts: 0 };
 const C = { pid: 303, processCreated: '3003', name: 'c.exe', path: 'C:\\Games\\c.exe', ts: 0 };
@@ -103,7 +104,7 @@ async function fixture(options = {}) {
   const timers = new Map(), scheduled = new Map(), rawListeners = new Set(), configListeners = new Set(), scheduleListeners = new Set(), inputListeners = new Set(), readinessListeners = new Set(), performanceListeners = new Set();
   const reads = { input: 0, config: 0 };
   let quickBusy = !!options.quickBusy, powerPhase = options.powerPhase || 'ready', coreProbeFailures = options.coreProbeFailures || 0;
-  const calls = { cas: [], performance: [], core: [], clearCore: 0, conflicts: options.conflicts || 0, writeFailures: options.writeFailures || 0 };
+  const calls = { cas: [], performance: [], core: [], clearCore: 0, frameApplies: 0, conflicts: options.conflicts || 0, writeFailures: options.writeFailures || 0 };
   if (options.wakeTdpReplay) calls.tdp = [];
   let settings = options.input || base();
   let config = { version: 1, entries: { 'a.exe': profile('steamdeck', 'fps'), 'b.exe': profile('follow', 'off') }, ...options.config };
@@ -136,6 +137,8 @@ async function fixture(options = {}) {
   const scheduler = { registerScheduledTask(name, ms, run, opts) { scheduled.set(name, { ms, run, opts }); return () => scheduled.delete(name); } };
   const repository = {
     mergeSettings: repo.mergeSettings,
+    getSettingsGeneration: repo.getSettingsGeneration,
+    assertSettingsGeneration: repo.assertSettingsGeneration,
     onInputSettingsChanged(cb) { inputListeners.add(cb); return () => inputListeners.delete(cb); },
     async loadSettings() { reads.input++;if(settingsGate){const gate=settingsGate;settingsGate=null;await gate.promise;}return { input: structuredClone(settings) }; },
     async compareAndSwapInputSettings(revision, patch, isCurrent, options) {
@@ -170,15 +173,17 @@ async function fixture(options = {}) {
   const powerModule=load('src/bridge/powerLifecycleState.ts',{'./ipc':{invoke:()=>{throw Error('Use original fixture power read');},on:()=>()=>{}}},clock);
   const sharedPower=powerModule.createSharedPowerLifecycleSource({read:async()=>({...nativePower}),listen:(name,listener)=>{if(!powerListeners.has(name))powerListeners.set(name,new Set());powerListeners.get(name).add(listener);return()=>powerListeners.get(name).delete(listener);},clock});
   const stopPowerProbe=sharedPower.onSharedPowerLifecycle(()=>{});
+  const powerPort={...powerModule,...sharedPower};
   let actualConfigService=null,configPort=null;
   const configMonitors=new Set();
   if(options.actualConfig){
     const file='Q:\\C129\\PowerControl\\game-custom.json',store=new Map([[file,JSON.stringify(config)]]);const originalConfig=structuredClone(config);
     configPort={store,file,fault:null,writes:[],setFault(kind){this.fault=kind;store.set(file,kind==='corrupt'?'{corrupt':kind==='future'?JSON.stringify({...originalConfig,version:99}):JSON.stringify(originalConfig));},recover(){this.fault=null;const next=structuredClone(originalConfig);next.entries['a.exe'].padPersona='elite';store.set(file,JSON.stringify(next));},get readState(){return actualConfigService.getGameCustomRecoveryState();}};
     const frameModel=load('src/bridge/frameRateModel.ts');
-    const serviceRepository={...repository,loadSettings:async()=>({input:structuredClone(settings),performanceSchedule:{configured:false,enabled:false},extensions:{}}),SETTINGS_FILE:'Q:\\C129\\PowerControl\\yeman-settings.json',getSettingsGeneration:()=>1,assertSettingsGeneration:g=>assert.equal(g,1),getSettingsSectionRevision:()=>1,readSettingsSection:async()=>({}),replaceSettingsSection:async()=>{throw Error('Unexpected config migration');},saveSettingsSection:async()=>{throw Error('Unexpected durable user write');},updateSettings:async()=>{throw Error('Unexpected settings write');},rememberOrdinaryPerformancePreferences(){}};
+    const serviceRepository={...repository,loadSettings:async()=>({input:structuredClone(settings),performanceSchedule:{configured:false,enabled:false},extensions:{}}),SETTINGS_FILE:'Q:\\C129\\PowerControl\\yeman-settings.json',getSettingsSectionRevision:()=>1,readSettingsSection:async()=>({}),replaceSettingsSection:async()=>{throw Error('Unexpected config migration');},saveSettingsSection:async()=>{throw Error('Unexpected durable user write');},updateSettings:async()=>{throw Error('Unexpected settings write');},rememberOrdinaryPerformancePreferences(){}};
     actualConfigService=load('src/bridge/performanceSchedule.ts',{
-      './powerLifecycleState':{...sharedPower,isSharedPowerLifecycleAdmitted:powerModule.isSharedPowerLifecycleAdmitted},
+      './powerLifecycleState':powerPort,
+      './tdpStaticDiagnostics':load('src/bridge/tdpStaticDiagnostics.ts',{'./ipc':{invoke:async()=>({ok:true})}}),
       './settingsSnapshot':load('src/bridge/settingsSnapshot.ts'),'./controllerPersona':personas,'./performanceControls':coreModel,'./powerSource':{powerSourceMode:vue.ref('ac')},'./gamePolicyTarget':target,'./gamedetect':detector,
       './gameCorePolicy':{},'./api':{powerLifecycle:{get:async()=>({...nativePower})},fs:{exists:async p=>store.has(p),readTextFile:async p=>{if(configPort.fault==='read'&&p===file)throw Error('Owned config read denied after wake');if(configPort.fault==='hold'&&p===file){const raw=store.get(p);return new Promise(resolve=>configPort.releaseRead=()=>resolve(raw));}return store.get(p);},writeTextFileAtomic:async(p,v)=>{configPort.writes.push({path:p,content:v});store.set(p,v);}}},
       './settingsRepository':{...serviceRepository,readPerformanceScheduleSettings:serviceRepository.loadSettings,validateSettingsRead:async()=>{}},'./bootModeGlobalPreferences':load('src/bridge/bootModeGlobalPreferences.ts',{'./inputConfigHash':hash,'./settingsBaseline':baseline}),
@@ -195,7 +200,7 @@ async function fixture(options = {}) {
     if(power.publicationRevision===2)void broadcastPower({publicationRevision:3,hardwareWritesAllowed:true});
   }) : ()=>{};
   const input = evaluate(fs.readFileSync(path.join(root,'src/bridge/gameInputOverride.ts'),'utf8')+'\nexport const __inputState=()=>({active,running,pending,dirty,sessionId,epoch});', {
-    './powerLifecycleState':{...sharedPower,isSharedPowerLifecycleAdmitted:powerModule.isSharedPowerLifecycleAdmitted},'./powerResume':load('src/bridge/powerResume.ts'),
+    './powerLifecycleState':powerPort,'./powerResume':load('src/bridge/powerResume.ts'),
     './gyroPresetModel':load('src/bridge/gyroPresetModel.ts'),
     '@/bridge/settingsRepository': repository, '@/bridge/gamePolicyTarget': target,
     './gamedetect': detector, '@/bridge/ipc': { invoke: async () => {sessionCalls++;if(sessionGate){const gate=sessionGate;sessionGate=null;await gate.promise;return gate.value;}return 'native-session-1';} }, '@/scheduler': scheduler, '@/bridge/performanceSchedule': perf,
@@ -203,11 +208,11 @@ async function fixture(options = {}) {
   input.subscribeGameInputOverrideState(state => { locked = state; });
   const runtime = inputOwnerOnly&&!options.actualConfigResident?{startGamePolicyRuntime(){},stopGamePolicyRuntime(){}}:evaluate(fs.readFileSync(path.join(root,'src/bridge/gamePolicyRuntime.ts'),'utf8')+'\nexport const __configResidentState=()=>({active,running,dirty,tdpPending,appliedPerformance,appliedFrames,appliedCore});', {
     './gamePolicyTarget': target, './gamedetect': detector, './performanceControls': load('src/bridge/performanceControls.ts'), './performanceSchedule': perf, '@/scheduler': scheduler,
-    './yeman':{detectPowerMode:async()=> 'ac'},
-    './frameRateLimits':{loadGlobalFrameRates:async()=>({ac:{fps:60,lastFps:60,ceiling:60},dc:{fps:30,lastFps:30,ceiling:30}}),onFrameRatesChanged:()=>()=>{},dedicatedFrameRatePair:(_,global)=>global,applyIndependentFrameRates:async()=>true},
+    './yeman':{detectPowerMode:async()=> 'ac',onRtssHostReady:()=>()=>{}},
+    './frameRateLimits':{loadGlobalFrameRates:async()=>({ac:{fps:60,lastFps:60,ceiling:60},dc:{fps:30,lastFps:30,ceiling:30}}),onFrameRatesChanged:()=>()=>{},dedicatedFrameRatePair:(_,global)=>global,applyIndependentFrameRates:async()=>{calls.frameApplies++;return true;}},
     './api': { powerLifecycle: { get: async (_timeout,signal) => options.readRuntimePower ? options.readRuntimePower({...nativePower},signal) : options.actualConfigResident || powerPhase === 'ready' ? {...nativePower} : ({ phase: powerPhase, hardwareWritesAllowed: false }) } },
-    './powerLifecycleState':{...sharedPower,isSharedPowerLifecycleAdmitted:powerModule.isSharedPowerLifecycleAdmitted,sharedPowerWriteScope:powerModule.sharedPowerWriteScope},
-    './powerResume':load('src/bridge/powerResume.ts'),
+    './powerLifecycleState':powerPort,
+    './powerResume':load('src/bridge/powerResume.ts'),'./settingsRepository':repository,
     './monitorData':{subscribeMonitorControlSnapshot:cb=>{configMonitors.add(cb);return()=>configMonitors.delete(cb);}},
     './monitorSnapshotSignals':load('src/bridge/monitorSnapshotSignals.ts',{'./monitorFrameTime':load('src/bridge/monitorFrameTime.ts'),'./monitorCoreTiles':load('src/bridge/monitorCoreTiles.ts')}),
     './autofloat':{setFloatRtssLinked(){},getFloatInfo:()=>({enabled:false})},
@@ -270,41 +275,46 @@ await check('后台覆盖确认后注销重试；两分钟空闲不再读输入�
     f.stop(); f.assertClosed();
   }
 });
-await check('权威输入提交事件刷新follow覆盖；自身CAS通知合并并回到零重试', async () => {
+await check('权威输入提交只更新全局设置；不创建输入覆盖重试', async () => {
   const f = await fixture({ config: { entries: { 'a.exe': profile('follow', 'on') } } });
-  assert.equal(f.settings.gameOverride.outputTarget.persona, 'disabled');
+  assert.equal(f.settings.outputTarget.persona, 'disabled');
   await f.nativeInputCommit({
     outputTarget: { persona: 'elite', buttonMappingEnabled: true },
     gyroMotion: { gyroMultiplier: 4 },
   });
-  assert.equal(f.settings.gameOverride.outputTarget.persona, 'elite');
-  assert.equal(f.settings.gameOverride.gyroMotion.gyroMultiplier, 4);
+  assert.equal(f.settings.outputTarget.persona, 'elite');
+  assert.equal(f.settings.gyroMotion.gyroMultiplier, 4);
+  assert.equal(f.settings.gameOverride, undefined);
   assert(!f.scheduled.has('game-input-overlay-retry'));
-  const before = { ...f.reads }; await f.pollRetries(); assert.deepEqual(f.reads, before);
   f.stop();
 });
-await check('未解决的覆盖仍有后台重试；归还后晚到通知不能重新登记', async () => {
+await check('已移除的游戏输入 overlay owner 不订阅、不锁定且不重试', async () => {
   const f = await fixture({ writeFailures: 3 });
-  assert(f.scheduled.has('game-input-overlay-retry'));
-  const late = [...f.inputListeners];
-  await f.pollRetries(); assert(f.settings.gameOverride); assert(!f.scheduled.has('game-input-overlay-retry'));
-  f.stop(); const before = { ...f.reads };
-  for (const cb of late) cb(); await flush();
-  assert.deepEqual(f.reads, before); assert(!f.scheduled.has('game-input-overlay-retry'));
+  assert.equal(f.input.buildGameInputOverlay(base(), profile('elite','on'), 'A', 'S'), null);
+  assert.equal(f.locked.locked, false);
+  assert.equal(f.inputListeners.size, 0);
+  assert(!f.scheduled.has('game-input-overlay-retry'));
+  assert.equal(f.settings.gameOverride, undefined);
+  f.stop(); assert.equal(f.inputListeners.size, 0);
 });
 await check('策略忙碌与电源未就绪保留后台重试；解除后确认并注销', async () => {
   for (const options of [{quickBusy:true}, {powerPhase:'resuming'}, {coreProbeFailures:1}]) {
-    const f = await fixture(options);
+    const f = await fixture({...options,logicalRuntimeClock:true});
+    await f.emit(A);
     assert(f.scheduled.has('game-policy-runtime-retry'));
     f.quickBusy=false; f.powerPhase='ready'; await f.pollRetries();
-    assert(!f.scheduled.has('game-policy-runtime-retry'));
+    await f.tick(3000); await f.pollRetries();
+    await f.tick(7000); await f.pollRetries();
+    assert(!f.scheduled.has('game-policy-runtime-retry'),JSON.stringify({options,resident:f.residentState(),calls:f.calls}));
     const before = JSON.stringify(f.calls); const reads = { ...f.reads };
     for (let i=0;i<60;i++) await f.pollRetries();
     assert.equal(JSON.stringify(f.calls),before); assert.deepEqual(f.reads,reads); f.stop();
   }
 });
 await check('已确认策略遇新专属变化时重新登记；停止后的旧retry不复活', async () => {
-  const f = await fixture(); assert(!f.scheduled.has('game-policy-runtime-retry'));
+  const f = await fixture({logicalRuntimeClock:true});
+  await f.emit(A); await f.tick(3000); await f.pollRetries(); await f.tick(7000); await f.pollRetries();
+  assert(!f.scheduled.has('game-policy-runtime-retry'));
   f.quickBusy=true; await f.changeEntry('a.exe', {...profile('elite','off'), ac:{cpuPreset:'balanced'}});
   assert(f.scheduled.has('game-policy-runtime-retry'));
   const late = [...f.scheduled.values()]; f.stop();
@@ -312,98 +322,104 @@ await check('已确认策略遇新专属变化时重新登记；停止后的旧r
   for (const task of late) await task.run(); await flush();
   assert.equal(JSON.stringify(f.calls),before); assert.deepEqual(f.reads,reads); assert.equal(f.scheduled.size,0);
 });
-await check('专属覆盖只写overlay；页面本机设置和预设快照逐字节不变', async () => {
+await check('专属输入条目不覆盖全局输入设置', async () => {
   const f = await fixture();
   assert.equal(f.settings.outputTarget.persona, 'disabled'); assert.equal(f.settings.gyroMotion.enabled, false);
-  assert.equal(f.settings.gameOverride.outputTarget.persona, 'steamdeck'); assert.equal(f.settings.gameOverride.gyroMotion.enabled, true);
-  assert.equal(f.settings.gameOverride.gyroMotion.motionTrigger, 'LT'); assert.equal(f.settings.gameOverride.gyroMotion.motionMode, 'on');
+  assert.equal(f.settings.gameOverride, undefined);
   assert.deepEqual(f.settings.outputTarget, base().outputTarget); assert.deepEqual(f.settings.gyroMotion, base().gyroMotion);
-  assert(f.locked.locked); assert(f.calls.cas.every(patch => !patch.outputTarget && !patch.gyroMotion)); f.stop();
+  assert.equal(f.locked.locked, false); assert.deepEqual(f.calls.cas, []); f.stop();
 });
 await check('策略与唯一源即时退出及回归；本机配置不改且等待不会重放', async () => {
   const f = await fixture(); await f.emit(null);
-  assert.equal(f.target.getPolicyGame(),null); assert.equal(f.settings.gameOverride,null); assert(!f.locked.locked);
+  assert.equal(f.target.getPolicyGame(),null); assert.equal(f.settings.gameOverride,undefined); assert(!f.locked.locked);
   assert.deepEqual(f.settings.outputTarget,base().outputTarget); assert.deepEqual(f.settings.gyroMotion,base().gyroMotion);
   const exited=JSON.stringify(f.calls); await f.tick(9999); assert.equal(JSON.stringify(f.calls),exited);
-  await f.emit(A); assert.equal(f.target.getPolicyGame().pid,A.pid); assert(f.locked.locked);
+  await f.emit(A); assert.equal(f.target.getPolicyGame().pid,A.pid); assert(!f.locked.locked);
   const returned=JSON.stringify(f.calls); await f.tick(20000); assert.equal(JSON.stringify(f.calls),returned); f.stop();
 });
-await check('权威退出立即统一恢复普通策略、清除overlay和页面锁', async () => {
-  const f = await fixture(); await f.emit(null);
-  assert.equal(f.target.getPolicyGame(), null); assert.equal(f.settings.gameOverride, null); assert(!f.locked.locked);
+await check('权威退出立即统一恢复普通策略且不改全局输入', async () => {
+  const f = await fixture(); await f.emit(A); await f.emit(null);
+  assert.equal(f.target.getPolicyGame(), null); assert.equal(f.settings.gameOverride, undefined); assert(!f.locked.locked);
   assert.deepEqual(f.calls.performance, [101, null]); assert.deepEqual(f.settings.outputTarget, base().outputTarget);
   assert.deepEqual(f.settings.gyroMotion, base().gyroMotion); f.stop();
 });
-await check('A→B立即同源；B的follow从本机基线合成而不是继承A', async () => {
-  const f = await fixture(); await f.emit(B); assert.equal(f.target.getPolicyGame().pid,B.pid);
-  assert.equal(f.settings.gameOverride.outputTarget.persona, 'disabled'); assert.equal(f.settings.gameOverride.gyroMotion.activePreset, 'racing');
+await check('A→B立即切换策略身份且不生成输入 overlay', async () => {
+  const f = await fixture(); await f.emit(A); await f.emit(B); assert.equal(f.target.getPolicyGame().pid,B.pid);
+  assert.equal(f.settings.gameOverride, undefined); assert(!f.locked.locked);
+  assert.deepEqual(f.settings.outputTarget,base().outputTarget); assert.deepEqual(f.settings.gyroMotion,base().gyroMotion);
   assert.deepEqual(f.calls.performance, [101, 202]); const applied=JSON.stringify(f.calls);
   await f.tick(10000); assert.equal(JSON.stringify(f.calls),applied); f.stop();
 });
 await check('IPC失败不能制造退出；只有成功权威空结果才恢复', async () => {
-  const f = await fixture(); f.strictFailure = true; await assert.rejects(f.target.refreshPolicyGameStrict(),/transport/); await f.tick(10000);
-  assert.equal(f.target.getPolicyGame().pid, 101); assert(f.locked.locked);
-  f.strictFailure = false; await f.emit(null); assert.equal(f.target.getPolicyGame(), null); assert(!f.locked.locked); f.stop();
+  const f = await fixture(); await f.emit(A); f.strictFailure = true; await assert.rejects(f.target.refreshPolicyGameStrict(),/transport/); await f.tick(10000);
+  assert.equal(f.target.getPolicyGame().pid, 101); assert(!f.locked.locked);
+  f.strictFailure = false; await f.emit(null); assert.equal(f.target.getPolicyGame(), null); assert.equal(f.settings.gameOverride,undefined); f.stop();
 });
-await check('首次IPC失败且后续仍无游戏时也能初始化并清理旧会话overlay', async () => {
+await check('首次IPC失败时旧游戏 overlay 仅作为惰性兼容数据保留', async () => {
   const initial = base(); initial.gameOverride = {identity:'old',sessionId:'old-owner',outputTarget:{persona:'elite'},gyroMotion:{enabled:true}};
   const f = await fixture({raw:null,strictFailure:true,input:initial});
   assert(!f.target.isPolicyGameInitialized()); assert.equal(f.calls.cas.length,0);
   f.strictFailure=false; await f.retry();
-  assert(f.target.isPolicyGameInitialized()); assert.equal(f.settings.gameOverride,null); assert(!f.locked.locked); f.stop();
+  assert(f.target.isPolicyGameInitialized()); assert.deepEqual(f.settings.gameOverride,initial.gameOverride);
+  assert.equal(f.input.effectiveInputPersona(f.settings),'disabled'); assert(!f.locked.locked); assert.equal(f.calls.cas.length,0); f.stop();
 });
-await check('CAS冲突可重试；输入字段接管期间原子拒绝本机写入', async () => {
-  const f = await fixture({ conflicts: 1 }); assert(f.locked.locked);
+await check('游戏运行期间全局输入 CAS 仍可用且不受 overlay 锁定', async () => {
+  const f = await fixture({ conflicts: 1 }); assert(!f.locked.locked);
   const r = repo.evaluateInputCas(f.settings, f.settings.revision, { outputTarget: { persona: 'elite' } });
-  assert(!r.ok); assert.equal(r.reason, 'game-override-active');
+  assert(r.ok);
   const allowed = repo.evaluateInputCas(f.settings, f.settings.revision, { diagnostics: { verbose: true } }); assert(allowed.ok); f.stop();
 });
-await check('overlay写入/清除失败保留页面锁与本机值，常驻重试成功后才解锁', async () => {
-  const f=await fixture({writeFailures:3}); assert(f.locked.locked); assert.equal(f.calls.cas.length,0);
+await check('旧 overlay 写入故障不影响全局输入或注册 overlay 重试', async () => {
+  const f=await fixture({writeFailures:3}); assert(!f.locked.locked); assert.equal(f.calls.cas.length,0);
   assert.deepEqual(f.settings.outputTarget,base().outputTarget);
-  await f.retry(); assert(f.settings.gameOverride); f.failWrites(3); await f.emit(null); await f.tick(10000);
-  assert(f.settings.gameOverride); assert(f.locked.locked); await f.retry();
-  assert.equal(f.settings.gameOverride,null); assert(!f.locked.locked); f.stop();
+  await f.retry(); assert.equal(f.settings.gameOverride,undefined); f.failWrites(3); await f.emit(null); await f.tick(10000);
+  assert.equal(f.settings.gameOverride,undefined); assert(!f.locked.locked); assert(!f.scheduled.has('game-input-overlay-retry')); f.stop();
 });
 await check('本机persona不支持陀螺仪时，专属不能错误开启虚拟输出', async () => {
   const f = await fixture(); const overlay = f.input.buildGameInputOverlay(base(), profile('disabled', 'fps'), 'A', 'S');
-  assert.equal(overlay.outputTarget.persona, 'disabled'); assert.equal(overlay.gyroMotion.enabled, false); f.stop();
+  assert.equal(overlay, null); assert.equal(f.input.effectiveInputPersona(f.settings),'disabled'); f.stop();
 });
 await check('专属配置显式改动立即生效；输入改动不重放CPU/核心', async () => {
   const f = await fixture(); const before = f.calls.performance.length, core = f.calls.clearCore;
   await f.changeEntry('a.exe', profile('elite', 'off'));
-  assert.equal(f.settings.gameOverride.outputTarget.persona, 'elite'); assert.equal(f.calls.performance.length, before); assert.equal(f.calls.clearCore, core);
-  await f.changeEntry('a.exe', profile()); assert.equal(f.settings.gameOverride, null); assert(!f.locked.locked); f.stop();
+  assert.equal(f.settings.gameOverride, undefined); assert.equal(f.settings.outputTarget.persona,'disabled');
+  assert.equal(f.calls.performance.length, before); assert.equal(f.calls.clearCore, core);
+  await f.changeEntry('a.exe', profile()); assert.equal(f.settings.gameOverride, undefined); assert(!f.locked.locked); f.stop();
 });
 await check('旧核心策略不再写入；独立超线程随唯一身份切换且等待不重放', async () => {
   const f = await fixture({ config: { entries: { 'a.exe': { ...profile('steamdeck','fps'), corePolicyEnabled: true, corePolicyMode: 'only-big', hyperThreadPolicyEnabled: true, hyperThreadPolicy: 'off' } } } });
+  await f.emit(A);
   assert.deepEqual(f.calls.core, [[101,'default','off']]); const clears = f.calls.clearCore;
   await f.emit(B); assert.equal(f.target.getPolicyGame().pid,B.pid); assert.equal(f.calls.clearCore, clears+1); await f.emit(A); assert.equal(f.calls.core.length,2); const applied=JSON.stringify(f.calls); await f.tick(10000); assert.equal(JSON.stringify(f.calls),applied); f.stop();
 });
-await check('旧版inputRestore先修复本机快照，再进入独立overlay', async () => {
+await check('旧版 inputRestore 作为惰性兼容数据不覆盖全局输入', async () => {
   const original = base(); const overwritten = structuredClone(original);
   overwritten.outputTarget = { ...original.outputTarget, persona: 'steamdeck', buttonMappingEnabled: true, gyroEnabled: true };
   overwritten.gyroMotion = { ...original.gyroMotion, enabled: true, activePreset: 'fps' };
   const restore = { persona: 'disabled', buttonMappingEnabled: false, gyroEnabled: false, motionEnabled: false, gyroMotion: original.gyroMotion };
   const f = await fixture({ input: overwritten, config: { inputRestore: restore } }); await f.retry();
-  assert(!f.config.inputRestore); assert.deepEqual(f.settings.outputTarget, original.outputTarget); assert.deepEqual(f.settings.gyroMotion, original.gyroMotion); assert(f.locked.locked);
-  assert(f.casAdmissions.some(a=>a.patch.legacyGameRestoreId));assert(f.casAdmissions.every(a=>a.options?.inputRuntimePower?.generation===100&&a.options.inputRuntimePower.observedNotificationSequence===1),'legacy restore or overlay dropped public runtime power');f.stop();
+  assert.deepEqual(f.config.inputRestore,restore); assert.deepEqual(f.settings.outputTarget, overwritten.outputTarget);
+  assert.deepEqual(f.settings.gyroMotion, overwritten.gyroMotion); assert(!f.locked.locked);
+  assert.equal(f.calls.cas.length,0); f.stop();
 });
 await check('停止订阅后，在飞旧异步任务不再落盘', async () => {
   const f = await fixture(); await f.blockConfig(); const count = f.calls.cas.length;
   const promise = f.retry(); await flush(); f.stop(); await f.unblockConfig(); await promise;
   assert.equal(f.calls.cas.length, count);
 });
-await check('overlay原子替换并参与配置哈希；退出不需要写回本机', async () => {
+await check('输入 CAS 丢弃旧游戏 overlay；哈希只随全局输入变化', async () => {
   const current = base(); const old = { identity: 'A', outputTarget: { persona: 'steamdeck' }, gyroMotion: { enabled: true, uniqueOld: 42 } };
   const r1 = repo.evaluateInputCas(current, current.revision, { gameOverride: old }); assert(r1.ok);
-  const r2 = repo.evaluateInputCas(r1.value, r1.revision, { gameOverride: { identity: 'B', outputTarget: { persona: 'elite' }, gyroMotion: { enabled: false } } }); assert(r2.ok);
-  assert(!('uniqueOld' in r2.value.gameOverride.gyroMotion)); assert.notEqual(r1.value.pendingConfigHash, r2.value.pendingConfigHash);
-  const r3 = repo.evaluateInputCas(r2.value, r2.revision, { gameOverride: null }); assert(r3.ok); assert.deepEqual(r3.value.outputTarget, current.outputTarget);
+  assert.equal(r1.value.gameOverride,null);
+  const r2 = repo.evaluateInputCas(r1.value, r1.revision, { gameOverride: { identity: 'B' }, outputTarget:{persona:'elite'} }); assert(r2.ok);
+  assert.equal(r2.value.gameOverride,null); assert.notEqual(r1.value.pendingConfigHash, r2.value.pendingConfigHash);
+  const r3 = repo.evaluateInputCas(r2.value, r2.revision, { gameOverride: old }); assert(r3.ok);
+  assert.equal(r3.value.gameOverride,null); assert.deepEqual(r3.value.outputTarget, r2.value.outputTarget);
 });
 await check('queued CAS在磁盘读取后复核取消条件，旧任务不落盘', async () => {
   let current = true, releaseRead, writes = 0;
   const durable = load('src/bridge/settingsRepository.ts', { './controllerPersona': personas, './bootModeGlobalPreferences': load('src/bridge/bootModeGlobalPreferences.ts',{'./inputConfigHash':hash,'./settingsBaseline':baseline}), './bootModeSharedShortcuts': shortcuts, './settingsBaseline': baseline, './settingsSnapshot': load('src/bridge/settingsSnapshot.ts'), './inputStartupPolicy': load('src/bridge/inputStartupPolicy.ts', { './controllerPersona': personas }), './inputConfigHash': hash, './hcInputUtils': hc, './quickAppDefaults': load('src/bridge/quickAppDefaults.ts'),
+    './powerLifecycleState':repositoryPower,
     './api': { fs: { exists: async () => true, readTextFile: async () => new Promise(resolve => { releaseRead = resolve; }) },
       settingsStore: { write: async () => { writes++; return true; } } } });
   durable.setSettingsDirectory(String.raw`C:\SOFT\YeMan\PowerControl`);
@@ -412,32 +428,36 @@ await check('queued CAS在磁盘读取后复核取消条件，旧任务不落盘
   await flush(); assert(releaseRead); current = false; releaseRead(JSON.stringify(document));
   const result = await pending; assert.equal(result.reason, 'cancelled'); assert.equal(writes, 0);
 });
-await check('关闭订阅时已进入CAS队列的overlay提交被取消', async () => {
-  const f = await fixture(); await f.blockCas(); const count = f.calls.cas.length;
-  await f.changeEntry('a.exe', profile('elite', 'off')); f.stop(); await f.unblockCas();
-  assert.equal(f.calls.cas.length, count); assert.equal(f.settings.gameOverride.outputTarget.persona, 'steamdeck');
+await check('停止 overlay owner 后更改游戏资料不产生输入 CAS', async () => {
+  const f = await fixture(); const count = f.calls.cas.length;
+  await f.changeEntry('a.exe', profile('elite', 'off')); f.stop();
+  assert.equal(f.calls.cas.length, count); assert.equal(f.settings.gameOverride,undefined);
+  assert.deepEqual(f.settings.outputTarget,base().outputTarget);
 });
-await check('旧快照清理失败重试不再覆写已修复后的本机新编辑', async () => {
+await check('旧 inputRestore 不写回全局设置且不阻断用户编辑', async () => {
   const original = base(), overwritten = structuredClone(original);
   overwritten.outputTarget.persona = 'steamdeck'; overwritten.gyroMotion.enabled = true;
   const restore = { persona:'disabled', buttonMappingEnabled:false, gyroEnabled:false, motionEnabled:false, gyroMotion:original.gyroMotion };
-  const f = await fixture({ input:overwritten, config:{inputRestore:restore}, clearRestoreFailures:1 });
-  assert(f.config.inputRestore); assert.equal(f.settings.gameOverride, null);
+  const f = await fixture({ input:overwritten, config:{inputRestore:restore} });
+  assert.deepEqual(f.config.inputRestore,restore); assert.equal(f.settings.gameOverride, undefined);
   const edited = await f.repository.compareAndSwapInputSettings(f.settings.revision, { gyroMotion:{gyroMultiplier:4} }); assert(edited.ok);
-  await f.retry(); assert(!f.config.inputRestore); assert.equal(f.settings.gyroMotion.gyroMultiplier, 4); assert(f.locked.locked); f.stop();
+  await f.retry(); assert.deepEqual(f.config.inputRestore,restore); assert.equal(f.settings.outputTarget.persona,'steamdeck');
+  assert.equal(f.settings.gyroMotion.gyroMultiplier, 4); assert(!f.locked.locked); f.stop();
 });
-await check('已禁用条目、同值覆盖和无效会话的输入接管边界', async () => {
+await check('旧 overlay 兼容 API 对禁用条目和无效会话始终关闭', async () => {
   const f = await fixture();
   assert.equal(f.input.buildGameInputOverlay(base(), {...profile('elite','on'),enabled:false}, 'A', 'S'), null);
   assert.equal(f.input.buildGameInputOverlay(base(), profile('elite','on'), 'A', ''), null);
-  await f.changeEntry('a.exe', profile('disabled','off')); assert(f.locked.locked);
-  assert.deepEqual(f.settings.gameOverride.outputTarget, base().outputTarget);
+  await f.changeEntry('a.exe', profile('disabled','off')); assert(!f.locked.locked);
+  assert.equal(f.settings.gameOverride,undefined); assert.deepEqual(f.settings.outputTarget, base().outputTarget);
   assert.equal(f.input.effectiveInputPersona({...f.settings,gameOverride:{sessionId:'old-session',outputTarget:{persona:'elite'}}}), 'disabled');
   f.stop();
 });
-await check('真实顶部入口复用连续性能面板且不再保留旧核心策略保存函数', async () => {
+await check('顶部游戏专属入口只管理专属条目且没有旧输入或核心写入', async () => {
   const source = fs.readFileSync(path.join(root,'src/components/GameCustomProfilePanel.vue'),'utf8');
-  assert.match(source, /<ContinuousPerformancePanel[^>]+scope=\"dedicated\"/);
+  assert.match(source, /data-gp-custom-entry/);
+  assert.match(source, /<GameProfileRemoveDialog/);
+  assert(!source.includes('ContinuousPerformancePanel'));
   assert(!source.includes('saveGameCustomPatch('));
   assert(!source.includes('selectCorePolicyMode'));
   assert(!source.includes('corePolicyMode'));
@@ -449,7 +469,8 @@ await check('同会话native开机基线不被旧游戏恢复快照覆盖', asyn
   const restore = {persona:'steamdeck',buttonMappingEnabled:true,gyroEnabled:true,motionEnabled:true,gyroMotion:{...base().gyroMotion,enabled:true}};
   const f = await fixture({raw:null,input:initial,config:{inputRestore:restore}});
   assert.deepEqual(f.settings.outputTarget,initial.outputTarget); assert.deepEqual(f.settings.gyroMotion,initial.gyroMotion);
-  assert.equal(f.settings.startupAppliedSession,'native-session-1');assert(!f.config.inputRestore);f.stop();
+  assert.equal(f.settings.startupAppliedSession,'native-session-1');assert.deepEqual(f.config.inputRestore,restore);
+  assert.equal(f.settings.gameOverride,undefined);assert.equal(f.calls.cas.length,0);f.stop();
 });
 
 if(inputOwnerOnly)await check('公共睡眠配置：同一读结果隔离显示降级与运行拒绝且有效备份空配置可用',async()=>{
@@ -470,15 +491,25 @@ if(inputOwnerOnly)await check('公共睡眠配置：真实配置读取失败不�
  for(const kind of only==='resident-all'?kinds.filter(k=>k.startsWith('resident')):only?[only]:kinds){
   const f=await fixture({actualConfig:true,actualConfigResident:kind.startsWith('resident'),config:{entries:{'a.exe':{...profile('steamdeck','fps'),hyperThreadPolicyEnabled:true,hyperThreadPolicy:'off'}}}});
   try{
-   await flush();await f.pokeRetry();await flush();assert.equal(f.settings.gameOverride?.outputTarget.persona,'steamdeck','actual config source did not establish initial overlay');
-   if(kind.startsWith('resident')){assert(f.residentState().appliedCore&&f.residentState().appliedFrames,'actual resident did not establish healthy policy');assert.equal(f.calls.core.at(-1)?.[2],'off');}
-   const prior=JSON.stringify(f.settings.gameOverride),priorCalls=JSON.stringify(f.calls);f.actualConfig.setFault(kind.split('-')[1]);
+   const prior=JSON.stringify(f.settings),resident=kind.startsWith('resident');
+   await f.retry();await f.pokeRetry();
+   if(resident){assert(f.residentState().appliedCore&&f.residentState().appliedFrames,'actual resident did not establish healthy policy');assert.equal(f.calls.core.at(-1)?.[2],'off');assert.equal(f.calls.frameApplies,1);}
+   const priorCalls=JSON.stringify(f.calls);f.actualConfig.setFault(kind.split('-')[1]);
    await f.broadcastPower({notificationPending:true,hardwareWritesAllowed:false,publicationRevision:2,observedNotificationSequence:2});await f.broadcastPower({generation:101,notificationPending:false,hardwareWritesAllowed:true,publicationRevision:3});await flush();await f.pokeRetry();await flush();
-   assert.equal(f.actualConfig.readState.status,'runtime-fallback');assert.equal(JSON.stringify(f.settings.gameOverride),prior,'failed config read cleared the admitted input overlay');
-   assert(f.locked.locked);assert(f.state().dirty,'failed config read permanently acknowledged input work');assert(f.scheduled.has('game-input-overlay-retry'),'failed config read removed original retry');
-   if(kind.startsWith('resident')){assert.equal(JSON.stringify(f.calls),priorCalls,'failed config read dispatched or acknowledged a resident policy');assert(f.residentState().dirty||f.residentState().tdpPending,'failed config read cleared resident pending work');assert(f.scheduled.has('game-policy-runtime-retry'),'failed config read removed resident original retry');}
-   f.actualConfig.recover();await f.pokeRetry();await flush();await f.pokeRetry();await flush();assert.equal(f.actualConfig.readState.status,'ready');assert.equal(f.settings.gameOverride.outputTarget.persona,'elite','original retry did not recover without a new config event');assert(!f.scheduled.has('game-input-overlay-retry'));assert.equal(f.actualConfig.writes.length,0);
-   inputOwnerEvidence.push({kind,actualConfigService:true,pass:true,originalRetryMs:2000,finalInput:f.state(),finalResident:f.residentState()});
+   if(!resident)await assert.rejects(f.actualConfigService.loadGameCustomConfig('ensure',{requireReady:true}),/可靠读取/);
+   assert.equal(f.actualConfig.readState.status,'runtime-fallback');assert.equal(JSON.stringify(f.settings),prior);
+   assert.equal(f.locked.locked,false);assert(!f.scheduled.has('game-input-overlay-retry'));
+   if(resident){assert.equal(JSON.stringify(f.calls),priorCalls,'failed config read dispatched or acknowledged a resident policy');assert(f.residentState().dirty||f.residentState().tdpPending,'failed config read cleared resident pending work');assert.equal(f.scheduled.get('game-policy-runtime-retry')?.ms,2000);}
+   f.actualConfig.recover();
+   if(resident){
+    const recovered=JSON.parse(f.actualConfig.store.get(f.actualConfig.file));recovered.entries['a.exe'].hyperThreadPolicyEnabled=false;
+    f.actualConfig.store.set(f.actualConfig.file,JSON.stringify(recovered));
+    await f.pokeRetry();await f.pokeRetry();
+    assert.equal(f.calls.clearCore,1,'the original retry did not apply the recovered core policy');
+    assert.equal(f.calls.frameApplies,2,'the original retry did not restore the wake frame policy exactly once');
+   }else await f.actualConfigService.loadGameCustomConfig('ensure',{requireReady:true});
+   assert.equal(f.actualConfig.readState.status,'ready');assert.equal(JSON.stringify(f.settings),prior);assert.equal(f.calls.cas.length,0);assert.equal(f.actualConfig.writes.length,0);
+   inputOwnerEvidence.push({kind,actualConfigService:true,pass:true,inputRemainedUnchanged:true,originalRetryMs:resident?2000:null,finalResident:f.residentState()});
   }finally{f.stop();await flush();f.assertClosed();}
  }
 });
@@ -572,7 +603,17 @@ if(inputOwnerOnly)await check('公共睡眠输入覆盖：配置设置CAS和旧f
 if (!inputRuntimeOnly && !inputOwnerOnly) {
 currentSection = 'ui';
 // Actual compiled pages with in-memory renderer: no WebView, real hardware, process or disk calls.
-function element(type, text = '') { return { type, text, style:{display:''}, props: {}, children: [], parent: null, get textContent() { return this.text + this.children.map(n => n.textContent).join(''); } }; }
+class FixtureHTMLElement {}
+class FixtureHTMLButtonElement extends FixtureHTMLElement {}
+class FixtureHTMLInputElement extends FixtureHTMLElement {}
+function element(type, text = '') {
+  const node = { type, text, style:{display:''}, props: {}, children: [], parent: null,
+    contains(candidate) { return this === candidate || this.children.some(child => child.contains(candidate)); },
+    get isConnected() { return this.type === 'root' || this.parent?.isConnected === true; },
+    get textContent() { return this.text + this.children.map(n => n.textContent).join(''); } };
+  Object.setPrototypeOf(node, (type === 'button' ? FixtureHTMLButtonElement : type === 'input' ? FixtureHTMLInputElement : FixtureHTMLElement).prototype);
+  return vue.markRaw(node);
+}
 const uiBody=element('body');
 const renderer = vue.createRenderer({
   querySelector:selector=>{assert.equal(selector,'body');return uiBody;},
@@ -596,7 +637,7 @@ async function pageFixture(file, initial = base()) {
     setTimeout(fn,ms){const id=++seq;timers.set(id,{fn,at:now+Math.max(0,Number(ms)||0)});return id;},
     clearTimeout(id){timers.delete(id);} };
   const document = { addEventListener(){}, removeEventListener(){}, querySelector:()=>null, activeElement:null };
-  const clock = {window,document,performance:{now:()=>now},setTimeout:window.setTimeout,clearTimeout:window.clearTimeout,
+  const clock = {window,document,HTMLElement:FixtureHTMLElement,HTMLButtonElement:FixtureHTMLButtonElement,HTMLInputElement:FixtureHTMLInputElement,performance:{now:()=>now},setTimeout:window.setTimeout,clearTimeout:window.clearTimeout,
     requestAnimationFrame:fn=>window.setTimeout(fn,16),cancelAnimationFrame:window.clearTimeout};
   const subscribe = (listeners,cb) => { listeners.add(cb); return ()=>listeners.delete(cb); };
   const snapshots = load('src/bridge/settingsSnapshot.ts');
@@ -653,6 +694,7 @@ async function pageFixture(file, initial = base()) {
     async clearGameInputRestoreSnapshot(){throw Error('Legacy restore is outside the UI scope');},
   };
   const pageIpc = {
+    isNativeRuntime:false,
     setGyroTelemetryInterest:()=>{},
     getLastGamepadState:()=>null,
     on:(name,cb)=>{if(!ipcListeners.has(name))ipcListeners.set(name,new Set());return subscribe(ipcListeners.get(name),cb);},
@@ -675,6 +717,7 @@ async function pageFixture(file, initial = base()) {
     '@/scheduler':{registerScheduledTask(){throw Error('Resident overlay scheduling is outside UI-only');}},
   },clock);
   const editor = load('src/bridge/gameInputEditor.ts', {
+    './gyroPresetModel':load('src/bridge/gyroPresetModel.ts'),
     './settingsSnapshot':snapshots,'./settingsRepository':settingsPort,'./performanceSchedule':perfPort,
     './gamePolicyTarget':policyPort,'./gameInputOverride':overlay,
     './gamedetect':{detectedGameName:target=>target?.title||target?.name||''}, // explicit in-memory identity label
@@ -682,10 +725,18 @@ async function pageFixture(file, initial = base()) {
   const virtualTargetPolicy=load('src/bridge/virtualTargetPolicy.ts');
   const radialAvailability=load('src/radial/availability.ts');
   const radialTestingState=load('src/radial/testingState.ts',{'./availability':radialAvailability});
-  const controllerShortcutRules=load('src/bridge/controllerShortcutRules.ts',{'./controllerPersona':personas,'../radial/testingState':radialTestingState});
+  const shortcutSequenceStub={parseKeyboardSequence:()=>null};
+  const shortcutRulesSeed=load('src/bridge/controllerShortcutRules.ts',{'./controllerPersona':personas,'./controllerKeyboardSequence':shortcutSequenceStub,'../radial/testingState':radialTestingState});
+  const keyboardSequence=load('src/bridge/controllerKeyboardSequence.ts',{'./controllerShortcutRules':shortcutRulesSeed});
+  const controllerShortcutRules=load('src/bridge/controllerShortcutRules.ts',{'./controllerPersona':personas,'./controllerKeyboardSequence':keyboardSequence,'../radial/testingState':radialTestingState});
   const mousePresentation=load('src/bridge/mouseModePresentation.ts');
   const imports = {
+    '@/bridge/gyroPresetModel':load('src/bridge/gyroPresetModel.ts'),'@/bridge/settingsBaseline':baseline,
     '@/bridge/controllerPersona':personas,'@/bridge/settingsRepository':settingsPort,'@/bridge/ipc':pageIpc,
+    '@/bridge/keyFeedback':{captureKeyFeedbackPopupActivation:()=>null,feedbackOnChange:()=>{},feedbackOnGamepadReturn:()=>{},sendKeyFeedback:()=>{}},
+    '@/gamepad/controlScope':{gamepadTargetInCurrentLayer:()=>true,isControlAvailable:()=>true,topGamepadModal:()=>null},
+    '@/bridge/powerLifecycleState':{captureSharedPowerPublicationPermit:()=>null,getSharedPowerLifecycle:()=>null,gyroTelemetryReceiptCurrent:()=>false,onSharedPowerLifecycle:()=>()=>{},requestSharedPowerLifecycleReconcile:()=>{},requestSharedPowerLifecycleScopedReadback:async()=>null,sharedPowerOperationKey:()=>'',sharedPowerWriteScope:()=>null},
+    '@/bridge/inputShortcutRuntimeState':{onInputShortcutRuntime:()=>()=>{},useInputShortcutRuntime:()=>vue.shallowRef(null)},
     '@/bridge/performanceSchedule':perfPort,'@/bridge/gameInputEditor':editor,
     '@/bridge/gyroPresetSave':load('src/bridge/gyroPresetSave.ts',{'./gameInputEditor':editor,'./settingsBaseline':baseline}),
     '@/bridge/virtualTargetPolicy':virtualTargetPolicy,
@@ -711,7 +762,13 @@ async function pageFixture(file, initial = base()) {
   const layout={inheritAttrs:false,setup:(_,{attrs,slots})=>()=>vue.h('div',attrs,Object.values(slots).filter(slot=>typeof slot==='function').flatMap(slot=>slot()))};
   const child={inheritAttrs:false,props:['modelValue','disabled','label'],emits:['update:modelValue'],
     setup:(props,{emit,attrs})=>()=>vue.h('button',{...attrs,label:props.label,disabled:props.disabled,'data-stub-control':true,'data-stub-model':props.modelValue,onTestUpdate:value=>emit('update:modelValue',value)},String(props.modelValue??''))};
-  for(const name of ['ScreenTouchpadsSettings','ControllerShortcutsCard','ControllerFeedbackCapabilitiesCard','SteamDeckMouseSensitivity','SegButton','Slider','Toggle','Dropdown'])imports['@/components/'+name+'.vue']={__esModule:true,default:child};
+  for(const name of ['ScreenTouchpadsSettings','ControllerShortcutsCard','ControllerFeedbackCapabilitiesCard','SteamDeckMouseSensitivity','SegButton','Toggle','Dropdown'])imports['@/components/'+name+'.vue']={__esModule:true,default:child};
+  // Match Slider's edit-end-before-commit order without a browser or pointer capture.
+  imports['@/components/Slider.vue']={__esModule:true,default:{inheritAttrs:false,props:child.props,emits:['update:modelValue','commit'],
+    setup:(props,{emit,attrs})=>()=>vue.h('div',{label:props.label,disabled:props.disabled,'data-stub-control':true,
+      onTestUpdate:(value,panel)=>{const input=panel.children[0];const event={target:input,currentTarget:panel};
+        attrs['onGp:slider-edit-start']?.(event);emit('update:modelValue',value);
+        attrs['onGp:slider-edit-end']?.(event);emit('commit',value);}},[vue.h('input',{type:'range',disabled:props.disabled})])}};
   for(const name of ['ControllerChannelStatus','GameProfileRemoveDialog','UsbipUpgradeStatus','ControllerCalibrationCard','GyroInputOutputPreview','GyroSimulationWindow','GyroStatusPreview'])imports['@/components/'+name+'.vue']={__esModule:true,default:layout};
   imports['@/views/ControllerShortcutEditorView.vue']={__esModule:true,default:layout};
   imports['@/components/InlineIcon.vue']={__esModule:true,default:{setup:()=>()=>vue.h('span')}};
@@ -741,62 +798,61 @@ async function pageFixture(file, initial = base()) {
     enterDedicated,enterGlobal,
     holdNextGlobalCas(){assert(!casGate);let release;const promise=new Promise(resolve=>{release=resolve;});casGate={promise};return async()=>{release();await flush();};},
     async tick(ms){const end=now+ms;let calls=0;while(true){const due=[...timers].filter(([,t])=>t.at<=end).sort((a,b)=>a[1].at-b[1].at)[0];if(!due)break;assert(++calls<100,'bounded memory timer drain');const[id,timer]=due;now=timer.at;timers.delete(id);timer.fn();await flush();}now=end;await flush();},
-    unmount(){app.unmount();assert.equal(timers.size,0,'page timers disposed');assert([...ipcListeners.values()].every(set=>set.size===0),'page IPC subscriptions disposed');uiEvidence.push({page:file,globalCas:copy(globalCas),dedicatedWrites:copy(dedicatedWrites),refusals:copy(refusals),joy,ipcMethods:ipcCalls.map(call=>call.name),timersAfterUnmount:timers.size});},
+    unmount(){app.unmount();assert.equal(timers.size,0,'page timers disposed');assert([...ipcListeners.values()].every(set=>set.size===0),'page IPC subscriptions disposed');
+      if(uiOnly) uiEvidence.push({page:file,globalCas,dedicatedWrites,refusals,joy,ipcMethods:ipcCalls.map(call=>call.name),timersAfterUnmount:timers.size});},
   };
 }
-await check('真实控制器页面直接编辑游戏专属；公用不变且旧owner写入被拒绝', async()=>{
-  const f=await pageFixture('src/views/ButtonMappingView.vue'),baseBytes=JSON.stringify(f.settings);
+await check('控制器页面在游戏运行时仍只编辑全局输入', async()=>{
+  const f=await pageFixture('src/views/ButtonMappingView.vue');
   await f.enterDedicated();
-  assert(f.container.textContent.includes('专属模式'));assert(f.container.textContent.includes('Game A'));
-  assert(descendants(f.container).some(n=>n.props['aria-label']==='当前编辑专属游戏配置'));
+  assert(!f.container.textContent.includes('专属模式'));
+  assert(!descendants(f.container).some(n=>n.props['aria-label']==='当前编辑专属游戏配置'));
   const buttons=()=>descendants(f.container).filter(n=>n.type==='button'&&n.props.class?.includes('persona-btn'));
   assert(buttons().length>=4);assert(buttons().every(n=>!n.props.disabled));
   assert(buttons().find(n=>n.textContent==='关闭虚拟手柄').props.class.includes('active'));
-  buttons().find(n=>n.textContent==='SteamDeck').props.onClick();await flush();
-  assert.equal(f.config.entries['a.exe'].padPersona,'steamdeck');assert.equal(f.dedicatedWrites.length,1);
-  assert.equal(f.writes,0);assert.equal(f.globalCas.length,0);assert.equal(JSON.stringify(f.settings),baseBytes);assert.equal(f.joy,1);
+  const clickPersona=label=>{const button=buttons().find(n=>n.textContent===label);button.props.onClick({currentTarget:button});};
+  clickPersona('SteamDeck');await flush();
+  assert.equal(f.settings.outputTarget.persona,'steamdeck');assert.equal(f.dedicatedWrites.length,0);
+  assert.equal(f.writes,1);assert.equal(f.globalCas.length,1);assert.equal(f.joy,1);
   assert(buttons().find(n=>n.textContent==='SteamDeck').props.class.includes('active'));
-  buttons().find(n=>n.textContent==='关闭虚拟手柄').props.onClick();await flush();
+  clickPersona('关闭虚拟手柄');await flush();
   const off=await f.editor.readGameInputEditor();assert.equal(off.input.outputTarget.persona,'disabled');
   assert.equal(off.input.outputTarget.gyroEnabled,false);assert.equal(off.input.gyroMotion.enabled,false);
-  assert.equal(f.dedicatedWrites.length,2);assert.equal(JSON.stringify(f.settings),baseBytes);
-  await assert.rejects(f.perfPort.patchGameCustomProfile(off.target,{},undefined,{expectedEnabled:true,expectedInputRevision:'stale'}),/专属输入配置已变化/);
+  assert.equal(f.dedicatedWrites.length,0);assert.equal(f.writes,2);
   await f.enterDedicated(B);
-  await assert.rejects(f.editor.saveGameInputEditor(off,{outputTarget:{persona:'elite'}}),/当前编辑对象已变化/);
-  await assert.rejects(f.perfPort.patchGameCustomProfile(off.target,{},undefined,{expectedEnabled:true,expectedInputRevision:f.perfPort.gameProfileInputRevision(off.profile)}),/当前游戏已变化/);
-  assert.equal(f.dedicatedWrites.length,2);assert(f.dedicatedWrites.every(row=>row.target.exe==='a.exe'&&row.target.pid===A.pid));
-  assert.equal(f.globalCas.length,0);assert.equal(JSON.stringify(f.settings),baseBytes);
+  const accepted=await f.editor.saveGameInputEditor(off,{outputTarget:{persona:'elite'}});
+  assert(accepted.ok,'game identity changes do not retire the global input editor');
+  assert.equal(f.settings.outputTarget.persona,'elite');assert.equal(f.dedicatedWrites.length,0);
+  assert.equal(f.globalCas.length,3);assert.equal(f.writes,3);
   await f.enterGlobal();assert(!f.container.textContent.includes('专属模式'));assert(buttons().every(n=>!n.props.disabled));f.unmount();
 });
-await check('真实陀螺仪页面直接细调同一专属；公用预设不变且载入不自动保存', async()=>{
+await check('陀螺仪页面在游戏运行时仍只保存全局输入', async()=>{
   const initial=base();initial.outputTarget.persona='steamdeck';initial.outputTarget.buttonMappingEnabled=true;
   const f=await pageFixture('src/views/GyroMotionView.vue',initial),baseBytes=JSON.stringify(f.settings);
   await f.enterDedicated();await f.tick(5000);
-  assert(f.container.textContent.includes('专属模式'));assert(f.container.textContent.includes('Game A'));
+  assert(!f.container.textContent.includes('专属模式'));
   const nodes=descendants(f.container),power=nodes.filter(n=>n.type==='button'&&n.props.class?.includes('gyro-power-btn'));
   assert.equal(power.length,2);assert(!power[0].textContent.includes('已开启'));assert(!power[1].props.disabled);
   const controls=nodes.filter(n=>n.props['data-stub-control']);assert(controls.length>4);assert(controls.some(n=>!n.props.disabled));
   assert.equal(f.writes,0);assert.equal(f.dedicatedWrites.length,0);
   const slider=controls.find(n=>n.props.label==='陀螺仪权重【倍率】');assert(slider);assert(!slider.props.disabled);
-  slider.props.onTestUpdate(2.5);await flush();assert(f.timerCount>0);assert.equal(f.dedicatedWrites.length,0);
-  await f.tick(5000);assert.equal(f.dedicatedWrites.length,1);assert.equal(f.globalCas.length,0);
-  const saved=f.config.entries['a.exe'];assert.equal(saved.inputOverrides.gyroMotion.gyroWeight,2.5);
-  assert.equal(saved.inputOverrides.gyroMotion.presets.racing.gyroWeight,2.5);
+  slider.props.onTestUpdate(2.5,slider);await flush();assert(f.timerCount>0);assert.equal(f.dedicatedWrites.length,0);
+  await f.tick(5000);assert.equal(f.dedicatedWrites.length,0);assert.equal(f.globalCas.length,1);assert.equal(f.writes,1);
+  assert.equal(f.settings.gyroMotion.gyroWeight,2.5);
   const effective=await f.editor.readGameInputEditor();assert.equal(effective.input.gyroMotion.gyroWeight,2.5);
-  assert.equal(effective.input.gyroMotion.enabled,false);assert.equal(JSON.stringify(f.settings),baseBytes);
-  assert.equal(f.dedicatedWrites[0].target.exe,'a.exe');assert.equal(f.dedicatedWrites[0].target.pid,A.pid);
-  await f.enterGlobal();await f.tick(5000);assert.equal(f.dedicatedWrites.length,1);assert.equal(f.writes,0);assert.equal(JSON.stringify(f.settings),baseBytes);f.unmount();
+  assert.equal(effective.input.gyroMotion.enabled,false);assert.notEqual(JSON.stringify(f.settings),baseBytes);
+  await f.enterGlobal();await f.tick(5000);assert.equal(f.dedicatedWrites.length,0);assert.equal(f.writes,1);assert.equal(f.settings.gyroMotion.gyroWeight,2.5);f.unmount();
 });
 await check('运行手柄实际关闭→开启保留联动，关闭联动时不启gyro；切人格不重启已关闭gyro',async()=>{
   for(const linked of [true,false]) {
     const initial=base();initial.gyroMotion.virtualPadLink=linked;const memory=JSON.stringify(initial.gyroMotion.presets);
     const f=await pageFixture('src/views/ButtonMappingView.vue',initial);
-    const click=async label=>{descendants(f.container).find(n=>n.type==='button'&&n.props.class?.includes('persona-btn')&&n.textContent===label).props.onClick();await flush();};
+    const click=async label=>{const button=descendants(f.container).find(n=>n.type==='button'&&n.props.class?.includes('persona-btn')&&n.textContent===label);button.props.onClick({currentTarget:button});await flush();};
     await click('SteamDeck');assert.equal(f.settings.gyroMotion.enabled,linked);assert.equal(f.settings.outputTarget.gyroEnabled,linked);assert.equal(JSON.stringify(f.settings.gyroMotion.presets),memory);
     await click('关闭虚拟手柄');assert.equal(f.settings.gyroMotion.enabled,false);assert.equal(f.settings.outputTarget.gyroEnabled,false);f.unmount();
   }
   const initial=base();initial.outputTarget.persona='elite';initial.outputTarget.buttonMappingEnabled=true;initial.gyroMotion.virtualPadLink=true;
-  const f=await pageFixture('src/views/ButtonMappingView.vue',initial);descendants(f.container).find(n=>n.type==='button'&&n.props.class?.includes('persona-btn')&&n.textContent==='PS5').props.onClick();await flush();
+  const f=await pageFixture('src/views/ButtonMappingView.vue',initial);const button=descendants(f.container).find(n=>n.type==='button'&&n.props.class?.includes('persona-btn')&&n.textContent==='PS5');button.props.onClick({currentTarget:button});await flush();
   assert.equal(f.settings.gyroMotion.enabled,false);assert.equal(f.settings.outputTarget.gyroEnabled,false);f.unmount();
 });
 await check('开机手柄开启但gyro关闭：陀螺仪内页载入及专属切换不自动联动开启或保存', async () => {
@@ -810,23 +866,23 @@ await check('开机手柄开启但gyro关闭：陀螺仪内页载入及专属切
   await f.enterGlobal();await f.tick(5000);assert.equal(f.settings.gyroMotion.enabled,false);assert.equal(f.writes,0);
   assert.equal(f.globalCas.length,0);assert.equal(f.dedicatedWrites.length,0);f.unmount();
 });
-await check('owner切换取消陀螺仪排队保存；晚到公用CAS拒绝且回归后不重放', async()=>{
-  const f=await pageFixture('src/views/GyroMotionView.vue'),baseBytes=JSON.stringify(f.settings);
-  const slider=()=>descendants(f.container).find(n=>n.props['data-stub-control']&&n.props.label==='陀螺仪权重【倍率】');
-  assert(slider());slider().props.onTestUpdate(2.5);await flush();assert(f.timerCount>0);assert.equal(f.writes,0);
-  await f.enterDedicated();await f.tick(5000);assert.equal(f.writes,0);assert.equal(f.dedicatedWrites.length,0);
-  await f.enterGlobal();await f.tick(5000);assert.equal(f.writes,0);assert.equal(f.globalCas.length,0);
-  // Let the next original queued callback enter the real editor/global CAS, then
-  // move owner while persistence is held; commit must re-check isCurrent.
-  const release=f.holdNextGlobalCas();slider().props.onTestUpdate(2.7);await flush();await f.tick(3000);
-  assert.equal(f.pendingCas,1);assert.equal(f.globalCas.length,1);assert.equal(f.writes,0);
-  await f.enterDedicated(B);await release();await f.tick(5000);
-  assert.equal(f.globalCas[0].status,'CANCELLED');assert(f.refusals.includes('global-owner-cancelled'));
-  assert.equal(f.writes,0);assert.equal(f.dedicatedWrites.length,0);assert.equal(JSON.stringify(f.settings),baseBytes);
-  await f.enterGlobal();await f.tick(5000);assert.equal(f.globalCas.length,1);assert.equal(f.writes,0);assert.equal(f.dedicatedWrites.length,0);f.unmount();
+await check('游戏切换不取消全局陀螺仪保存；页面卸载取消在途 CAS', async()=>{
+  const f=await pageFixture('src/views/GyroMotionView.vue');
+  const adjust=value=>{const slider=descendants(f.container).find(n=>n.props['data-stub-control']&&n.props.label==='陀螺仪权重【倍率】');assert(slider);slider.props.onTestUpdate(value,slider);};
+  adjust(2.5);await flush();assert(f.timerCount>0);assert.equal(f.writes,0);
+  await f.enterDedicated();await f.tick(5000);assert.equal(f.writes,1);assert.equal(f.settings.gyroMotion.gyroWeight,2.5);
+  const release=f.holdNextGlobalCas();adjust(2.7);await flush();await f.tick(3000);
+  assert.equal(f.pendingCas,1);assert.equal(f.globalCas.length,2);
+  await f.enterDedicated(B);await f.enterGlobal();assert.equal(f.pendingCas,1);
+  const before=JSON.stringify(f.settings);
+  f.unmount();await release();await f.tick(5000);
+  assert.equal(f.globalCas[1].status,'CANCELLED');assert.equal(f.pendingCas,0);
+  assert.equal(f.writes,1);assert.equal(f.globalCas.length,2);assert.equal(f.dedicatedWrites.length,0);
+  assert.equal(JSON.stringify(f.settings),before);
 });
 await check('常驻轮询/重试不随窗口隐藏暂停；原始终止游戏动作未改成延迟目标',()=>{
-  const detect=fs.readFileSync(path.join(root,'src/bridge/gamedetect.ts'),'utf8');assert(detect.includes('{ pauseWhenHidden: false, runImmediately: true }'));
+  const detect=fs.readFileSync(path.join(root,'src/bridge/gamedetect.ts'),'utf8');
+  assert.match(detect,/stopPollSchedule = registerScheduledTask\([^]*?\{ pauseWhenHidden: false, runImmediately: true, releaseReadOnPowerChange: true \}/);
   const quick=fs.readFileSync(path.join(root,'src/components/GameQuickActions.vue'),'utf8');assert(quick.includes(':game="policyGame"'));// Validation moved behind ensureTarget -> captureAndLockGameTarget. Keep
   // the same immediate/current-identity invariant instead of a stale direct-import token.
   const close=quick.match(/^async function closeCurrentGame\(event: MouseEvent\)[^]*?^\}/m)?.[0];assert(close);
@@ -2403,10 +2459,24 @@ await check('退出Xbox全屏恢复窗口或文档时自动校对，用户无需
    await flushDetection();f.native={...TMNT};
    if(event==='document-visible')f.show();
    else if(event==='ipc:power.resumed'){
-    f.power={...f.power,generation:101,publicationRevision:2,observedNotificationSequence:2};
-    f.emitNative('power.resumed',{generation:101});
+    const scansBeforeWake=f.messages.length;
+    let releaseReadback;
+    const readback=new Promise(resolve=>{releaseReadback=resolve;});
+    f.powerReadHook=()=>readback;
+    f.power={...f.power,generation:101,suspendSerial:1,publicationRevision:2,observedNotificationSequence:2};
+    try{
+     f.emitNative('power.resumed',{generation:101});await flushDetection();
+     assert.equal(f.sharedPower.getSharedPowerLifecycle()?.scopeReadbackPending,true);
+     assert.equal(f.detector.isGameStatusCurrent(),false);
+     assert.equal(f.messages.length,scansBeforeWake,'the wake hint alone cannot start a new target scan');
+    }finally{releaseReadback({...f.power});}
    }else f.signal(event);
-   await flushDetection();assert.equal(seen.at(-1).pid,TMNT.pid,event);
+   await flushDetection();assert.equal(seen.at(-1)?.pid,TMNT.pid,event);
+   if(event==='ipc:power.resumed'){
+    assert.equal(f.sharedPower.getSharedPowerLifecycle()?.suspendSerial,1);
+    assert.equal(f.messages.at(-1)?.args.expectedPowerGeneration,101);
+    assert.equal(f.messages.at(-1)?.args.expectedPowerNotificationSequence,2);
+   }
   }finally{stop();block();f.stopPowerProbe();}
  }
 });

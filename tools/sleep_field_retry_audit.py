@@ -44,6 +44,31 @@ HIBERNATE_HANDOFF_REJECTED = "sleep-hibernate-handoff-ignored"
 MAX_HANDOFF_REJECTIONS = 32
 MAX_IDLE_DISPLAY_EXITS = 32
 MAX_S0_WINDOW_VETOES = 32
+FINAL_S0_CAPABILITY_VETO = "sleep-request-s0-capability-veto"
+FINAL_CLASSIC_CAPABILITY_VETO = "sleep-request-classic-capability-veto"
+FINAL_CAPABILITY_VETO_FIELDS = {
+    FINAL_S0_CAPABILITY_VETO: ("aoAc", "s0-not-supported"),
+    FINAL_CLASSIC_CAPABILITY_VETO: ("traditionalSleepAvailable", "classic-sleep-not-supported"),
+}
+MAX_FINAL_CAPABILITY_VETOES = 32
+BUTTON_ACTION_VETO = "sleep-request-button-action-veto"
+FINAL_BUTTON_ACTION_STAGE = "final-before-system-sleep"
+MAX_FINAL_BUTTON_ACTION_VETOES = 32
+TIMEOUT_STOP = "sleep-timeout-stopped"
+MAX_TIMEOUT_STOPS = 32
+GAME_PAUSE = "sleep-game-pause-receipt"
+GAME_ATTEMPT = "sleep-game-recovery-attempt"
+GAME_CONFIRMED = "sleep-game-recovery-confirmed"
+GAME_RECOVERY_EVENTS = (GAME_PAUSE, GAME_ATTEMPT, GAME_CONFIRMED)
+MAX_GAME_RECOVERY_CHAINS = 32
+TIMEOUT_STOP_GROUPS = {
+    "dispatch-window-expired": ("timeout-dispatch-window-expired", "observed-original-dispatch-window-expired",
+                                "observation-dispatch-window-expired", "continuation-evidence-window-expired"),
+    "power-button-wake": ("power-button-wake",),
+    "classified-wake-or-windows-success": ("classified-wake-or-windows-success", "classified-windows-success",
+                                           "windows-suspend-confirmed", "interactive-or-critical-resume"),
+    "final-handoff-veto": ("final-deadline-veto", "public-sleep-boundary-before-timeout-handoff"),
+}
 MAX_RESUME_BOUNDARY_STOPS = 32
 MANUAL_WAKE_DELIVERY_STOP = "s0-user-wake-delivery-superseded"
 MANUAL_WAKE_STOP_STAGES = ("before-manual-commit", "before-intent-retirement", "before-wake-recovery", "before-retry-abort",
@@ -521,6 +546,68 @@ def s0_window_veto_diagnostic(kind, detail, ref):
     return item
 
 
+def final_capability_veto_report(event, facts, invalid, other_writer, conflicts):
+    field, unavailable_reason = FINAL_CAPABILITY_VETO_FIELDS[event]
+    recorded = conflicting = 0
+    recent = []
+    for seq, (detail, ref) in sorted(facts.items(), reverse=True):
+        if seq in conflicts:
+            conflicting += 1
+            continue
+        if not isinstance(detail, dict) or detail.get("apiCalled") is not False or field not in detail:
+            invalid += 1
+            continue
+        generation = u64(detail.get("generation"))
+        known, available = detail.get("capabilitiesKnown"), detail[field]
+        if not generation or generation == MAX_U64:
+            invalid += 1
+            continue
+        if known is True and available is False:
+            reason = unavailable_reason
+        elif known is False and available is None:
+            reason = "capability-read-failed"
+        else:
+            invalid += 1
+            continue
+        recorded += 1
+        if len(recent) < MAX_FINAL_CAPABILITY_VETOES:
+            recent.append({"fact": ref, "generation": generation, "reason": reason,
+                           "capabilitiesKnown": known, field: available, "apiCalled": False})
+    # A classic veto may occur after an actual S0 call. Neither the logged
+    # generation nor nearby sequence identifies an attempt or a Windows call.
+    return {"scope": "same-writer-journal;sender-local-veto-not-attempt-correlation-or-Windows-evidence",
+            "recorded": recorded, "invalidRows": invalid, "otherWriterRows": other_writer,
+            "conflictingSequences": conflicting, "recent": recent[::-1]}
+
+
+def final_button_action_veto_diagnostic(detail, ref):
+    if (not isinstance(detail, dict) or detail.get("stage") != FINAL_BUTTON_ACTION_STAGE or
+            ("apiCalled" in detail and detail["apiCalled"] is not False)):
+        return None
+    generation = u64(detail.get("generation"))
+    action = detail.get("buttonAction")
+    if not generation or generation == MAX_U64 or action not in ("hibernate", "non-sleep-or-unknown"):
+        return None
+    # This is a local denial, not a Windows call receipt. No matching attempt
+    # identity exists in the fact; never join by generation, time or adjacency.
+    return {"fact": ref, "generation": generation, "buttonAction": action, "stage": FINAL_BUTTON_ACTION_STAGE}
+
+
+def timeout_stop_diagnostic(detail, ref, birth):
+    if (not isinstance(detail, dict) or detail.get("mandatoryEvidence") is not True or
+            detail.get("detailLogsRequired") is not False):
+        return None
+    reason = detail.get("reason")
+    intent = u64(detail.get("originalHumanIntent100ns"))
+    if (not isinstance(reason, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,79}", reason) or
+            intent is None or not birth <= intent < MAX_U64):
+        return None
+    group = next((group for group, reasons in TIMEOUT_STOP_GROUPS.items() if reason in reasons), "other")
+    # Native window retirement is neither acceptance of a physical wake nor a
+    # Windows sender result. Do not join it to either on timestamp or adjacency.
+    return {"fact": ref, "reason": reason, "reasonGroup": group, "originalHumanIntent100ns": str(intent)}
+
+
 def resume_boundary_stop_kind(event, detail):
     if event == "s0-intent-ignored":
         if isinstance(detail, dict) and detail.get("reason") == "superseded-by-wake":
@@ -655,6 +742,49 @@ def candidate_episode_screening(build, summary):
             'fieldAcceptanceProven': False}
 
 
+def s0_button_episode_review(history, beginnings, wakes, conflicts, birth):
+    """Join exact original-time receipts; never reconstruct a press or a hardware sleep time."""
+    def match(rows):
+        if len(rows) == 1:
+            generation, ref = rows[0]
+            return {"state": "EXACT", "generation": generation, "fact": ref}
+        return {"state": "AMBIGUOUS" if rows else "NOT_ESTABLISHED"}
+
+    begins_by_time, wakes_by_time = defaultdict(list), defaultdict(list)
+    for seq, (when, generation, ref) in beginnings.items():
+        if seq not in conflicts:
+            begins_by_time[when].append((generation, ref))
+    for generation, rows in wakes.items():
+        for when, ref in rows:
+            seq = ref["writerSequence"]
+            if seq != MAX_U64 and seq not in conflicts:
+                wakes_by_time[when].append((generation, ref))
+
+    episodes, earlier = [], 0
+    for pair in history.get("modernStandbyPairs", ()):
+        entry, exit = pair["entry"], pair["exit"]
+        if entry["reason"] != 1 and exit["reason"] != 1:
+            continue
+        if pair_creation_relation(pair, birth) != "starts-at-or-after-creation":
+            earlier += 1
+            continue
+        began = match(begins_by_time[utc_100ns(entry["timeUtc"])] if entry["reason"] == 1 else ())
+        woke = match(wakes_by_time[utc_100ns(exit["timeUtc"])] if exit["reason"] == 1 else ())
+        episodes.append({
+            "entry": entry, "exit": exit, "windowsSleepStage": pair["windowsSleepStage"],
+            "windowsEventInterval100ns": pair["windowsEventInterval100ns"],
+            "reportedSleepDurationUs": pair["reportedSleepDurationUs"],
+            "reportedFirstDripsEntryUs": pair["reportedFirstDripsEntryUs"],
+            "sameWriterEntryActivityReceipt": began, "sameWriterAcceptedWakeReceipt": woke,
+            "receiptGenerationsAgree": (began["generation"] == woke["generation"]
+                                        if began["state"] == woke["state"] == "EXACT" else None),
+        })
+    return {"scope": "closed Windows S0 pairs with reason 1 on either endpoint; exact original-time "
+                     "same-writer receipts; not physical key-to-sleep latency or proof of no resleep",
+            "fieldAcceptanceProven": False, "physicalButtonToSleepLatencyProven": False,
+            "earlierOrCrossingPairCount": earlier, "episodes": episodes}
+
+
 def screen_off_windows_correlation(history, journal, birth):
     # 507 counters alone have no entry reason. Use only the existing proven
     # captured pair, and only exact timestamps, reasons and accounting for the join.
@@ -694,6 +824,78 @@ def screen_off_windows_correlation(history, journal, birth):
             "rawLongExitCount": len(long_exits), "pairedLongExitCount": len(pairs),
             "verifiedJournalSessionCount": len(journal),
             "exactMatches": sum(pair["journalMatch"] == "EXACT" for pair in pairs), "pairs": pairs}
+
+
+def game_recovery_diagnostic(records, conflicts, other_writer, unsequenced):
+    """Correlate only exact, unambiguous logged targets. Never infer gameplay or entry."""
+    groups = {event: defaultdict(list) for event in GAME_RECOVERY_EVENTS}
+    counts = Counter()
+    for sequence, (event, detail, ref) in records.items():
+        if sequence in conflicts:
+            counts["conflictingSequences"] += 1
+            continue
+        if not isinstance(detail, dict):
+            counts["invalidRows"] += 1
+            continue
+        generation = u64(detail.get("generation"))
+        pid = u64(detail.get("pid"))
+        birth = u64(detail.get("processCreated"), string=True)
+        attempt = u64(detail.get("attempt"))
+        if not generation or not pid or pid > 0xffffffff or not birth or (event != GAME_PAUSE and not attempt):
+            counts["invalidRows"] += 1
+            continue
+        key = (generation, pid, birth)
+        if event != GAME_PAUSE:
+            key += (attempt,)
+        groups[event][key].append((sequence, detail, ref))
+        counts[event] += 1
+
+    chains = []
+    for key, confirmations in groups[GAME_CONFIRMED].items():
+        attempts = groups[GAME_ATTEMPT].get(key, ())
+        if len(confirmations) != 1 or len(attempts) > 1:
+            counts["ambiguousConfirmationKeys"] += 1
+            continue
+        if not attempts:
+            counts["unpairedConfirmations"] += 1
+            continue
+        at, attempt, attempt_ref = attempts[0]
+        done, confirmation, confirmation_ref = confirmations[0]
+        owner = u64(attempt.get("sleepOwnerGeneration"))
+        elapsed = u64(attempt.get("elapsedMs"))
+        same_observation = (at < done and elapsed is not None and elapsed == u64(confirmation.get("elapsedMs")) and
+                            type(attempt.get("final")) is bool and attempt["final"] is confirmation.get("final"))
+        positive_basis = ((confirmation.get("basis") == "current-attempt-zero-suspend-counts" and
+                           attempt.get("apiAccepted") is True and attempt.get("confirmationOnly") is False) or
+                          (confirmation.get("basis") == "prior-action-zero-suspend-counts" and
+                           attempt.get("apiAccepted") is False and attempt.get("confirmationOnly") is True))
+        if not (same_observation and owner and attempt.get("owner") == "sleep" and positive_basis and
+                attempt.get("ready") is True and attempt.get("sameSession") is True and
+                attempt.get("threadStateKnown") is True and u64(attempt.get("threads")) and
+                u64(attempt.get("suspendedThreads")) == 0 and confirmation.get("markerRemoved") is True):
+            counts["notConfirmedSleepLeasePairs"] += 1
+            continue
+        counts["correlatedSleepLeaseConfirmations"] += 1
+        pauses = groups[GAME_PAUSE].get((owner, key[1], key[2]), ())
+        pause_ref = None
+        if len(pauses) == 1 and pauses[0][0] < at:
+            _, pause, ref = pauses[0]
+            if (u64(pause.get("schemaVersion")) == 1 and pause.get("paused") is True and
+                    u64(pause.get("candidatePid")) == key[1]):
+                pause_ref = ref
+                counts["withEarlierExactPauseReceipt"] += 1
+        chains.append((done, {"generation": key[0], "pid": key[1], "processCreated100ns": str(key[2]),
+                              "attempt": key[3], "sleepOwnerGeneration": owner,
+                              "basis": confirmation["basis"], "apiAcceptedThisAttempt": attempt["apiAccepted"],
+                              "pauseReceipt": pause_ref, "attemptReceipt": attempt_ref,
+                              "confirmReceipt": confirmation_ref}))
+    names = ("invalidRows", "conflictingSequences", "ambiguousConfirmationKeys", "unpairedConfirmations",
+             "notConfirmedSleepLeasePairs", "correlatedSleepLeaseConfirmations", "withEarlierExactPauseReceipt")
+    return {"scope": "same-writer;exact-game-birth;logged-native-leases-not-physical-sleep-or-usable-gameplay",
+            "recorded": {event: counts[event] for event in GAME_RECOVERY_EVENTS},
+            **{name: counts[name] for name in names}, "otherWriterRows": other_writer,
+            "unsequencedRows": unsequenced,
+            "recent": [chain for _, chain in sorted(chains)[-MAX_GAME_RECOVERY_CHAINS:]]}
 
 
 def audit(path, *, candidate_path=None, candidate_receipt_path=None):
@@ -739,14 +941,20 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None):
     counts = dict(writerRows=0, otherWriterRows=0, malformedRows=0, duplicateRows=0,
                   invalidRows=0, untimedWakes=0, dispatchOnlyRows=0, routeRows=0,
                   calls=0, callsWithoutIntentAnchor=0, stagedCalls=0, longScreenOffSequenceConflicts=0)
-    wakes, calls, seen = {}, {}, {}
+    wakes, calls, seen, s0_button_beginnings = {}, {}, {}, {}
     retry_summaries = {}
     timeout_due_rows = {}
+    timeout_stops, timeout_stop_unsequenced, timeout_stop_other_writer = {}, 0, 0
+    game_recovery_rows, game_recovery_unsequenced, game_recovery_other_writer = {}, 0, 0
     retry_summary_unsequenced = 0
     ambiguous_serials = set()
     long_sessions, journal_sequences, sequence_conflicts = {}, {}, set()
     broadcasts, receipt_vetoes, admission_vetoes = {}, {}, {}
     admission_unsequenced = 0
+    final_capability_vetoes = {event: {} for event in FINAL_CAPABILITY_VETO_FIELDS}
+    final_capability_unsequenced = dict.fromkeys(FINAL_CAPABILITY_VETO_FIELDS, 0)
+    final_capability_other_writer = dict.fromkeys(FINAL_CAPABILITY_VETO_FIELDS, 0)
+    button_vetoes, button_veto_unsequenced, button_veto_other_writer = {}, 0, 0
     handoff_rejections, handoff_unsequenced, handoff_other_writer = {}, 0, 0
     ac_segments, ac_unsequenced, ac_other_writer = {}, 0, 0
     idle_exits, idle_unsequenced, idle_other_writer = {}, 0, 0
@@ -781,6 +989,14 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None):
                     idle_other_writer += 1
                 elif late_idle_marker:
                     late_idle_other_writer += 1
+                if isinstance(event, str) and event in FINAL_CAPABILITY_VETO_FIELDS:
+                    final_capability_other_writer[event] += 1
+                if event == BUTTON_ACTION_VETO:
+                    button_veto_other_writer += 1
+                if event == TIMEOUT_STOP:
+                    timeout_stop_other_writer += 1
+                if event in GAME_RECOVERY_EVENTS:
+                    game_recovery_other_writer += 1
                 if window_veto_kind:
                     window_veto_other_writer += 1
                 if resume_stop_kind:
@@ -791,6 +1007,25 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None):
             if seq and journal_sequences.setdefault(seq, line) != line:
                 sequence_conflicts.add(seq)
             ref = {"member": name, "line": number, "writerSequence": seq}
+            if (event == "sleep-activity-evidence" and seq and seq != MAX_U64 and isinstance(detail, dict) and
+                    u64(detail.get("schemaVersion")) == 1 and detail.get("boundary") == "begin" and
+                    detail.get("source") == "power-button-506" and u64(detail.get("eventReason")) == 1 and
+                    detail.get("physicalPowerAssessment") == "UNKNOWN" and detail.get("powerActionAuthorized") is False):
+                when, generation = u64(detail.get("originalHumanIntent100ns")), u64(detail.get("generation"))
+                observed = detail.get("observed")
+                observed_at = u64(observed.get("observedFileTime100ns")) if isinstance(observed, dict) else None
+                if when and generation and generation == u64(detail.get("currentGeneration")) and observed_at and observed_at >= when >= birth:
+                    s0_button_beginnings.setdefault(seq, (when, generation, ref))
+            if event in GAME_RECOVERY_EVENTS:
+                if seq and seq != MAX_U64:
+                    game_recovery_rows.setdefault(seq, (event, detail, ref))
+                else:
+                    game_recovery_unsequenced += 1
+            if event == TIMEOUT_STOP:
+                if seq and seq != MAX_U64:
+                    timeout_stops.setdefault(seq, (detail, ref))
+                else:
+                    timeout_stop_unsequenced += 1
             if event == "sleep-timeout-due" and seq and seq != MAX_U64 and isinstance(detail, dict):
                 generation = u64(detail.get("generation"))
                 origin = u64(detail.get("originalHumanIntent100ns"))
@@ -806,6 +1041,16 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None):
                     retry_summaries.setdefault(seq, (detail, ref))
                 else:
                     retry_summary_unsequenced += 1
+            if isinstance(event, str) and event in FINAL_CAPABILITY_VETO_FIELDS:
+                if seq and seq != MAX_U64:
+                    final_capability_vetoes[event].setdefault(seq, (detail, ref))
+                else:
+                    final_capability_unsequenced[event] += 1
+            if event == BUTTON_ACTION_VETO:
+                if seq and seq != MAX_U64:
+                    button_vetoes.setdefault(seq, (detail, ref))
+                else:
+                    button_veto_unsequenced += 1
             if window_veto_kind:
                 if seq and seq != MAX_U64:
                     window_vetoes.setdefault(seq, (window_veto_kind, detail, ref))
@@ -1009,6 +1254,43 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None):
             admission_count += 1
             if len(recent_admissions) < MAX_ADMISSION_VETOES:
                 recent_admissions.append(item)
+    final_capability_reports = {
+        event: final_capability_veto_report(event, facts, final_capability_unsequenced[event],
+                                            final_capability_other_writer[event], sequence_conflicts)
+        for event, facts in final_capability_vetoes.items()
+    }
+    button_veto_count = button_veto_conflicts = button_veto_unstaged = 0
+    button_veto_invalid = button_veto_unsequenced
+    recent_button_vetoes = []
+    for seq, (detail, ref) in sorted(button_vetoes.items(), reverse=True):
+        if seq in sequence_conflicts:
+            button_veto_conflicts += 1
+            continue
+        if isinstance(detail, dict) and "stage" not in detail:
+            # Earlier sender vetoes have no stage. Do not promote these to final.
+            button_veto_unstaged += 1
+            continue
+        item = final_button_action_veto_diagnostic(detail, ref)
+        if item is None:
+            button_veto_invalid += 1
+            continue
+        button_veto_count += 1
+        if len(recent_button_vetoes) < MAX_FINAL_BUTTON_ACTION_VETOES:
+            recent_button_vetoes.append(item)
+    timeout_stop_groups = dict.fromkeys((*TIMEOUT_STOP_GROUPS, "other"), 0)
+    timeout_stop_conflicts, timeout_stop_invalid = 0, timeout_stop_unsequenced
+    recent_timeout_stops = []
+    for seq, (detail, ref) in sorted(timeout_stops.items(), reverse=True):
+        if seq in sequence_conflicts:
+            timeout_stop_conflicts += 1
+            continue
+        item = timeout_stop_diagnostic(detail, ref, birth)
+        if item is None:
+            timeout_stop_invalid += 1
+            continue
+        timeout_stop_groups[item["reasonGroup"]] += 1
+        if len(recent_timeout_stops) < MAX_TIMEOUT_STOPS:
+            recent_timeout_stops.append(item)
     window_veto_count = window_veto_conflicts = 0
     window_veto_invalid = window_veto_unsequenced
     recent_window_vetoes = []
@@ -1135,6 +1417,20 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None):
                 "scope": "same-writer-journal;stage-local-denial-not-publication-rollback-or-physical-sleep-evidence",
                 "recorded": late_idle_count, "invalidRows": late_idle_invalid, "otherWriterRows": late_idle_other_writer,
                 "conflictingSequences": late_idle_conflicts, "recent": recent_late_idle[::-1]},
+            "finalS0CapabilityVetoDiagnostics": final_capability_reports[FINAL_S0_CAPABILITY_VETO],
+            "finalClassicCapabilityVetoDiagnostics": final_capability_reports[FINAL_CLASSIC_CAPABILITY_VETO],
+            "finalButtonActionVetoDiagnostics": {
+                "scope": "same-writer-journal;exact-final-stage-local-veto-not-attempt-correlation-or-Windows-evidence",
+                "recorded": button_veto_count, "invalidRows": button_veto_invalid, "unstagedRows": button_veto_unstaged,
+                "otherWriterRows": button_veto_other_writer, "conflictingSequences": button_veto_conflicts,
+                "recent": recent_button_vetoes[::-1]},
+            "gameRecoveryDiagnostics": game_recovery_diagnostic(
+                game_recovery_rows, sequence_conflicts, game_recovery_other_writer, game_recovery_unsequenced),
+            "timeoutStopDiagnostics": {
+                "scope": "same-writer-journal;window-retirement-not-proof-of-wake-sleep-or-Windows-call",
+                "recorded": sum(timeout_stop_groups.values()), "reasonGroups": timeout_stop_groups,
+                "invalidRows": timeout_stop_invalid, "otherWriterRows": timeout_stop_other_writer,
+                "conflictingSequences": timeout_stop_conflicts, "recent": recent_timeout_stops[::-1]},
             "s0WindowVetoDiagnostics": {
                 "scope": "same-writer-journal;window-denial-not-original-wake-or-sender-proof",
                 "recorded": window_veto_count, "invalidRows": window_veto_invalid,
@@ -1167,6 +1463,8 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None):
             "longScreenOffSessions": verified_long_sessions, "auxiliaryPowerReport": auxiliary_report,
             "windowsPairCreationSummary": pair_summary,
             "candidateEpisodeScreening": candidate_episode_screening(build, pair_summary),
+            "sameWriterS0PowerButtonReview": s0_button_episode_review(
+                kernel_history, s0_button_beginnings, wakes, sequence_conflicts, birth),
             "longScreenOffWindowsCorrelation": screen_off_windows_correlation(kernel_history, long_session_rows, birth),
             "status": ("CANDIDATE_CONFLICT" if findings else
                        "LATE_JOURNAL_CORRELATION" if late_journal else "NO_CONFLICT_ESTABLISHED"),

@@ -142,7 +142,7 @@ public:
         }
         changed_=false;replaced_.fill(false);originals_.clear();if(armed_)ResetEvent(armed_);return true;
     }
-    bool hide(HWND game) {
+    template<class Current> bool hide(HWND game,Current&& current) {
         if(restoreFailed_)return false; // Failed cleanup disables later hiding.
         // A windowed game must never hide a cursor resting on another window.
         POINT point{};CURSORINFO cursor{sizeof(cursor)};
@@ -159,8 +159,10 @@ public:
                !GetCursorInfo(&latestCursor)||latestCursor.hCursor!=cursor.hCursor||!(latestCursor.flags&CURSOR_SHOWING)||!SetEvent(armed_))return false;
             std::array<BYTE,128> andMask{},xorMask{};andMask.fill(0xff);
             const auto blank=CreateCursor(GetModuleHandleW(nullptr),0,0,32,32,andMask.data(),xorMask.data());
-            if(!blank)return false;
-            if(!SetSystemCursor(blank,systemCursorIds[i])){DestroyCursor(blank);if(!changed_)ResetEvent(armed_);return false;}
+            if(!blank){if(!changed_)ResetEvent(armed_);return false;}
+            // The guard, re-observation and cursor allocation can all overlap
+            // a new sleep boundary. Do not issue a stale system replacement.
+            if(!current()||!SetSystemCursor(blank,systemCursorIds[i])){DestroyCursor(blank);if(!changed_)ResetEvent(armed_);return false;}
             replaced_[i]=true;changed_=true;return true;
         }
         return false; // Private/software game cursors are outside this feature.

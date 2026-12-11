@@ -24,23 +24,24 @@ const nativeSelf=nativeSelfPath?JSON.parse(fs.readFileSync(nativeSelfPath,'utf8'
 if(nativeSelf){assert.equal(nativeSelf.kind,'fan-native-self-identity-v1');assert.equal(nativeSelf.expectedSelf?.valid,true);assert(Number.isSafeInteger(nativeSelf.expectedSelf.pid)&&nativeSelf.expectedSelf.pid>4);assert.equal(nativeSelf.self?.pid,nativeSelf.expectedSelf.pid);assert.equal(typeof nativeSelf.self.valid,'boolean');}
 const PARENT=nativeSelf?.expectedSelf??{valid:true,pid:1,path:'C:\\fixture\\YeManCC.exe',processCreated:'133001111111111110'};
 function fixture(options={}){
- let now=0,id=0,listener;const timers=new Map(),calls=[],logs=[];let drop=options.drop??null;let dropsRemaining=options.dropCount??Infinity,dropSeen=0;let authStatus=options.authStatus??200;let resident=options.resident!==false;
+ let now=0,id=0,listener;const timers=new Map(),calls=[],logs=[];let lateDroppedMessage;let drop=options.drop??null;let dropsRemaining=options.dropCount??Infinity,dropSeen=0;let authStatus=options.authStatus??200;let resident=options.resident!==false;
  const timer=(fn,delay)=>{const key=++id;timers.set(key,{fn,at:now+Math.max(0,Number(delay))});return key;};
  const clear=key=>timers.delete(key);
- const content=options.content??TOKEN;
+ const content=()=>options.content??TOKEN;
  const win=new EventTarget();win.setTimeout=timer;win.clearTimeout=clear;
  const deliver=(message,result,error)=>listener?.({data:error?{id:message.id,error}:{id:message.id,result}});
  const invoke=message=>{
-  const {cmd,args={}}=message;calls.push({cmd,args});if(cmd==='shell.hidden'&&options.launchBeforeDrop)resident=true;if(cmd===drop&&dropSeen++>=(options.dropAfter??0)&&dropsRemaining>0){dropsRemaining--;if(options.authStatusAfterDrop!==undefined)authStatus=options.authStatusAfterDrop;return;}
+  const {cmd,args={}}=message;calls.push({cmd,args});if(cmd==='shell.hidden'&&options.launchBeforeDrop)resident=true;if(cmd===drop&&(!options.dropPathSuffix||String(args.path).endsWith(options.dropPathSuffix))&&dropSeen++>=(options.dropAfter??0)&&dropsRemaining>0){dropsRemaining--;lateDroppedMessage=message;if(options.authStatusAfterDrop!==undefined)authStatus=options.authStatusAfterDrop;return;}
   if(cmd===options.rejectCommand){deliver(message,null,options.nativeError??'inert native permission failure');return;}
+  if(cmd==='app.prepareFormalFanSession'&&args.token!==undefined&&options.rejectPublication){deliver(message,null,'inert-session-publication-denied');return;}
   let result;
   if(cmd==='app.aiFanMockSession')result={schemaVersion:1,enabled:false};
   else if(cmd==='app.prepareFormalFanSession'||cmd==='app.dataDir')result='C:\\fixture-state';
   else if(cmd==='app.pid')result=options.parentPid??PARENT.pid;
-  else if(cmd==='fs.exists')result=(String(args.path).toLowerCase().endsWith('yemanfanhost.exe')||String(args.path).endsWith('YeManFanHost.payload.json'))||args.path==='fixture'||(String(args.path).endsWith('YeManFanHost.session')&&content.length>0);
+  else if(cmd==='fs.exists')result=(String(args.path).toLowerCase().endsWith('yemanfanhost.exe')||String(args.path).endsWith('YeManFanHost.payload.json'))||args.path==='fixture'||(String(args.path).endsWith('YeManFanHost.session')&&content().length>0);
   else if(cmd==='fs.mkdir'||cmd==='fs.writeTextFileAtomic')result=options.atomicFalse?false:true;
-  else if(cmd==='fs.readTextFile')result=String(args.path).endsWith('YeManFanHost.payload.json')?(options.manifestContent??JSON.stringify({files:[{path:'YeManFanHost.dll',sha256:'a'.repeat(64)}]})):content;
-  else if(cmd==='fs.readTextRange'){const raw=String(args.path).endsWith('YeManFanHost.payload.json')?(options.manifestContent??JSON.stringify({files:[{path:'YeManFanHost.dll',sha256:'a'.repeat(64)}]})):content;result=options.rangeReply??{content:Buffer.from(raw).subarray(0,args.maxBytes).toString('utf8'),offset:0,size:Buffer.byteLength(raw)};}
+  else if(cmd==='fs.readTextFile')result=String(args.path).endsWith('YeManFanHost.payload.json')?(options.manifestContent??JSON.stringify({files:[{path:'YeManFanHost.dll',sha256:'a'.repeat(64)}]})):content();
+  else if(cmd==='fs.readTextRange'){const raw=String(args.path).endsWith('YeManFanHost.payload.json')?(options.manifestContent??JSON.stringify({files:[{path:'YeManFanHost.dll',sha256:'a'.repeat(64)}]})):content();result=options.rangeReply??{content:Buffer.from(raw).subarray(0,args.maxBytes).toString('utf8'),offset:0,size:Buffer.byteLength(raw)};}
   else if(cmd==='proc.findExact')result={found:resident,pid:resident?PID:0};
   else if(cmd==='process.terminateExact'&&options.closeRecovery){assert.equal(args.pid,PID);assert.equal(args.processCreated,'133001111111111111');assert.equal(args.path,EXE);resident=false;result={ok:true,matched:true,exited:true};}
   else if(cmd==='process.identity')result=args.pid===PARENT.pid?(nativeSelf?.self??PARENT):{valid:true,pid:PID,path:options.foreign?'C:\\\\foreign\\\\Other.exe':EXE,processCreated:'133001111111111111'};
@@ -51,8 +52,8 @@ function fixture(options={}){
   else if(cmd==='http.request'&&options.closeRecovery&&new URL(args.url).pathname==='/api/close'){
    options.closeRecovery.onClose?.();result={status:200,body:JSON.stringify({ok:true,state:options.closeRecovery.closed}),headers:''};
   }
-  else if(cmd==='http.request')result={status:authStatus,body:JSON.stringify({ok:true,host:'YeManFanHost',protocolVersion:2,
-    sharedPowerBusiness:options.noProfile?undefined:{profile:'native-f5-deadline-v1',hostPid:PID,hostProcessCreated:'133001111111111111',hostPath:EXE,hostAssemblySha256:'a'.repeat(64),hostAssemblyMvid:'00112233-4455-6677-8899-aabbccddeeff',parentPid:PARENT.pid,parentProcessCreated:PARENT.processCreated,parentPath:PARENT.path,...options.profileOverride},state:{state:'Ready'}}),headers:''};
+  else if(cmd==='http.request'){options.onResidentHttp?.(args);result={status:authStatus,body:JSON.stringify({ok:true,host:'YeManFanHost',protocolVersion:2,
+    sharedPowerBusiness:options.noProfile?undefined:{profile:'native-f5-deadline-v1',hostPid:PID,hostProcessCreated:'133001111111111111',hostPath:EXE,hostAssemblySha256:'a'.repeat(64),hostAssemblyMvid:'00112233-4455-6677-8899-aabbccddeeff',parentPid:PARENT.pid,parentProcessCreated:PARENT.processCreated,parentPath:PARENT.path,...options.profileOverride},state:{state:'Ready'}}),headers:''};}
   else if(cmd==='shell.run')result={exitCode:0,stdout:' TCP 127.0.0.1:8765 0.0.0.0:0 LISTENING '+PID,stderr:''};
   else if(cmd==='shell.hidden'){resident=true;result={ok:true,pid:PID};}
   else if(cmd==='app.fanActivity'||cmd==='app.fanLifecycleEvidence')result=null;
@@ -65,7 +66,7 @@ function fixture(options={}){
  async function flush(){for(let n=0;n<24;n++)await Promise.resolve();await new Promise(setImmediate);}
  async function advance(ms){const target=now+ms;await flush();for(let n=0;n<100;n++){const next=[...timers.entries()].filter(([,r])=>r.at<=target).sort((a,b)=>a[1].at-b[1].at)[0];if(!next)break;now=next[1].at;timers.delete(next[0]);next[1].fn();await flush();}now=target;await flush();}
  function observe(promise){const state={status:'pending',value:null,error:null};void promise.then(value=>{state.status='fulfilled';state.value=value;},error=>{state.status='rejected';state.error=String(error)});return state;}
- return {api,calls,logs,timers,advance,flush,observe,setDrop:value=>drop=value,setResident:value=>resident=value};
+ return {api,calls,logs,timers,advance,flush,observe,deliverLateDenial:code=>{assert(lateDroppedMessage);deliver(lateDroppedMessage,null,code);lateDroppedMessage=undefined;},deliverHeldResult:value=>{assert(lateDroppedMessage);deliver(lateDroppedMessage,value);lateDroppedMessage=undefined;},setDrop:value=>drop=value,setResident:value=>resident=value};
 }
 const results=[];
 async function check(name,run){if((sharedProfileAiOnly&&!name.startsWith('shared-profile-ai:'))||(sharedProfileOnly&&!sharedProfileAiOnly&&!name.startsWith('shared-profile:')))return;try{await run();results.push({name,ok:true});console.log('PASS '+name)}catch(error){results.push({name,ok:false,error:String(error)});console.log('FAIL '+name+': '+error)}}
@@ -94,14 +95,83 @@ for(const kind of ['previous-close-settles','previous-close-never-settles','revo
  }
  assert.equal(f.timers.size,0);
 });
+for(const boundary of ['before-close','before-shutdown','before-exact-exit'])await check('resident close recovery revalidates sidecar '+boundary,async()=>{
+ const options={closeRecovery:{states:[{state:'FaultLocked'}],closed:completedClose}};
+ const f=fixture(options), launcher=new f.api.NativeFanHostLauncher(), config=f.api.resolveFanHostConfig('C:\\fixture');
+ config.hostExecutable=EXE;config.sessionToken=TOKEN;config.sessionTokenPath='C:\\fixture-state\\YeManFanHost.session';
+ if(boundary==='before-close')options.onResidentHttp=args=>{if(new URL(args.url).pathname==='/health')options.content='';};
+ if(boundary==='before-shutdown')options.closeRecovery.onClose=()=>{options.content='f'.repeat(64);};
+ if(boundary==='before-exact-exit')options.onResidentHttp=args=>{if(new URL(args.url).pathname==='/api/shutdown')options.content='f'.repeat(64);};
+ const p=f.observe(launcher.recoverPreviousHostBeforePayloadMutation(config));
+ await f.advance(19000);
+ assert.equal(p.status,'rejected','retired sidecar still authorized resident recovery');
+ assert.match(p.error,/FAN_SESSION_RECOVERY_UNCONFIRMED/);
+ const routes=f.calls.filter(c=>c.cmd==='http.request').map(c=>new URL(c.args.url).pathname);
+ assert.equal(routes.filter(r=>r==='/api/close').length,Number(boundary!=='before-close'));
+ assert.equal(routes.filter(r=>r==='/api/shutdown').length,Number(boundary==='before-exact-exit'));
+ assert(!f.calls.some(c=>c.cmd.startsWith('process.terminate')||c.cmd==='shell.hidden'||c.cmd==='app.prepareFormalFanSession'));
+ assert.equal(f.timers.size,0);
+});
 for(const [command,deadline] of [['fs.exists',5000],['app.prepareFormalFanSession',5000]])await check('actual launcher retires missing '+command+' reply and next authenticated resident retry succeeds',async()=>{
  const f=fixture({drop:command,resident:false});const launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;
  const pending=f.observe(launcher.start(config));await f.flush();assert(f.calls.some(c=>c.cmd===command),'fault injection reached actual launcher');await f.advance(deadline+1);assert.equal(pending.status,'rejected','startup remained pending after its deadline');assert.match(pending.error,/IPC command timed out/);assert.equal(f.timers.size,0);assert(!f.calls.some(c=>c.cmd==='shell.hidden'),'missing prerequisite cannot launch');
  f.setDrop(null);f.setResident(true);const next=f.observe(launcher.start(config));for(let n=0;n<200&&next.status==='pending';n++)await f.flush();assert.equal(next.status,'fulfilled',next.error??'manual retry pending');assert.equal(next.value.adopted,true);assert.equal(next.value.pid,PID);assert(!f.calls.some(c=>c.cmd==='shell.hidden'),'authenticated resident is adopted once without duplicate launch');
 });
-for(const [command,deadline] of [['fs.exists',5000],['app.prepareFormalFanSession',5000]])await check('same click adopts authenticated exact-image resident after missing '+command+' acknowledgement',async()=>{
- const f=fixture({drop:command}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;
- const p=f.observe(launcher.start(config));await f.advance(deadline+1);for(let n=0;n<200&&p.status==='pending';n++)await f.flush();assert.equal(p.status,'fulfilled',p.error??'original click still pending');assert.equal(p.value.adopted,true);assert.equal(p.value.pid,PID);assert(!f.calls.some(c=>c.cmd==='shell.hidden'||c.cmd==='fs.writeTextFileAtomic'||(c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined)));assert(f.calls.filter(c=>c.cmd==='http.request').every(c=>(c.args.method??'GET')==='GET'),'rescue performs read-only identity/session checks, no control write');assert.equal(f.timers.size,0);
+await check('early file timeout cannot adopt with only a previous credential',async()=>{
+ const f=fixture({drop:'fs.exists'}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;
+ const p=f.observe(launcher.start(config));await f.advance(5001);assert.equal(p.status,'rejected');assert.match(p.error,/IPC command timed out: fs\.exists/);
+ assert(!config.confirmationToken);assert.deepEqual(f.calls.map(c=>c.cmd),['app.aiFanMockSession','fs.exists']);assert.equal(f.timers.size,0);
+});
+for(const drift of ['changed-before-probe','missing-before-probe','changed-during-probe','path-changed'])await check('lost launch acknowledgement rejects stale credential '+drift,async()=>{
+ const options={resident:false,drop:'shell.hidden',launchBeforeDrop:true};
+ const f=fixture(options), launcher=new f.api.NativeFanHostLauncher(), config=f.api.resolveFanHostConfig('C:\\fixture');
+ config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';
+ let deployments=0;launcher.ensureFanHostDeployment=async()=>{deployments++};
+ const p=f.observe(launcher.start(config));
+ for(let n=0;n<200&&!f.calls.some(c=>c.cmd==='shell.hidden');n++)await f.flush();
+ assert.equal(f.calls.filter(c=>c.cmd==='shell.hidden').length,1,'actual launch reached');
+ const cut=f.calls.length;
+ if(drift==='changed-before-probe')options.content='f'.repeat(64);
+ if(drift==='missing-before-probe')options.content='';
+ if(drift==='changed-during-probe')options.onResidentHttp=()=>{options.content='f'.repeat(64);};
+ if(drift==='path-changed')config.sessionTokenPath='C:\\fixture-other\\YeManFanHost.session';
+ await f.advance(15001);for(let n=0;n<200&&p.status==='pending';n++)await f.flush();
+ const recovery=f.calls.slice(cut);
+ assert.equal(p.status,'rejected','unexpected adoption with stale credential');
+ assert.match(p.error,/IPC command timed out: shell\.hidden/);
+ assert.equal(config.confirmationToken,'','failed startup exposes no confirmed token');
+ assert.equal(deployments,1);
+ assert.equal(recovery.some(c=>c.cmd==='http.request'),drift==='changed-during-probe');
+ assert(!recovery.some(c=>c.cmd==='shell.hidden'||c.cmd==='app.prepareFormalFanSession'||c.cmd==='fs.writeTextFileAtomic'||c.cmd.startsWith('process.terminate')));
+ assert(recovery.filter(c=>c.cmd==='http.request').every(c=>(c.args.method??'GET')==='GET'));
+ if(drift==='path-changed')assert(!recovery.some(c=>String(c.args.path).includes('fixture-other')));
+ assert.equal(f.timers.size,0);
+});
+for(const drift of ['replaced','missing','malformed','config-token','config-path'])await check('normal warm adoption rejects changed sidecar '+drift,async()=>{
+ const options={};
+ const f=fixture(options), launcher=new f.api.NativeFanHostLauncher(), config=f.api.resolveFanHostConfig('C:\\fixture');
+ config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';
+ const phases=[];let deployments=0;launcher.ensureFanHostDeployment=async()=>{deployments++};
+ options.onResidentHttp=()=>{
+  if(phases.length)return;
+  phases.push('credential-changed-during-authenticated-read');
+  if(drift==='replaced')options.content='f'.repeat(64);
+  if(drift==='missing')options.content='';
+  if(drift==='malformed')options.content='invalid';
+  if(drift==='config-token')config.sessionToken='f'.repeat(64);
+  if(drift==='config-path')config.sessionTokenPath='C:\\fixture-other\\YeManFanHost.session';
+ };
+ const p=f.observe(launcher.start(config));
+ for(let n=0;n<200&&p.status==='pending';n++)await f.flush();
+ assert.deepEqual(phases,['credential-changed-during-authenticated-read']);
+ assert.equal(p.status,'rejected','normal path confirmed a retired credential');
+ assert.match(p.error,/FAN_SESSION_ADOPTION_UNCONFIRMED/);
+ assert.equal(config.confirmationToken,'');
+ assert.equal(deployments,0);
+ assert(!f.calls.some(c=>c.cmd==='shell.hidden'||c.cmd==='fs.writeTextFileAtomic'||c.cmd.startsWith('process.terminate')||(c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined)));
+ assert(f.calls.filter(c=>c.cmd==='http.request').every(c=>(c.args.method??'GET')==='GET'));
+ assert(!f.calls.some(c=>String(c.args.path).includes('fixture-other')));
+ assert.equal(f.timers.size,0);
 });
 await check('lost launch acknowledgement adopts the one already-created exact-image owner in the same click',async()=>{
  const f=fixture({resident:false,drop:'shell.hidden',launchBeforeDrop:true}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;
@@ -121,23 +191,53 @@ for(const reply of [{content:'x',offset:0,size:2},{content:'x',offset:1,size:1},
 for(const [command,run] of [['fs.readTextRange',f=>f.api.fanStartupIpcForSelfTest.fs.readTextFile('fixture',4096,{timeoutMs:5000,bounded:true})],['app.dataDir',f=>f.api.fanStartupIpcForSelfTest.app.dataDir(5000)],['app.pid',f=>f.api.fanStartupIpcForSelfTest.app.pid(5000)]])await check('read-only '+command+' expires without false success or implicit retry',async()=>{const f=fixture({drop:command});const p=f.observe(run(f));await f.advance(5001);assert.equal(p.status,'rejected');assert.match(p.error,/IPC command timed out/);assert.equal(f.calls.length,1);assert.equal(f.timers.size,0);});
 for(const [command,run] of [['fs.writeTextFileAtomic',f=>f.api.fanStartupIpcForSelfTest.fs.writeTextFileAtomic('fixture',TOKEN,15000)],['shell.hidden',f=>f.api.fanStartupIpcForSelfTest.shell.hidden(EXE,[],15000)]])await check('unknown '+command+' outcome expires once without replaying mutation',async()=>{const f=fixture({drop:command});const p=f.observe(run(f));await f.advance(15001);assert.equal(p.status,'rejected');assert.match(p.error,/IPC command timed out/);assert.equal(f.calls.length,1);assert.equal(f.timers.size,0);});
 for(const [command,deadline,run] of [['process.identity',5000,f=>f.api.fanStartupIpcForSelfTest.proc.identity(PID)],['process.terminateExact',15000,f=>f.api.fanStartupIpcForSelfTest.proc.terminateExact(PID,'133001111111111111',EXE)],['process.terminateTree',15000,f=>f.api.fanStartupIpcForSelfTest.proc.terminateTree(PID)]])await check('missing '+command+' receipt is bounded, never proof of exit or identity',async()=>{const f=fixture({drop:command}),p=f.observe(run(f));await f.advance(deadline+1);assert.equal(p.status,'rejected');assert.match(p.error,/IPC command timed out/);assert.equal(f.calls.length,1);assert.equal(f.timers.size,0);});
-for(const options of [{authStatus:401},{authStatus:403},{foreign:true}])await check('timeout rescue refuses unauthenticated or foreign resident '+JSON.stringify(options),async()=>{const f=fixture({drop:'fs.exists',...options}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;const p=f.observe(launcher.start(config));await f.advance(5001);for(let n=0;n<200&&p.status==='pending';n++)await f.flush();assert.equal(p.status,'rejected');assert(!f.calls.some(c=>c.cmd==='shell.hidden'||c.cmd==='fs.writeTextFileAtomic'||(c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined)||c.cmd.startsWith('process.terminate')));});
-// FAN1285: the dedicated Fan state-directory lookup has its own 5s IPC budget.
-await check('Fan state-directory timeout adopts one authenticated exact-image owner without a second click',async()=>{
+// Unlike the historical directory lookup, this receipt admits the current ACL.
+await check('Fan prepare timeout with delayed foreign-owner denial cannot adopt through a cached token',async()=>{
  const f=fixture({drop:'app.prepareFormalFanSession'}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;
- const p=f.observe(launcher.start(config));await f.advance(5001);for(let n=0;n<200&&p.status==='pending';n++)await f.flush();
- assert.equal(p.status,'fulfilled',p.error??'no authenticated adoption');assert.equal(p.value.pid,PID);assert.equal(p.value.adopted,true);assert.equal(config.confirmationToken,TOKEN);assert.equal(f.calls.filter(c=>c.cmd==='app.prepareFormalFanSession').length,1);
- assert(f.calls.some(c=>c.cmd==='http.request'&&c.args.url.endsWith('/api/state')));assert(f.calls.some(c=>c.cmd==='process.identity'));assert(!f.calls.some(c=>c.cmd==='fs.mkdir'||c.cmd==='fs.writeTextFileAtomic'||(c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined)||c.cmd==='shell.hidden'||c.cmd.startsWith('process.terminate')));assert.equal(f.timers.size,0);
+ const p=f.observe(launcher.start(config));await f.advance(5001);
+ const settled=p.status,reason=p.error,count=f.calls.length;
+ f.deliverLateDenial('FAN_SESSION_ACL_FOREIGN_OWNER');await f.advance(5001);
+ assert.equal(settled,'rejected');assert.match(reason,/IPC command timed out: app\.prepareFormalFanSession/);assert(!config.confirmationToken);
+ assert.equal(f.calls.filter(c=>c.cmd==='app.prepareFormalFanSession').length,1);
+ assert(!f.calls.some(c=>c.cmd==='http.request'||c.cmd==='proc.findExact'||c.cmd==='process.identity'||c.cmd==='shell.hidden'||c.cmd.startsWith('process.terminate')||/YeManFanHost\.session$/i.test(c.args.path??'')));
+ assert.equal(f.calls.length,count);assert.equal(p.status,'rejected');assert.equal(f.timers.size,0);
 });
-for(const options of [{authStatus:401},{authStatus:403},{foreign:true},{resident:false}])await check('Fan directory timeout cannot adopt unverified owner '+JSON.stringify(options),async()=>{
- const f=fixture({drop:'app.prepareFormalFanSession',...options}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;const p=f.observe(launcher.start(config));await f.advance(5001);for(let n=0;n<200&&p.status==='pending';n++)await f.flush();
- assert.equal(p.status,'rejected');assert.notEqual(config.confirmationToken,TOKEN);assert(!f.calls.some(c=>c.cmd==='shell.hidden'||c.cmd==='fs.writeTextFileAtomic'||(c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined)||c.cmd.startsWith('process.terminate')));assert.equal(f.timers.size,0);
+await check('sidecar existence timeout after successful prepare still cannot use the previous credential',async()=>{
+ const f=fixture({drop:'fs.exists',dropPathSuffix:'YeManFanHost.session'}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;
+ const p=f.observe(launcher.start(config));await f.advance(5001);assert.equal(p.status,'rejected');assert.match(p.error,/IPC command timed out: fs\.exists/);
+ assert.equal(f.calls.filter(c=>c.cmd==='app.prepareFormalFanSession').length,1);assert.equal(f.calls.filter(c=>c.cmd==='fs.exists'&&c.args.path?.endsWith('YeManFanHost.session')).length,1);
+ assert(!f.calls.some(c=>c.cmd==='http.request'||c.cmd==='shell.hidden'||c.cmd==='proc.findExact'));assert(!config.confirmationToken);assert.equal(f.timers.size,0);
 });
 for(const token of [undefined,'invalid-session-token'])await check('Fan directory timeout with '+(token?'invalid':'missing')+' credential performs no recovery request',async()=>{
  const f=fixture({drop:'app.prepareFormalFanSession'}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=token;const p=f.observe(launcher.start(config));await f.advance(5001);await f.flush();assert.equal(p.status,'rejected');assert(!f.calls.some(c=>c.cmd==='http.request'||c.cmd==='shell.hidden'||c.cmd==='fs.writeTextFileAtomic'||(c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined)||c.cmd.startsWith('process.terminate')));assert.equal(f.timers.size,0);
 });
 await check('explicit Fan state-directory error stays rejected without treating it as a lost reply',async()=>{
  const f=fixture({rejectCommand:'app.prepareFormalFanSession',nativeError:'inert-directory-access-denied'}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;const p=f.observe(launcher.start(config));await f.flush();assert.equal(p.status,'rejected');assert.match(p.error,/inert-directory-access-denied/);assert(!f.calls.some(c=>c.cmd==='http.request'||c.cmd==='shell.hidden'||c.cmd==='fs.writeTextFileAtomic'||(c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined)));assert.equal(f.timers.size,0);
+});
+await check('field foreign-owner prepare denial blocks the warm path until explicit retry',async()=>{
+ const options={rejectCommand:'app.prepareFormalFanSession',nativeError:'FAN_SESSION_ACL_FOREIGN_OWNER'};
+ const f=fixture(options),stages=[],launcher=new f.api.NativeFanHostLauncher(stage=>stages.push(stage));
+ const config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;
+ let deployments=0;launcher.ensureFanHostDeployment=async()=>{deployments++};
+ const prepare=c=>c.cmd==='app.prepareFormalFanSession';
+ const sessionIo=c=>typeof c.args.path==='string'&&/YeManFanHost\.session$/i.test(c.args.path);
+ const writeOrLaunch=c=>c.cmd==='shell.hidden'||c.cmd==='fs.mkdir'||c.cmd==='fs.writeTextFileAtomic'||c.cmd.startsWith('process.terminate')||(prepare(c)&&c.args.token!==undefined);
+ const attempt=f.observe(launcher.start(config));await f.flush();
+ assert.equal(attempt.status,'rejected');assert.match(attempt.error,/FAN_SESSION_ACL_FOREIGN_OWNER/);
+ assert.deepEqual(stages,['launcher-enter','host-executable-found','runtime-manifest-resolved']);
+ assert.equal(f.calls.filter(prepare).length,1);assert.equal(f.calls.at(-1).cmd,'app.prepareFormalFanSession');
+ assert(!config.confirmationToken);assert(!f.calls.some(c=>sessionIo(c)||writeOrLaunch(c)||c.cmd==='http.request'||c.cmd==='proc.findExact'));assert.equal(deployments,0);
+ const deniedCallCount=f.calls.length;await f.advance(5001);await f.flush();
+ assert.equal(f.calls.length,deniedCallCount,'explicit ACL denial must not schedule automatic retry');assert.equal(f.timers.size,0);
+ // Change only the synthetic reply, then make a separate explicit request.
+ delete options.rejectCommand;
+ const retry=f.observe(launcher.start(config));for(let n=0;n<220&&retry.status==='pending';n++)await f.flush();
+ assert.equal(retry.status,'fulfilled',retry.error??'explicit retry still pending');assert.equal(retry.value.adopted,true);assert.equal(retry.value.pid,PID);
+ assert.equal(config.confirmationToken,TOKEN);assert.equal(f.calls.filter(prepare).length,2);
+ const retryCalls=f.calls.slice(deniedCallCount);const prepared=retryCalls.findIndex(prepare),read=retryCalls.findIndex(sessionIo),auth=retryCalls.findIndex(c=>c.cmd==='http.request');
+ assert(prepared>=0&&read>prepared&&auth>read,'retry must prepare, reread credentials, then check the resident');
+ assert(!retryCalls.some(writeOrLaunch));assert(retryCalls.filter(c=>c.cmd==='http.request').every(c=>(c.args.method??'GET')==='GET'));
+ assert.equal(deployments,0);assert.equal(f.timers.size,0);
 });
 await check('unknown AI-mode capability cannot use the real Fan directory timeout rescue',async()=>{
  const f=fixture({drop:'app.aiFanMockSession'}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;const p=f.observe(launcher.start(config));await f.advance(5001);await f.flush();assert.equal(p.status,'rejected');assert(!f.calls.some(c=>c.cmd==='app.prepareFormalFanSession'||c.cmd==='http.request'||c.cmd==='shell.hidden'||c.cmd==='fs.writeTextFileAtomic'||(c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined)));assert.equal(f.timers.size,0);
@@ -151,11 +251,11 @@ await check('unknown exact-process query blocks deployment before any absent-own
  assert.equal(deployment,0,'unknown resident lookup reached payload deployment');assert.equal(p.status,'rejected');assert(!f.calls.some(c=>c.cmd==='shell.hidden'||c.cmd==='fs.writeTextFileAtomic'||(c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined)||c.cmd.startsWith('process.terminate')));assert.equal(f.timers.size,0);
 });
 await check('unknown process query still permits same-click authenticated exact-image reattachment',async()=>{
- const f=fixture({drop:'proc.findExact',authStatus:503,authStatusAfterDrop:200}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;
+ const f=fixture({drop:'proc.findExact',authStatus:503,authStatusAfterDrop:200}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken='f'.repeat(64);
  let deployment=0;launcher.ensureFanHostDeployment=async()=>{deployment++};const p=f.observe(launcher.start(config));await reachProcessLookup(f);await f.advance(5001);for(let n=0;n<200&&p.status==='pending';n++)await f.flush();
- assert.equal(p.status,'fulfilled',p.error??'lost authenticated resident');assert.equal(p.value.pid,PID);assert.equal(p.value.adopted,true);assert.equal(deployment,0);assert(f.calls.some(c=>c.cmd==='process.identity'));assert(!f.calls.some(c=>c.cmd==='shell.hidden'||c.cmd==='fs.writeTextFileAtomic'||(c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined)||c.cmd.startsWith('process.terminate')));assert.equal(f.timers.size,0);
+ assert.equal(p.status,'fulfilled',p.error??'lost authenticated resident');assert.equal(p.value.pid,PID);assert.equal(p.value.adopted,true);assert.equal(deployment,0);assert.equal(config.confirmationToken,TOKEN);assert(f.calls.filter(c=>c.cmd==='http.request').every(c=>c.args.headers['X-YeMan-Fan-Session']===TOKEN));assert(f.calls.some(c=>c.cmd==='process.identity'));assert(!f.calls.some(c=>c.cmd==='shell.hidden'||c.cmd==='fs.writeTextFileAtomic'||(c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined)||c.cmd.startsWith('process.terminate')));assert.equal(f.timers.size,0);
 });
-for(const options of [{authStatus:401},{foreign:true,authStatus:503,authStatusAfterDrop:200},{resident:false,authStatus:503}])await check('unknown process query never reattaches an unverified owner '+JSON.stringify(options),async()=>{
+for(const options of [{authStatus:401},{authStatus:503,authStatusAfterDrop:403},{foreign:true,authStatus:503,authStatusAfterDrop:200},{resident:false,authStatus:503}])await check('unknown process query never reattaches an unverified owner '+JSON.stringify(options),async()=>{
  const f=fixture({drop:'proc.findExact',...options}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;
  let deployment=0;launcher.ensureFanHostDeployment=async()=>{deployment++};const p=f.observe(launcher.start(config));await reachProcessLookup(f);await f.advance(16001);for(let n=0;n<200&&p.status==='pending';n++)await f.flush();
  assert.equal(deployment,0,'unresolved query reached deployment');assert.equal(p.status,'rejected');assert(!f.calls.some(c=>c.cmd==='shell.hidden'||c.cmd==='fs.writeTextFileAtomic'||(c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined)||c.cmd.startsWith('process.terminate')));if(options.foreign)assert.equal(f.calls.filter(c=>c.cmd==='proc.findExact').length,1,'definite foreign identity must not request another process lookup');assert.equal(f.timers.size,0);
@@ -168,6 +268,18 @@ await check('unknown second resident query cannot rotate a previously missing cr
 await check('explicit process-query error stays unknown rather than absent and never deploys',async()=>{
  const f=fixture({rejectCommand:'proc.findExact',nativeError:'inert-process-query-access-denied',authStatus:503}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\\fixture');config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';config.sessionToken=TOKEN;
  let deployment=0;launcher.ensureFanHostDeployment=async()=>{deployment++};const p=f.observe(launcher.start(config));await reachProcessLookup(f);await f.flush();assert.equal(deployment,0);assert.equal(p.status,'rejected');assert(!f.calls.some(c=>c.cmd==='shell.hidden'||c.cmd==='fs.writeTextFileAtomic'||(c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined)||c.cmd.startsWith('process.terminate')));assert.equal(f.timers.size,0);
+});
+await check('explicit formal credential publication refusal cannot launch or fall back to a generic write',async()=>{
+ const f=fixture({rejectPublication:true,resident:false,content:''}),launcher=new f.api.NativeFanHostLauncher();
+ const hostDirectory=path.win32.dirname(EXE),config=f.api.resolveFanHostConfig(path.win32.dirname(hostDirectory));
+ config.hostExecutable=EXE;config.hostDirectory=hostDirectory;
+ let deployment=0;launcher.ensureFanHostDeployment=async()=>{deployment++};
+ const p=f.observe(launcher.start(config));await f.advance(16000);
+ assert.equal(p.status,'rejected');assert.match(p.error,/inert-session-publication-denied/);assert.equal(deployment,1);
+ assert.deepEqual(f.calls.filter(c=>c.cmd==='app.prepareFormalFanSession').map(c=>c.args.token!==undefined),[false,true]);
+ assert.equal(config.sessionToken,'');assert(!config.confirmationToken);
+ assert(!f.calls.some(c=>c.cmd==='fs.writeTextFileAtomic'||c.cmd==='shell.hidden'||c.cmd.startsWith('process.terminate')||c.cmd==='http.request'));
+ assert.equal(f.timers.size,0);
 });
 await check('atomic false acknowledgement still rejects and is never accepted as a completed write',async()=>{const f=fixture({atomicFalse:true});const p=f.observe(f.api.fanStartupIpcForSelfTest.fs.writeTextFileAtomic('fixture',TOKEN,15000));await f.flush();assert.equal(p.status,'rejected');assert.match(p.error,/原子写入失败/);});
 await check('unrelated callers keep the existing default wait and whole-file command',async()=>{const f=fixture({drop:'fs.exists'});const p=f.observe(f.api.fs.exists('fixture'));await f.advance(50001);assert.equal(p.status,'pending');assert.equal(f.timers.size,0);const other=fixture({content:'abc'}),q=other.observe(other.api.fs.readTextFile('fixture',4096));await other.flush();assert.equal(q.status,'fulfilled');assert.equal(other.calls[0].cmd,'fs.readTextFile');});
@@ -207,6 +319,55 @@ await check('shared-profile: cold launch fixes profile and real PID in original 
  assert.equal(argv[argv.indexOf('--parent-pid')+1],String(PARENT.pid));
  assert.equal(argv[argv.indexOf('--shared-power-business-profile')+1],'native-f5-deadline-v1');
  assert(!argv.includes('--parent-process'));assert.equal(f.timers.size,0);
+});
+for(const drift of ['missing','replaced','path','token'])await check('shared-profile: spawn cannot borrow changed credential '+drift,async()=>{
+ const options={resident:false};
+ const f=fixture(options), launcher=new f.api.NativeFanHostLauncher(), config=f.api.resolveFanHostConfig('C:\\fixture');
+ config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';
+ let deployments=0, spawnChecks=0;launcher.ensureFanHostDeployment=async()=>{deployments++};
+ const p=f.observe(launcher.start(config,async stage=>{
+  if(stage!=='spawn')return;
+  ++spawnChecks;await Promise.resolve();
+  if(drift==='missing')options.content='';
+  if(drift==='replaced')options.content='f'.repeat(64);
+  if(drift==='token')config.sessionToken='f'.repeat(64);
+  if(drift==='path')config.sessionTokenPath='C:\\fixture-other\\YeManFanHost.session';
+ }));
+ for(let n=0;n<220&&p.status==='pending';n++)await f.flush();
+ assert.equal(spawnChecks,1);assert.equal(deployments,1);
+ assert(!f.calls.some(x=>x.cmd==='shell.hidden'),'spawn dispatched with retired sidecar');
+ assert.equal(p.status,'rejected');assert.match(p.error,/FAN_SESSION_SPAWN_UNCONFIRMED/);
+ assert.equal(config.confirmationToken,'');
+ assert(!f.calls.some(c=>c.cmd.startsWith('process.terminate')||c.cmd==='fs.writeTextFileAtomic'||
+   (c.cmd==='app.prepareFormalFanSession'&&c.args.token!==undefined)||String(c.args.path).includes('fixture-other')));
+ assert.equal(f.timers.size,0);
+});
+for(const fault of ['late-after-timeout','revoked-while-reading','partial-range'])await check('shared-profile: final credential read stays fail-closed '+fault,async()=>{
+ const f=fixture({resident:false,dropCount:1}), config=f.api.resolveFanHostConfig('C:\\fixture');
+ const launcher=new f.api.NativeFanHostLauncher();launcher.ensureFanHostDeployment=async()=>{};
+ config.hostExecutable=EXE;config.hostDirectory='C:\\fixture\\fan-host';
+ let current=true, afterGate=-1;
+ const p=f.observe(launcher.start(config,stage=>{
+  if(!current)throw Error('inert current request revoked during sidecar read');
+  if(stage==='spawn'){afterGate=f.calls.length;f.setDrop('fs.readTextRange');}
+ }));
+ for(let n=0;n<220&&!f.calls.slice(Math.max(0,afterGate)).some(c=>afterGate>=0&&c.cmd==='fs.readTextRange');n++)await f.flush();
+ assert(afterGate>=0,'spawn gate not reached');
+ const reads=()=>f.calls.slice(afterGate).filter(c=>c.cmd==='fs.readTextRange');
+ assert.equal(reads().length,1);assert.equal(reads()[0].args.path,'C:\\fixture-state\\YeManFanHost.session');
+ assert.equal(p.status,'pending');assert(!f.calls.some(c=>c.cmd==='shell.hidden'));
+ const good={content:TOKEN,offset:0,size:TOKEN.length};
+ if(fault==='late-after-timeout'){
+  await f.advance(5001);assert.equal(p.status,'rejected');f.deliverHeldResult(good);
+ }else{
+  if(fault==='revoked-while-reading')current=false;
+  f.deliverHeldResult(fault==='partial-range'?{...good,size:TOKEN.length+1}:good);
+ }
+ await f.flush();
+ assert.equal(p.status,'rejected');assert.match(p.error,fault==='revoked-while-reading'?/inert current request revoked/:/FAN_SESSION_SPAWN_UNCONFIRMED/);
+ assert.equal(config.confirmationToken,'');assert.equal(reads().length,1,'no automatic recheck');
+ assert(!f.calls.slice(afterGate).some(c=>c.cmd==='shell.hidden'||c.cmd==='app.prepareFormalFanSession'||c.cmd==='http.request'||c.cmd.startsWith('process.terminate')));
+ assert.equal(f.timers.size,0);
 });
 await check('shared-profile: final spawn guard runs after preflight and can prevent hidden launch',async()=>{
  const f=fixture({resident:false}),launcher=new f.api.NativeFanHostLauncher(),config=f.api.resolveFanHostConfig('C:\fixture');

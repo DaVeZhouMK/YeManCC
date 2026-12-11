@@ -55,6 +55,7 @@ export function getControllerForegroundLatencyAdapters({win5ReturnExit2=false}={
             'tools/fixtures/native_visibility_cold/fixture.cpp','tools/fixtures/native_visibility_cold/run.mjs',
             'tools/fixtures/msi_owned_return_retired_io/source-binding.mjs',
             'tools/native_game_hid_caps_selftest.mjs','tools/fixtures/native_game_hid_caps/Fixture.cs',
+            'tools/ymcc_sim/global/controller-signal-evidence/environment.mjs',
             'tools/fixtures/hc_reviewed_calibration/toolchain.mjs',
             'tools/ymcc_sim/global/capability-lifecycle/index.mjs',
             'tools/ymcc_sim/global/controller-foreground-latency/adapter.mjs',

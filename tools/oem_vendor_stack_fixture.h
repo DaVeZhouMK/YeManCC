@@ -30,11 +30,11 @@ static std::atomic<unsigned long long> g_powerGeneration{1};
 static unsigned long long currentPowerGeneration() { return g_powerGeneration.load(); }
 static std::uint64_t fixtureSuspendSerial = 0, fixturePowerSequence = 0, fixturePowerRevision = 0;
 namespace ymcc::sleeppower {
-struct SharedPowerV1 { std::uint64_t generation, suspendSerial, observedNotificationSequence; };
+struct SharedPowerV1 { std::uint64_t generation, suspendSerial, observedNotificationSequence, publicationRevision; };
 }
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& p) {
     if (g_powerLifecycle != PowerLifecycle::Ready) return false;
-    p = {currentPowerGeneration(), fixtureSuspendSerial, fixturePowerSequence};
+    p = {currentPowerGeneration(), fixtureSuspendSerial, fixturePowerSequence, fixturePowerRevision};
     return true;
 }
 static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& p) {

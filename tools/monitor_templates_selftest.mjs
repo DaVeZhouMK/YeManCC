@@ -7,7 +7,7 @@ const mocks={
  './settingsRepository':`export const loadSettings=async()=>structuredClone(globalThis.__templateSettings);export const readSettingsSection=async()=>structuredClone(globalThis.__templateSettings.rtss);export const saveSettingsSection=async()=>{};export const updateSettings=async fn=>fn(globalThis.__templateSettings);`,
  './deckySidebar':`export const deckySidebar={get:async()=>null};`,
  './steamSettings':`export const steamSettings={get:async()=>({}),applyMonitor:async()=>({})};`,
- './yeman':`export const rtssRunning=async()=>false,toggleRtss=async()=>{},readOverlayLayout=async()=>'',setOverlayLayout=async()=>({}),readRtssZoom=async()=>5;`,
+ './yeman':`export async function readRtssMonitorState(){return {layout:await readOverlayLayout(),visible:false}};export const rtssRunning=async()=>false,toggleRtss=async()=>{},readOverlayLayout=async()=>'',setOverlayLayout=async()=>({}),readRtssZoom=async()=>5;`,
  './ipc':`export const on=()=>()=>{};`
 };
 const bundle=await build({stdin:{loader:'ts',resolveDir:root,contents:`export * from './src/bridge/monitorHudModel';export * from './src/bridge/monitorOutput';export * from './src/bridge/monitorHudWire';export * from './src/bridge/shortcutActionFeedback';export * from './src/bridge/desktopHudOwner';`},bundle:true,write:false,format:'esm',platform:'node',plugins:[{name:'memory-io',setup(b){b.onResolve({filter:/.*/},a=>mocks[a.path]&&(a.importer.endsWith('monitorOutput.ts')||a.importer.endsWith('shortcutActionFeedback.ts'))?{path:a.path,namespace:'memory'}:null);b.onLoad({filter:/.*/,namespace:'memory'},a=>({contents:mocks[a.path],loader:'ts'}));}}]});

@@ -11,3 +11,11 @@ export function rebindGenericFixture(base,source,bind){
  const helpers=addedNames.map(name=>{const code=extract(source,name);bind({...code,code:undefined});return code.code}).join('\n\n');const before=extract(tail,'inputCaptureDefaultHcMotionIdentity').code;tail=tail.replace(before,helpers+'\n\n'+before);
  return prior+'\n#include "hc_generic_motion_catalog.h"\n'+tail;
 }
+
+// Only omit the selected strict-pair gate, not the owner-retirement path.
+export function omitGenericFreshnessGuard(body){
+ const guard=/if\(\(max3\|\|inputCaptureGenericHcMotionRecipe\(g_machineIdentity\)\)\s*&&\s*!inputCaptureWindowsStrictPairCurrent\(view,max3,GetTickCount64\(\)\)\)return unavailable\(\);/g;
+ const hits=[...body.matchAll(guard)];
+ if(hits.length!==1)throw Error('Expected one current strict-pair freshness guard');
+ const hit=hits[0];return body.slice(0,hit.index)+'(void)max3;'+body.slice(hit.index+hit[0].length);
+}

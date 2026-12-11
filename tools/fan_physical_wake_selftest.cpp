@@ -161,7 +161,7 @@ static void sgStopResumeClassificationWait(const char*){}
 static void sgCompleteSharedWakeClassification(ULONGLONG){}
 static void sgSleepTimeoutStop(const char*){}
 static void sgClearInternalSleepRequest(const char*){g_sgInternalSleepRequest={};}
-static void sgClearUnexpectedWake(const char*,bool){}
+static void sgClearUnexpectedWake(const char*,bool,ULONGLONG=0,ULONGLONG=0){}
 static void sgAbortSleepIntent(const char*,ULONGLONG){
  sleepRetry=false;
  if(s4IngressDuringAbort)g_sleepPowerDispatch.boundary=s4IngressDuringAbort;
@@ -257,8 +257,10 @@ struct FixtureFanWebView{bool view=true;};
 [[maybe_unused]] static bool g_view=true;
 [[maybe_unused]] static const ::std::vector<::std::pair<int,FixtureFanWebView*>> g_children;
 [[maybe_unused]] static bool ipc_view_for_child(int child){return child==0&&g_view;}
-[[maybe_unused]] static bool ipc_post_json(int child,const json& message,const ::std::string&,::std::optional<::std::wstring>*){
+[[maybe_unused]] static bool ipc_post_json(int child,const json& message,const ::std::string&,::std::optional<::std::wstring>*,
+    const ::std::function<bool()>& deliveryCurrent={}){
  if(child!=0)throw ::std::logic_error("no child WebView in the Fan owner fixture");
+ if(deliveryCurrent&&!deliveryCurrent())return false;
  ipc_emit(message.at("event").get_ref<const ::std::string&>().c_str(),message.at("data"));
  return true;
 }

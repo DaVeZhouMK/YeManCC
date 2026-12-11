@@ -316,13 +316,21 @@ int main(){
   fx["powerPublicationRevision"]=22u;retire=0;
   assert(open(fx).at("ok")==true&&dispatches==2);
   const auto oldWrite=bindFxSoundWrite(fx);
-  const auto oldRead=bindFxSoundRead();
+  const auto readArgs=[] {return json{{"powerScope",json::array({live.generation,live.suspendSerial,live.observedNotificationSequence})},
+      {"powerPublicationRevision",live.publicationRevision}};};
+  const auto openRead=[&]{auto a=readArgs();return bindFxSoundRead(a)(a);};
+  const auto oldArgs=readArgs();
+  const auto oldRead=bindFxSoundRead(oldArgs);
   ++revocation;
   try{oldWrite(fx);assert(false);}catch(const std::runtime_error&){}
-  assert(dispatches==2&&!oldRead(json::object()).at("known").get<bool>()&&fxReads==0);
+  assert(dispatches==2&&!oldRead(oldArgs).at("known").get<bool>()&&fxReads==0);
   assert(open(fx).at("ok")==true&&dispatches==3);
-  const auto freshRead=bindFxSoundRead();++live.publicationRevision;
-  assert(freshRead(json::object()).at("known")==true&&fxReads==1);
-  retire=3;assert(bindFxSoundRead()(json::object()).at("known")==false&&fxReads==2);
-  std::cout<<"5 FxSound publication and 5 queued/revoked/fresh read-write cases passed\n";
+  const auto queuedArgs=readArgs();const auto queuedRead=bindFxSoundRead(queuedArgs);++live.publicationRevision;
+  assert(queuedRead(queuedArgs).at("known")==false&&fxReads==0);
+  for(const auto& retiredArgs:{json::object(),queuedArgs}){
+    try{bindFxSoundRead(retiredArgs);assert(false);}catch(const std::runtime_error&){}
+  }
+  assert(fxReads==0&&openRead().at("known")==true&&fxReads==1);
+  retire=3;assert(openRead().at("known")==false&&fxReads==2);
+  std::cout<<"5 FxSound publication and 8 queued/revoked/fresh read-write cases passed\n";
 }

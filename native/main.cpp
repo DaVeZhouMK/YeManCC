@@ -506,6 +506,7 @@ static bool fanHostOwnsLoopbackPort(DWORD pid, unsigned short port);
 #include "msi_reacquire_cancel_evidence.h"
 #include "screen_touchpad_owner.h"
 #include "screen_special_actions.h"
+#include "radial_system_levels.h"
 #include "fxsound_recovery.h"
 #include "fxsound_control.h"
 #include "game_input_override.h"
@@ -1068,6 +1069,7 @@ static void desktopMouseBoundary() noexcept;
 static void desktopMouseVirtualOwnerChanged();
 static std::uint64_t desktopMouseSummonBoundary() noexcept;
 static void desktopMouseSummonHidden(std::uint64_t ticket,HWND carrier) noexcept;
+static void desktopMouseOrdinarySummonPresented(HWND window,std::uint64_t ticket,std::uint64_t suspend) noexcept;
 static void desktopMousePresentationChanged() noexcept;
 static void desktopMousePhysicalFrame(const XINPUT_GAMEPAD&,ymcc::desktopMouse::Source,bool,ULONGLONG,std::uint64_t) noexcept;
 static void desktopMouseRetireExcludedXbox(DWORD,ULONGLONG,std::uint64_t) noexcept;
@@ -3025,10 +3027,20 @@ struct PowerResumeBoundary {
     }
 };
 struct PowerResumeReadyReceipt {
+    enum class Origin : uint8_t { Unspecified, Automatic, Interactive, KernelS4 };
     unsigned long long generation=0;
     PowerResumeBoundary boundary{};
     uint64_t ticket=0;
     bool worker=false;
+    Origin origin=Origin::Unspecified;
+    const char* originName() const noexcept {
+        switch(origin){
+        case Origin::Automatic:return "automatic-resume";
+        case Origin::Interactive:return "interactive-resume";
+        case Origin::KernelS4:return "kernel-s4-107";
+        default:return "unspecified";
+        }
+    }
 };
 static PowerResumeReadyReceipt g_powerResumeReadyReceipt;
 static uint64_t g_powerResumeReadyTicket=0;
@@ -3049,15 +3061,19 @@ static void clearPowerResumeReady() {
     g_powerResumeReadyReceipt={};
     g_resumeReadyGeneration.store(0, std::memory_order_release);
 }
-static uint64_t recordPowerResumeReady(unsigned long long generation, PowerResumeBoundary boundary, bool worker) {
+static uint64_t recordPowerResumeReady(unsigned long long generation, PowerResumeBoundary boundary, bool worker,
+    PowerResumeReadyReceipt::Origin origin=PowerResumeReadyReceipt::Origin::Unspecified) {
     std::lock_guard<std::mutex> lock(g_powerResumeReadyMx);
     if (!powerResumeBoundaryCurrent(generation,boundary) ||
         !powerLifecycleMatches(PowerLifecycle::Resuming,generation)) return 0;
     auto& receipt=g_powerResumeReadyReceipt;
     if (receipt.generation!=generation || !(receipt.boundary==boundary)) {
         if (g_powerResumeReadyTicket==UINT64_MAX) return 0;
-        receipt={generation,boundary,++g_powerResumeReadyTicket,worker};
-    } else if (worker) receipt.worker=true;
+        receipt={generation,boundary,++g_powerResumeReadyTicket,worker,origin};
+    } else if (worker && !receipt.worker) {
+        receipt.worker=true;
+        receipt.origin=origin;
+    }
     g_resumeReadyGeneration.store(generation,std::memory_order_release);
     return receipt.ticket;
 }
@@ -3109,8 +3125,9 @@ static void postPowerResumeReady(unsigned long long generation, uint64_t ticket)
         }
     }
 }
-static void publishPowerResumeReady(unsigned long long generation, PowerResumeBoundary boundary) {
-    if (g_hwnd) postPowerResumeReady(generation,recordPowerResumeReady(generation,boundary,true));
+static void publishPowerResumeReady(unsigned long long generation, PowerResumeBoundary boundary,
+    PowerResumeReadyReceipt::Origin origin=PowerResumeReadyReceipt::Origin::Unspecified) {
+    if (g_hwnd) postPowerResumeReady(generation,recordPowerResumeReady(generation,boundary,true,origin));
 }
 
 // Repost the same proof. A wake nudge cannot supply a replacement boundary.
@@ -3170,6 +3187,16 @@ struct SgWorkItem {
     bool pauseCanceledDelivery=false; // Original worker cancellation acknowledgement only.
     uint64_t wakeSleepSequence=0,wakeSuspendSerial=0,wakeManualPauseFence=0;
     ULONGLONG wakeOriginal107=0;
+    // Revocation only: this does not prove wake or authorize hardware Ready.
+    ULONGLONG wakeGameQueuedFileTime=0,wakeGameKnownEntry=0;
+    // A classified automatic receipt may finish shared Ready without owning a game wake.
+    bool wakeGameReadyOnly=false;
+    bool gameWakeCanCover(const SgWorkItem& next) const noexcept {
+        return !wakeGameReadyOnly || next.wakeGameReadyOnly;
+    }
+    bool gameWakeKernelCurrent(ULONGLONG qualifiedEntryAt) const noexcept {
+        return kind!=SgWork::WakeSuspend||!wakeGameQueuedFileTime||qualifiedEntryAt<=wakeGameQueuedFileTime;
+    }
     bool wakeBoundaryMatches(uint64_t sequence,uint64_t serial,ULONGLONG latestEntryFileTime=0) const noexcept {
         return kind==SgWork::Suspend ||
             (wakeSleepSequence==sequence&&wakeSuspendSerial==serial&&
@@ -3209,7 +3236,7 @@ static std::atomic<unsigned long long> g_sgManualPauseSerial{0};
 static SgWorkItem g_sgLastQueuedGameWake{};
 static void sgQueueWork(SgWork work, unsigned long long generation, ULONGLONG suspendOriginalFileTime=0,
                         const SgWorkItem* originalS4=nullptr,
-                        const ymcc::sleeppower::Dispatch::Receipt* suspendReceipt=nullptr);
+                        const ymcc::sleeppower::Dispatch::Receipt* suspendReceipt=nullptr,bool gameReadyOnly=false);
 struct SgSleepTarget {
     DWORD pid = 0;
     ULONGLONG processCreated = 0;
@@ -3413,7 +3440,11 @@ static SgSystemSleepRequestResult sgRequestSystemSleep(
                        sgSleepTimeoutSuccessAfter(retryIntent)) return true;
         }
         const auto buttonWake=g_sgLastPowerButtonWakeEventFileTime.load(std::memory_order_acquire);
-        return buttonWake>=startedFileTime || sgUserWakeCancelsSleepIntent(retryIntent,buttonWake) ||
+        // Closing a human intent does not have to advance the shared power
+        // generation. Recheck the original receipt at the final send fence.
+        const bool intentClosed=!staged && retryIntent!=0 &&
+            g_sgClosedSleepIntentFileTime.load(std::memory_order_acquire)>=retryIntent;
+        return intentClosed || buttonWake>=startedFileTime || sgUserWakeCancelsSleepIntent(retryIntent,buttonWake) ||
             g_exitRequested.load(std::memory_order_acquire) || !g_guardEnabled || generation!=currentPowerGeneration() ||
             powerObservation.suspendSerial!=g_sharedPowerSuspendSerial.load(std::memory_order_acquire) ||
             powerObservation.observedNotificationSequence!=g_sleepPowerDispatch.observedSequence() ||
@@ -3443,9 +3474,10 @@ static SgSystemSleepRequestResult sgRequestSystemSleep(
     SetLastError(ERROR_SUCCESS);
     const bool known=GetPwrCapabilities(&power)!=FALSE;
     const DWORD capabilityError=known ? ERROR_SUCCESS : GetLastError();
-    const Capabilities caps{known,power.AoAc!=FALSE,
-        power.SystemS1!=FALSE || power.SystemS2!=FALSE || power.SystemS3!=FALSE,
-        false,capabilityError}; // automatic detection never dispatches explicit Hibernate
+    const auto classicSupported=[](const SYSTEM_POWER_CAPABILITIES& caps){
+        return caps.SystemS1!=FALSE || caps.SystemS2!=FALSE || caps.SystemS3!=FALSE;
+    };
+    const Capabilities caps{known,power.AoAc!=FALSE,classicSupported(power),false,capabilityError}; // automatic detection never dispatches explicit Hibernate
     // Evidence is independent of the current request and its result.
     try { sgRecordFact("sleep-request-route",{{"generation",generation},{"capabilitiesKnown",known},
         {"aoAc",known ? json(caps.modern) : json(nullptr)},
@@ -3482,17 +3514,41 @@ static SgSystemSleepRequestResult sgRequestSystemSleep(
         // The plan read can overlap a new coordinator receipt or user wake.
         if ((staged && !sgAbnormalDispatchReady()) || canceled(staged ? nullptr : &buttonSource))
             return {Outcome::Failed,ERROR_CANCELLED};
-        // A scheme or action edit need not advance any coordinator receipt.
-        // The final policy read can overlap a phase change without new ingress.
         const bool timeout=!staged && requestKind==SgRetryKind::SleepTimeout;
-        if (!staged && sgPowerButtonSleepMode()!=SgSleepMode::S3)
-            return {Outcome::Failed,ERROR_CANCELLED};
+        // The route snapshot preceded policy, power-source and privilege reads.
+        // Check the selected route again at the existing sender. A different
+        // capability cannot authorize re-routing this original button intent.
+        if (!staged) {
+            SYSTEM_POWER_CAPABILITIES finalPower{};
+            const bool finalKnown=GetPwrCapabilities(&finalPower)!=FALSE;
+            const bool modernRoute=mode==Mode::ModernStandby;
+            const bool routeSupported=modernRoute ? finalPower.AoAc!=FALSE : classicSupported(finalPower);
+            if (!finalKnown || !routeSupported) {
+                try { sgRecordFact(modernRoute ? "sleep-request-s0-capability-veto" : "sleep-request-classic-capability-veto",
+                    {{"generation",generation},{"capabilitiesKnown",finalKnown},
+                    {modernRoute ? "aoAc" : "traditionalSleepAvailable",finalKnown ? json(false) : json(nullptr)},
+                    {"apiCalled",false}}); } catch (...) {}
+                return {Outcome::Failed,ERROR_CANCELLED};
+            }
+        }
+        // An action or plan edit during the capability call may not advance
+        // the coordinator receipt. Keep the existing button check after that
+        // call; the following shared receipt check can still veto its result.
+        if (!staged) {
+            const auto buttonMode=sgPowerButtonSleepMode();
+            if (buttonMode!=SgSleepMode::S3) {
+                try { sgRecordFact("sleep-request-button-action-veto",{{"generation",generation},
+                    {"buttonAction",buttonMode==SgSleepMode::S4 ? "hibernate" : "non-sleep-or-unknown"},
+                    {"stage","final-before-system-sleep"}}); } catch (...) {}
+                return {Outcome::Failed,ERROR_CANCELLED};
+            }
+        }
         const auto preflightFileTime=sgNowFileTime();
         // The preflight clock read is not an authority receipt. Check the same
         // coordinator scope and callback evidence after it, before calling Windows.
-        if ((timeout && (!g_sgRetrySleepTimeout || !sgSleepTimeoutDispatchWindowCurrent(preflightFileTime))) ||
-            !ymcc::sleeppower::powerObservationCurrent(&readSharedSystemPower,powerObservation) ||
-            (staged && !sgAbnormalPermitted()) || lateVeto(staged ? nullptr : &buttonSource))
+        if (!ymcc::sleeppower::powerObservationCurrent(&readSharedSystemPower,powerObservation) ||
+            (staged && !sgAbnormalPermitted()) || lateVeto(staged ? nullptr : &buttonSource) ||
+            (timeout && (!g_sgRetrySleepTimeout || !sgSleepTimeoutDispatchWindowCurrent(preflightFileTime))))
             return {Outcome::Failed,ERROR_CANCELLED};
         g_sgAutomaticSleepTarget.store(mode,std::memory_order_release);
         const auto serial=callSerial.fetch_add(1,std::memory_order_relaxed)+1;
@@ -4025,7 +4081,8 @@ static void sgWriteFile(const std::wstring& path, const std::string& content) {
 // 每个成功返回只提交本次调用自己的内容；任何短写/刷盘/替换失败均保留原文件。
 bool sgWriteFileAtomicFlags(const std::wstring& path, const std::string& content, bool durable,
     const std::function<void()>& prepare = nullptr,
-    const std::function<bool()>& current = {}, BY_HANDLE_FILE_INFORMATION* installed = nullptr) {
+    const std::function<bool()>& current = {}, BY_HANDLE_FILE_INFORMATION* installed = nullptr,
+    const std::function<void()>& validateDestination = {}, bool replaceExisting = true) {
     if (installed) *installed = {};
     static std::mutex pathLocks[32];
     static std::atomic<unsigned long long> tempSeq{1};
@@ -4084,12 +4141,20 @@ bool sgWriteFileAtomicFlags(const std::wstring& path, const std::string& content
         if (handle != INVALID_HANDLE_VALUE) replacement.reset(handle);
     }
 
-    // 1) 首选 MoveFileEx（原子替换）。目标可能被 RTSS 钩子短暂占用 → 重试。
-    const DWORD moveFlags = durable
-        ? (MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
-        : MOVEFILE_REPLACE_EXISTING;
-    for (int attempt = 0; attempt < 6; attempt++) {
+    const auto readyToReplace = [&] {
         if (current && !current()) { DeleteFileW(tmp.c_str()); return false; }
+        if (validateDestination) {
+            try { validateDestination(); }
+            catch (...) { DeleteFileW(tmp.c_str()); throw; }
+            if (current && !current()) { DeleteFileW(tmp.c_str()); return false; }
+        }
+        return true;
+    };
+    // 1) 首选 MoveFileEx（原子替换）。目标可能被 RTSS 钩子短暂占用 → 重试。
+    const DWORD moveFlags = (replaceExisting ? MOVEFILE_REPLACE_EXISTING : 0)
+        | (durable ? MOVEFILE_WRITE_THROUGH : 0);
+    for (int attempt = 0; attempt < 6; attempt++) {
+        if (!readyToReplace()) return false;
         if (MoveFileExW(tmp.c_str(), path.c_str(), moveFlags)) {
             BY_HANDLE_FILE_INFORMATION info{};
             if (replacement && GetFileInformationByHandle(replacement.get(), &info)) *installed = info;
@@ -4100,9 +4165,11 @@ bool sgWriteFileAtomicFlags(const std::wstring& path, const std::string& content
     // 2) 退路 ReplaceFileW。仍失败时原文件保持完整，只删除本次调用自己的临时文件。
     replacement.reset();
     const DWORD replaceFlags = durable ? REPLACEFILE_WRITE_THROUGH : 0;
-    if (current && !current()) { DeleteFileW(tmp.c_str()); return false; }
-    if (ReplaceFileW(path.c_str(), tmp.c_str(), nullptr, replaceFlags, nullptr, 0))
-        return true;
+    if (replaceExisting) {
+        if (!readyToReplace()) return false;
+        if (ReplaceFileW(path.c_str(), tmp.c_str(), nullptr, replaceFlags, nullptr, 0))
+            return true;
+    }
     DeleteFileW(tmp.c_str());
     return false;
 }
@@ -4307,19 +4374,33 @@ static bool sameWindowsPath(const std::wstring& left, const std::wstring& right)
 
 // Unlike sgReadFile (best-effort runtime/log reads), durable settings reads
 // must distinguish missing from sharing/access/I/O failures before recovery.
-static void ymSettingsReadRawInto(const std::wstring& path, std::string& content) {
+static void ymSettingsReadRawInto(const std::wstring& path, std::string& content,
+                                 bool* exists = nullptr, bool* tooLarge = nullptr) {
+    if (exists) *exists = true;
+    if (tooLarge) *tooLarge = false;
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) { content.clear(); return; }
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+            if (exists) *exists = false;
+            content.clear();
+            return;
+        }
         throw std::runtime_error("Unified settings read failed: " + std::to_string(error));
     }
     LARGE_INTEGER size{};
-    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > 4 * 1024 * 1024) {
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0) {
         CloseHandle(file);
         throw std::runtime_error("Unified settings size/read failed");
+    }
+    if (size.QuadPart > 4 * 1024 * 1024) {
+        CloseHandle(file);
+        if (!tooLarge) throw std::runtime_error("Unified settings size/read failed");
+        *tooLarge = true;
+        content.clear();
+        return;
     }
     content.resize(static_cast<size_t>(size.QuadPart));
     DWORD read = 0;
@@ -5176,9 +5257,10 @@ static json ymSettingsSectionReadCachedUnlocked(const char* section, const char*
                                                const std::initializer_list<const char*>* fields = nullptr,
                                                bool* primaryRead = nullptr,
                                                std::shared_ptr<const json>* view = nullptr,
-                                               bool* completedBaseline = nullptr) {
+                                               bool* importLegacySummon = nullptr,
+                                               bool* blockSummonRepair = nullptr) {
     if(primaryRead)*primaryRead=false;
-    if(completedBaseline)*completedBaseline=false;
+    if(importLegacySummon)*importLegacySummon=true;
     static YmSettingsSectionReadCache cache;
     // Protected by the same SettingsFileGuard as cache. This is only storage:
     // every call overwrites it from a freshly opened file before consumption.
@@ -5187,11 +5269,27 @@ static json ymSettingsSectionReadCachedUnlocked(const char* section, const char*
         if(primaryRead)*primaryRead=false;
         try {
             auto& raw = readBuffer;
-            ymSettingsReadRawInto(*path, raw);
-            if (raw.empty()) continue;
+            bool exists = false;
+            bool tooLarge = false;
+            ymSettingsReadRawInto(*path, raw, importLegacySummon ? &exists : nullptr,
+                                  blockSummonRepair ? &tooLarge : nullptr);
+            if (tooLarge || raw.empty()) {
+                // An existing empty or oversized document permits backup recovery only.
+                if (importLegacySummon && exists) *importLegacySummon = false;
+                continue;
+            }
             if (cache.source != *path || cache.raw != raw) {
                 auto document = ymcc::settingsBaseline::parseDocument(raw);
-                if (!ymcc::settingsBaseline::supported(document)) continue;
+                if (!ymcc::settingsBaseline::supported(document)) {
+                    if(importLegacySummon)*importLegacySummon=false;
+                    // Startup follows the settings page: an incompatible object
+                    // is authoritative, not corruption that permits older preferences.
+                    if (blockSummonRepair && document.is_object()) {
+                        *blockSummonRepair = true;
+                        return json::object();
+                    }
+                    continue;
+                }
                 ymcc::controllerPersona::migrateSavedDocument(document);
                 // Construct the complete source/bytes/DOM tuple before publishing.
                 YmSettingsSectionReadCache next{*path, std::move(raw), std::make_shared<const json>(std::move(document))};
@@ -5199,8 +5297,19 @@ static json ymSettingsSectionReadCachedUnlocked(const char* section, const char*
                 // Reuse the old byte buffer after the complete new tuple commits.
                 raw.swap(next.raw);
             }
-            if(completedBaseline)*completedBaseline=cache.document->contains("configurationBaseline");
             const auto it = cache.document->find(section);
+            if (importLegacySummon) {
+                // Match loadSettings: a backup or complete primary is not a legacy import source.
+                static constexpr const char* legacyImportSections[] = {"ui","background","music","gamepad","performanceSchedule",
+                    "gameCustom","tdp","rtss","cpu","sleep","quickApps","startupDesired","power","tray","autoclose",
+                    "fan","input","extensions"};
+                *importLegacySummon = false;
+                if (path == &YM_SETTINGS_FILE && !cache.document->contains("configurationBaseline") &&
+                    (it == cache.document->end() || it->is_object())) {
+                    *importLegacySummon = std::any_of(std::begin(legacyImportSections),std::end(legacyImportSections),
+                        [&](const char* key) { return !cache.document->contains(key); });
+                }
+            }
             if (it == cache.document->end() || !it->is_object()) {
                 // A valid primary document with no section is still authoritative.
                 if(primaryRead)*primaryRead=path==&YM_SETTINGS_FILE;
@@ -5232,8 +5341,13 @@ static json ymSettingsSectionReadCachedUnlocked(const char* section, const char*
             return result;
         } catch (...) {
             if(primaryRead)*primaryRead=false;
-            if(completedBaseline)*completedBaseline=false;
-        } // Try the current backup, never a last-known document.
+            if(importLegacySummon)*importLegacySummon=false;
+            // An unreadable file must not activate older mouse preferences or trigger a write.
+            if (blockSummonRepair) {
+                *blockSummonRepair = true;
+                return json::object();
+            }
+        } // Ordinary section readers retain their current backup fallback.
     }
     return field || view ? json() : json::object();
 }
@@ -5243,12 +5357,17 @@ static json ymSettingsSection(const char* section) {
         return ymSettingsSectionReadCachedUnlocked(section);
     } catch (...) { return json::object(); }
 }
-static json ymSettingsSummonStartupSection(bool& completedBaseline) {
-    completedBaseline=false;
+static json ymSettingsSummonStartupSection(bool& importLegacy, bool& blockRepair) {
+    importLegacy = false;
+    blockRepair = false;
     try {
         SettingsFileGuard guard;
-        return ymSettingsSectionReadCachedUnlocked("gamepad", nullptr, nullptr, nullptr, nullptr, &completedBaseline);
-    } catch (...) { return json::object(); }
+        return ymSettingsSectionReadCachedUnlocked("gamepad", nullptr, nullptr, nullptr, nullptr, &importLegacy, &blockRepair);
+    } catch (...) {
+        importLegacy = false;
+        blockRepair = true;
+        return json::object();
+    }
 }
 // Copy only the requested value while retaining the same current-byte read,
 // file guard and main/backup selection as the full-section reader.
@@ -5806,6 +5925,8 @@ static bool monitorSharedPowerReady(){ymcc::sleeppower::SharedPowerV1 power;retu
 static bool monitorHWiNFODemandActive();
 static std::atomic<bool> g_monitorHWiNFOManagementPending{false};
 static std::atomic<int> g_monitorHWiNFORecoveryResult{-1};
+// Diagnostic-only identity: process-local, independent of power and demand epochs.
+static std::atomic<unsigned long long> g_monitorHWiNFORecoveryAttemptSequence{0},g_monitorHWiNFOCompletedAttempt{0};
 static std::atomic<std::shared_ptr<const ymcc::sleeppower::RevocationMirrors::Registration>> g_monitorHWiNFORecoveryCancellation;
 // One automatic worker at a time; publish its generation before the release-store result.
 static std::atomic<unsigned long long> g_monitorHWiNFORecoveryGeneration{0};
@@ -5831,7 +5952,7 @@ struct HWiNFOQueuedPower {
         return scope.current()?scope:HWiNFOQueuedPower{};
     }
 };
-static ymcc::hwinfo::Result nativeHWiNFOManage(ymcc::hwinfo::Request request,const HWiNFOQueuedPower& scope,unsigned long long demandGeneration=0,bool allowElevation=true) {
+static ymcc::hwinfo::Result nativeHWiNFOManage(ymcc::hwinfo::Request request,const HWiNFOQueuedPower& scope,unsigned long long demandGeneration=0,bool allowElevation=true,unsigned long long recoveryAttempt=0) {
     const auto cancelled=[scope,demandGeneration]{return monitorHWiNFOCancelled()||!scope.current()||
         (demandGeneration&&(g_monitorHWiNFODemandGeneration.load(std::memory_order_acquire)!=demandGeneration||!monitorHWiNFODemandActive()));};
     if(cancelled())return {15,false,ERROR_CANCELLED,"HWiNFO power scope retired",{}};
@@ -5839,10 +5960,17 @@ static ymcc::hwinfo::Result nativeHWiNFOManage(ymcc::hwinfo::Request request,con
     auto result = ymcc::hwinfo::run(std::move(request),cancelled,allowElevation,scope.cancellation.get());
     const auto* event=result.code==0?"hwinfo-management-complete":
         (result.code==11||result.code==12||result.code==16)?"hwinfo-recovery-launch-deferred":"hwinfo-management-failed";
-    appendNativeLifecycleLog(event,ymcc::hwinfo::asJson(result));
+    auto detail=ymcc::hwinfo::asJson(result);
+    if(recoveryAttempt){
+        detail["recoveryAttemptId"]=recoveryAttempt;
+        detail["recoveryPowerGeneration"]=scope.power.generation;
+        detail["recoveryDemandGeneration"]=demandGeneration;
+    }
+    appendNativeLifecycleLog(event,detail);
     return result;
 }
-static bool monitorLaunchHWiNFORecovery() {
+static bool monitorLaunchHWiNFORecovery(unsigned long long* queuedAttempt=nullptr) {
+    if(queuedAttempt)*queuedAttempt=0;
     if(g_monitorHWiNFODiagnosticInert.load()){
         appendNativeLifecycleLog("hwinfo-recovery-launch-failed",{{"reason","selftest-inert-queue-failure"},{"owner","ymcc-native"}});
         return false;
@@ -5853,7 +5981,8 @@ static bool monitorLaunchHWiNFORecovery() {
     bool expected=false;
     if(!g_monitorHWiNFOManagementPending.compare_exchange_strong(expected,true))return false;
     const auto demandGeneration=g_monitorHWiNFODemandGeneration.load(std::memory_order_acquire);
-    const bool queued=poolSubmit([scope,demandGeneration]{
+    const auto recoveryAttempt=g_monitorHWiNFORecoveryAttemptSequence.fetch_add(1,std::memory_order_relaxed)+1;
+    const bool queued=poolSubmit([scope,demandGeneration,recoveryAttempt]{
         const auto& recoveryPower=scope.power;
         const auto recoveryGeneration=recoveryPower.generation;
         struct Release{~Release(){g_monitorHWiNFOManagementPending.store(false);}}release;
@@ -5864,12 +5993,17 @@ static bool monitorLaunchHWiNFORecovery() {
             g_monitorHWiNFORecoveryDemandGeneration.store(demandGeneration,std::memory_order_relaxed);
             g_monitorHWiNFORecoveryGeneration.store(recoveryGeneration,std::memory_order_relaxed);
             g_monitorHWiNFORecoveryCancellation.store(scope.cancellation,std::memory_order_relaxed);
+            g_monitorHWiNFOCompletedAttempt.store(recoveryAttempt,std::memory_order_relaxed);
             g_monitorHWiNFORecoveryResult.store(code,std::memory_order_release);
+        };
+        const auto logException=[&](const char* detail){
+            appendNativeLifecycleLog("hwinfo-management-failed",{{"owner","ymcc-native"},{"detail",detail},{"code",1},
+                {"recoveryAttemptId",recoveryAttempt},{"recoveryPowerGeneration",recoveryGeneration},{"recoveryDemandGeneration",demandGeneration}});
         };
         try{
             const bool invalid=monitorHWiNFOCancelled()||!scope.current()||g_monitorHWiNFODemandGeneration.load(std::memory_order_acquire)!=demandGeneration||!monitorHWiNFODemandActive();
             const auto result=invalid?ymcc::hwinfo::Result{15,false,ERROR_CANCELLED,"Queued recovery invalidated",{}}:
-                nativeHWiNFOManage(std::move(request),scope,demandGeneration,g_monitorHWiNFORecoveryElevationAllowed.load(std::memory_order_acquire));
+                nativeHWiNFOManage(std::move(request),scope,demandGeneration,g_monitorHWiNFORecoveryElevationAllowed.load(std::memory_order_acquire),recoveryAttempt);
             // Keep retrying data recovery, but never repeat an unsuccessful UAC
             // prompt on the 30-second lane. An explicit demand restart re-arms it.
             if(scope.current()&&g_monitorHWiNFODemandGeneration.load(std::memory_order_acquire)==demandGeneration){
@@ -5877,13 +6011,13 @@ static bool monitorLaunchHWiNFORecovery() {
                 else if(result.elevationAttempted)g_monitorHWiNFORecoveryElevationAllowed.store(false);
             }
             complete(result.code);}
-        catch(const std::exception&e){appendNativeLifecycleLog("hwinfo-management-failed",{{"owner","ymcc-native"},{"detail",e.what()}});complete(1);}
-        catch(...){appendNativeLifecycleLog("hwinfo-management-failed",{{"owner","ymcc-native"},{"detail","Unknown native recovery exception"}});complete(1);}
+        catch(const std::exception&e){logException(e.what());complete(1);}
+        catch(...){logException("Unknown native recovery exception");complete(1);}
     });
     if(!queued){
         g_monitorHWiNFOManagementPending.store(false);
         appendNativeLifecycleLog("hwinfo-recovery-launch-failed",{{"reason","native-worker-queue-unavailable"},{"owner","ymcc-native"}});
-    }
+    }else if(queuedAttempt)*queuedAttempt=recoveryAttempt;
     return queued;
 }
 
@@ -6847,6 +6981,7 @@ static NativeNameIdentity nativeNameIdentityVerdict(
 // 返回值：Ok=可用；Rejected=不满足规则（调用方不得改选其他 PID）；
 //         NameUnavailable=拿不到镜像名（调用方回退完整枚举，保持旧语义）。
 enum class NativeOnePidResult { Ok, Rejected, NameUnavailable, Unavailable };
+enum class NativeOnePidNameRules { Check, OrdinaryCandidateAlreadyChecked };
 
 static NativeOnePidResult nativeScanGameOnePid(
     DWORD pid,
@@ -6855,7 +6990,8 @@ static NativeOnePidResult nativeScanGameOnePid(
     const std::vector<std::wstring>& whitelist,
     const std::vector<std::wstring>& configuredGameExes,
     NativeDetectedGame* out,
-    bool* topologyChanged = nullptr) {
+    bool* topologyChanged = nullptr,
+    NativeOnePidNameRules nameRules = NativeOnePidNameRules::Check) {
     if (topologyChanged) *topologyChanged = false;
     if (!out) return NativeOnePidResult::Rejected;
     *out = {};
@@ -6865,6 +7001,8 @@ static NativeOnePidResult nativeScanGameOnePid(
     // 有名字提示时先按名字过滤：与枚举路径同序，避免对已排除进程开句柄。
     std::wstring name = nameHint;
     const bool hasNameHint = !name.empty();
+    const bool ordinaryNameChecked = hasNameHint &&
+        nameRules == NativeOnePidNameRules::OrdinaryCandidateAlreadyChecked;
     // The rules are fixed for this invocation. Keep the first match for both
     // admission and the published rule; do not traverse the whitelist again.
     auto whitelistMatch = whitelist.end();
@@ -6873,7 +7011,7 @@ static NativeOnePidResult nativeScanGameOnePid(
             return sgNamePatternMatches(name, rule);
         });
     };
-    if (hasNameHint) {
+    if (hasNameHint && !ordinaryNameChecked) {
         whitelistMatch = matchWhitelist();
         if (whitelistMatch == whitelist.end() &&
             (nativeMonitorExcluded(name) || sgNameExcludedBy(name, userExcludes)))
@@ -6949,7 +7087,7 @@ static NativeOnePidResult nativeScanGameOnePid(
     if (!processCreated) return NativeOnePidResult::Unavailable;
 
     const bool isWhitelisted = whitelistMatch != whitelist.end();
-    const bool isCustomConfigured = nativeIsConfiguredGameExe(name, configuredGameExes);
+    const bool isCustomConfigured = !ordinaryNameChecked && nativeIsConfiguredGameExe(name, configuredGameExes);
     const SIZE_T minimumWorkingSet = static_cast<SIZE_T>(
         isCustomConfigured ? 0 : (isWhitelisted ? SG_CAPTURE_MIN_WS : SG_MIN_WS));
     if (workingSet < minimumWorkingSet) return memoryKnown ? NativeOnePidResult::Rejected : NativeOnePidResult::Unavailable;
@@ -6973,7 +7111,7 @@ static bool nativeGameDiscoveryTopologyRelevant(
     const ymcc::gameInventory::BasicEntry& entry,
     const ymcc::gameInventory::RuleKey& rules) {
     if (!entry.pid || entry.pid == 4 || entry.pid == GetCurrentProcessId()) return false;
-    const std::wstring name = sgBaseName(std::wstring(entry.name));
+    const std::wstring name = nativeIdentityNormalizeNameView(entry.name);
     return name.empty() || sgNameExcludedBy(name, rules.whitelist) ||
         (!nativeMonitorExcluded(name) && !sgNameExcludedBy(name, rules.excludes));
 }
@@ -7138,12 +7276,15 @@ static bool nativeScanGameConfiguredBest(
             return available;
         }
         if (tickCostEnabled()) g_gameValveConfiguredNamePasses.fetch_add(1, std::memory_order_relaxed);
-        for (const auto& entry : memo.rows) {
-            if (!entry.pid || entry.pid == 4 || entry.pid == GetCurrentProcessId()) continue;
-            const std::wstring name = sgBaseName(entry.name);
-            if (nativeIsConfiguredGameExe(name, configuredGameExes))
-                candidates.ranked.push_back({entry.pid, name, entry.workingSet, 0, 0, {}, entry.processCreated, entry.sequence});
-        }
+        memo.withRows([&](const auto& rows) {
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                const auto& entry = rows[i];
+                    if (!entry.pid || entry.pid == 4 || entry.pid == GetCurrentProcessId()) continue;
+                    const std::wstring name = nativeIdentityNormalizeNameView(entry.name);
+                    if (nativeIsConfiguredGameExe(name, configuredGameExes))
+                        candidates.ranked.push_back({entry.pid, name, entry.workingSet, 0, 0, {}, entry.processCreated, entry.sequence});
+            }
+        });
         candidates.rank();
     }
     *out = ymcc::gameInventory::next<NativeDetectedGame>(candidates, fast, started,
@@ -7388,18 +7529,21 @@ static NativeDetectedGame nativeScanGame(
             return fallback;
         }
         if (tickCostEnabled()) g_gameValveFullScans.fetch_add(1, std::memory_order_relaxed);
-        for (const auto& entry : memo.rows) {
-            if (!entry.pid || entry.pid == 4 || entry.pid == GetCurrentProcessId()) continue;
-            if (whitelist.empty() && configuredGameExes.empty() &&
-                entry.workingSet < static_cast<SIZE_T>(SG_MIN_WS)) continue;
-            const std::wstring name = sgBaseName(entry.name);
-            const bool white = sgNameExcludedBy(name, whitelist);
-            const bool custom = nativeIsConfiguredGameExe(name, configuredGameExes);
-            const SIZE_T threshold = static_cast<SIZE_T>(custom ? 0 : (white ? SG_CAPTURE_MIN_WS : SG_MIN_WS));
-            if (entry.workingSet < threshold) continue;
-            if (!white && (nativeMonitorExcluded(name) || sgNameExcludedBy(name, userExcludes))) continue;
-            candidates.ranked.push_back({entry.pid, name, entry.workingSet, custom ? 0u : (white ? 1u : 2u), 0, {}, entry.processCreated, entry.sequence});
-        }
+        memo.withRows([&](const auto& rows) {
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                const auto& entry = rows[i];
+                    if (!entry.pid || entry.pid == 4 || entry.pid == GetCurrentProcessId()) continue;
+                    if (whitelist.empty() && configuredGameExes.empty() &&
+                        entry.workingSet < static_cast<SIZE_T>(SG_MIN_WS)) continue;
+                    const std::wstring name = nativeIdentityNormalizeNameView(entry.name);
+                    const bool white = sgNameExcludedBy(name, whitelist);
+                    const bool custom = nativeIsConfiguredGameExe(name, configuredGameExes);
+                    const SIZE_T threshold = static_cast<SIZE_T>(custom ? 0 : (white ? SG_CAPTURE_MIN_WS : SG_MIN_WS));
+                    if (entry.workingSet < threshold) continue;
+                    if (!white && (nativeMonitorExcluded(name) || sgNameExcludedBy(name, userExcludes))) continue;
+                    candidates.ranked.push_back({entry.pid, name, entry.workingSet, custom ? 0u : (white ? 1u : 2u), 0, {}, entry.processCreated, entry.sequence});
+            }
+        });
         candidates.rank();
     }
     auto result = ymcc::gameInventory::next<NativeDetectedGame>(candidates, fast, started,
@@ -7595,7 +7739,7 @@ static bool nativeValveTargetStillValid(
     return true;
 }
 
-static NativeGameValveSnapshot nativeValveCommitLocked(
+static void nativeValveCommitLocked(
     const NativeDetectedGame& game,
     unsigned long long rulesEpoch) {
     if (game.pid && !g_gameValveTarget.game.pid && g_gameNoGameEpoch) ++g_gameNoGameEpoch;
@@ -7633,7 +7777,6 @@ static NativeGameValveSnapshot nativeValveCommitLocked(
     if(!sameSelection||!g_gameValveTarget.identityGeneration)
         steamOriginalRecoveryBusinessCommit(true,publication);
     else publication();
-    return g_gameValveTarget;
 }
 
 static void nativeValveTouchLocked() {
@@ -7809,7 +7952,6 @@ static NativeDetectedGame nativeValveAcquire(DWORD preferredPid = 0, unsigned re
     const auto qualificationPower = currentPowerGeneration();
     const auto qualificationInventory = ymcc::gameInventory::invalidation.load(std::memory_order_acquire);
     NativeGameValveSnapshot published;
-    NativeDetectedGame result;
     bool shouldPublish = false;
     std::vector<std::wstring> userExcludes;
     std::vector<std::wstring> whitelist;
@@ -7876,7 +8018,7 @@ static NativeDetectedGame nativeValveAcquire(DWORD preferredPid = 0, unsigned re
                 shouldPublish = true;
             } else {
                 requireCurrent();
-                result = nativeValveCommitLocked(preferred, rulesEpoch).game;
+                nativeValveCommitLocked(preferred, rulesEpoch);
                 published = g_gameValveTarget;
                 shouldPublish = true;
             }
@@ -7949,7 +8091,6 @@ static NativeDetectedGame nativeValveAcquire(DWORD preferredPid = 0, unsigned re
                 requireCurrent();
                 nativeValveTouchLocked();
             }
-            result = g_gameValveTarget.game;
             published = g_gameValveTarget;
             // Keep the shared snapshot heartbeat fresh even when the target
             // remains unchanged, so external legacy consumers cannot use a
@@ -7979,7 +8120,7 @@ static NativeDetectedGame nativeValveAcquire(DWORD preferredPid = 0, unsigned re
     if (observation) *observation = published;
     requireCurrent();
     if (shouldPublish) nativeValvePublish(published, true, paceAutomaticHeartbeat);
-    return result;
+    return std::move(published.game);
 }
 
 static NativeDetectedGame nativeDetectGame(DWORD preferredPid = 0) {
@@ -9348,11 +9489,12 @@ static void nativeMonitorLoop() {
             g_monitorHWiNFORecoveryCancellation.exchange({},std::memory_order_relaxed):nullptr;
         const auto completedGeneration=g_monitorHWiNFORecoveryGeneration.load(std::memory_order_relaxed);
         const auto completedDemandGeneration=g_monitorHWiNFORecoveryDemandGeneration.load(std::memory_order_relaxed);
+        const auto completedAttempt=recoveryResult>=0?g_monitorHWiNFOCompletedAttempt.load(std::memory_order_relaxed):0;
         if(recoveryResult>=0&&((recoveryCancellation&&recoveryCancellation->cancelled())||!recoveryPowerReady||completedGeneration!=recoveryPowerGeneration||completedDemandGeneration!=recoveryDemandGeneration||g_monitorHWiNFORecoveryNotification.load(std::memory_order_relaxed)!=collectionPower.observedNotificationSequence||g_monitorHWiNFORecoverySuspendSerial.load(std::memory_order_relaxed)!=collectionPower.suspendSerial)){
-            appendNativeLifecycleLog("hwinfo-recovery-result-discarded",{{"code",recoveryResult},{"completedGeneration",completedGeneration},{"currentGeneration",recoveryPowerGeneration},{"powerReady",recoveryPowerReady},{"completedDemandGeneration",completedDemandGeneration},{"demandGeneration",recoveryDemandGeneration},{"owner","ymcc-native"}});
+            appendNativeLifecycleLog("hwinfo-recovery-result-discarded",{{"code",recoveryResult},{"recoveryAttemptId",completedAttempt},{"completedGeneration",completedGeneration},{"currentGeneration",recoveryPowerGeneration},{"powerReady",recoveryPowerReady},{"completedDemandGeneration",completedDemandGeneration},{"demandGeneration",recoveryDemandGeneration},{"owner","ymcc-native"}});
         }else if(recoveryResult>=0&&!hwHealthy){
             hwRecoveryBudget.failed(recoveryResult,GetTickCount64());
-            appendNativeLifecycleLog("hwinfo-recovery-retry-scheduled",{{"attempts",hwRecoveryBudget.attempts},{"retryAtTick",hwRecoveryBudget.retryAt},{"code",recoveryResult},{"powerGeneration",recoveryPowerGeneration},{"owner","ymcc-native"}});
+            appendNativeLifecycleLog("hwinfo-recovery-retry-scheduled",{{"attempts",hwRecoveryBudget.attempts},{"retryAtTick",hwRecoveryBudget.retryAt},{"recoveryAttemptId",completedAttempt},{"code",recoveryResult},{"powerGeneration",recoveryPowerGeneration},{"owner","ymcc-native"}});
         }
         if(recoveryPowerReady&&!hwHealthy&&!g_monitorHWiNFOManagementPending.load()&&hwRecoveryBudget.due(GetTickCount64()))g_nativeHWiNFORecoveryArmed=true;
         if (hwHealthy) {
@@ -9406,8 +9548,10 @@ static void nativeMonitorLoop() {
                 hwRecoveryBudget.started();
                 g_hwInfoRecoveryCancelLogged = false;
                 // Queue the same-image native transaction; collection remains independent.
-                if (monitorLaunchHWiNFORecovery()) {
+                unsigned long long queuedAttempt=0;
+                if (monitorLaunchHWiNFORecovery(&queuedAttempt)) {
                     appendNativeLifecycleLog("hwinfo-recovery-launch", {
+                        {"recoveryAttemptId",queuedAttempt},
                         {"result", "queued"}, {"startupConfirmed", false}, {"trigger", "monitor-hw-unhealthy-armed"},
                         {"reason", sustainedProducerStall ? "persistent-producer-stall" : "shared-memory-unavailable"},
                         {"producerPollTime", hw.producerPollTime},
@@ -10902,12 +11046,14 @@ static bool sgSyncEnableMirror(const json* bootContext=nullptr) {
 
 static std::timed_mutex g_sgConfigWriteMx;
 static void sgSaveConfig(bool rememberOrdinary = false, const json& preferenceIntent = json(),
-    const json* stagedGuard = nullptr, const json* bootContext = nullptr, const std::function<bool()>& stillValid = nullptr) {
+    const json* stagedGuard = nullptr, const json* bootContext = nullptr, const std::function<bool()>& stillValid = nullptr,
+    const std::function<bool()>& commitCurrent = nullptr) {
     const auto requireOwner=[&]{if(stillValid&&!stillValid())throw std::runtime_error("BOOT_SLEEP_GUARD_REQUEST_EXPIRED");};
     requireOwner();
     std::unique_lock<std::timed_mutex> serial(g_sgConfigWriteMx,std::defer_lock);
     if(!serial.try_lock_for(std::chrono::milliseconds(2000)))throw std::runtime_error("Sleep guard configuration is busy");
     requireOwner();
+    if(commitCurrent&&!commitCurrent())throw std::runtime_error("SLEEP_GUARD_POWER_EXPIRED");
     const auto owned=[&](const auto& operation){requireOwner();operation();requireOwner();};
     const auto stopConfiguredWork=[&]{
         if(!g_guardEnabled||!g_sgRetrySleepTimeout||g_sgMode=="off")owned([&]{sgSleepTimeoutStop("timeout-setting-disabled");});
@@ -10950,9 +11096,14 @@ static void sgSaveConfig(bool rememberOrdinary = false, const json& preferenceIn
             for(const auto* key:{"factMonitorEnabled","sleepPowerPlanOptimizationEnabled","staticWakeAutoScanEnabled","wakePasswordEnabled","autoWakeRecovery"})
                 if(all["sleep"].contains(key))section[key]=all["sleep"][key];
         return !rememberOrdinary || ymcc::bootPreferences::rememberSection(all, "sleep", section, preferenceIntent);
-    });
+    },commitCurrent);
     requireOwner();
-    if(!saved)throw std::runtime_error("Failed to write sleep config");
+    if(!saved){
+        if(commitCurrent&&!commitCurrent())throw std::runtime_error("SLEEP_GUARD_POWER_EXPIRED");
+        throw std::runtime_error("Failed to write sleep config");
+    }
+    // A committed preference must still be published to runtime. Retirement
+    // gates the durable write, not the reconciliation after it succeeded.
     if(stagedGuard){
         const auto publish=[&]{
             g_sgMode=j.at("mode").get<std::string>();g_sgPauseResume=j.at("pauseGameOnSleep").get<bool>();
@@ -10973,7 +11124,7 @@ static void sgSaveConfig(bool rememberOrdinary = false, const json& preferenceIn
 static std::wstring summonPath() {
     return L"C:\\SOFT\\YeMan\\PowerControl\\summon.json";
 }
-static void summonSave(bool includeMouseMode=false);
+static void summonSave(bool includeMouseMode=false, const json* startupPreimage=nullptr);
 static std::shared_ptr<MouseAutoRulesState> mouseAutoRulesParse(const json& raw,std::uint64_t epoch){
  auto out=std::make_shared<MouseAutoRulesState>();out->overrides.epoch=epoch;
  try {
@@ -11000,15 +11151,28 @@ static std::shared_ptr<MouseAutoRulesState> mouseAutoRulesParse(const json& raw,
 
 static void summonLoad() {
     GamepadSerialEvent::ConfigurationWrite actionConfiguration(true); // Actual reload retires earlier compatibility actions.
-    bool completedBaseline=false;
-    json settings = ymSettingsSummonStartupSection(completedBaseline);
-    // Once migration completed, an empty unified section inherits defaults.
-    // An obsolete summon.json must not become a new unified preference.
-    std::string c = settings.empty() && !completedBaseline ? sgReadFile(summonPath()) : settings.dump();
-    bool needsSave = false;
-    if (!c.empty()) {
+    bool importLegacy=false;
+    bool blockRepair=false;
+    const json settings = ymSettingsSummonStartupSection(importLegacy, blockRepair);
+    json j = settings;
+    if (importLegacy) {
         try {
-            json j = json::parse(c);
+            // Legacy summon becomes the gamepad section, one level below the root.
+            auto legacy = ymcc::settingsBaseline::parseDocument(ymSettingsReadRaw(summonPath()), 1);
+            if (legacy.is_object()) {
+                // A partial main document wins for explicit values. Read only
+                // missing startup preferences from the legacy mirror in memory.
+                for (const char* key : {"enabled","bDoubleMinimize","startDoubleF7","tdpShortcut",
+                        "fpsShortcut","killGame","openKeyboard","returnDesktop","mouseToggle",
+                        "mouseMode","mouseBackend","mouseAutoRules"}) {
+                    if (!j.contains(key) && legacy.contains(key)) j[key] = legacy[key];
+                }
+            }
+        } catch (...) {} // A legacy read cannot replace a valid unified preference.
+    }
+    bool needsSave = false;
+    if (j.is_object()) {
+        try {
             g_mouseAutoRules.store(mouseAutoRulesParse(j.value("mouseAutoRules",json::object()),1),std::memory_order_release);
             auto loadBool = [&](const char* key, bool& dst, bool fallback) {
                 if (!j.contains(key) || !j[key].is_boolean()) {
@@ -11020,7 +11184,10 @@ static void summonLoad() {
             };
             loadBool("enabled", g_summonEnabled, true);
             loadBool("bDoubleMinimize", g_bDoubleMinimize, true);
-            loadBool("startDoubleF7", g_startDoubleF7, false); // Retired default; keep explicit compatibility values.
+            // An omitted retired binding means OFF, not a damaged setting that needs a disk write.
+            // Preserve valid explicit legacy values; repair malformed values only when present.
+            if (j.contains("startDoubleF7")) loadBool("startDoubleF7", g_startDoubleF7, false);
+            else g_startDoubleF7 = false;
             loadBool("tdpShortcut", g_tdpShortcut, true);
             loadBool("fpsShortcut", g_fpsShortcut, true);
             loadBool("killGame", g_killGame, true);
@@ -11046,12 +11213,19 @@ static void summonLoad() {
     } else {
         needsSave = true;
     }
-    // 首次启动、字段缺失或 JSON 损坏时只补齐当前文件，不覆盖已有合法用户配置。
-    // Before WebView2 performs the one-time legacy migration, do not create a
-    // partial unified file that could hide the other legacy sections.
-    if (needsSave && (ymSettingsExists() || !c.empty() && !settings.empty())) summonSave(true);
+    // The unified migration owns the first durable repair of an importable main.
+    // Otherwise these defaults would become explicit main-file values and mask
+    // valid legacy preferences before the settings repository can merge them.
+    if (needsSave && !blockRepair && !importLegacy) {
+        try {
+            if (ymSettingsExists() || !settings.empty()) summonSave(true, &settings);
+        } catch (const std::exception&) {
+            // Automatic repair is opportunistic. A lock/read failure leaves the
+            // saved files alone and must not prevent the application from starting.
+        }
+    }
 }
-static void summonSave(bool includeMouseMode) {
+static void summonSave(bool includeMouseMode, const json* startupPreimage) {
     json j = {
         {"enabled", g_summonEnabled},
         {"bDoubleMinimize", g_bDoubleMinimize},
@@ -11067,7 +11241,19 @@ static void summonSave(bool includeMouseMode) {
         j["mouseBackend"]=g_legacyGamebarMouseRetirement.load(std::memory_order_acquire)?"gamebar":g_mouseBackend;}
     std::error_code ec;
     fspath::create_directories(fspath::path(summonPath()).parent_path(), ec);
-    ymSettingsPatchSection("gamepad", j);
+    if (!startupPreimage) {
+        ymSettingsPatchSection("gamepad", j);
+        return;
+    }
+    // The patch writer owns SettingsFileGuard here. A new mouse preference,
+    // sibling edit, or replacement with an importable document wins over repair.
+    ymSettingsPatchSection("gamepad", j, [startupPreimage](const json& current) {
+        if (current != *startupPreimage) return false;
+        bool importLegacy = false, blockRepair = false;
+        const auto live = ymSettingsSectionReadCachedUnlocked("gamepad", nullptr, nullptr, nullptr,
+                                                             nullptr, &importLegacy, &blockRepair);
+        return !importLegacy && !blockRepair && live == *startupPreimage;
+    });
 }
 
 // ── 掌机前端自动关闭：配置持久化于 PowerControl\autoclose.json ──
@@ -11225,7 +11411,8 @@ static bool g_taskbarLayoutNeedsRefresh = false;
 #define GP_STATE_FALLBACK_TIMER_ID 0x5A35 // ROG/复合 HID 驱动可能漏投 WM_INPUT 时的低频状态兜底
 
 static void showWindowAnimated(HWND hwnd, int showCmd, bool activate,
-    const std::function<bool()>* presentationCurrent = nullptr, bool* committed = nullptr);
+    const std::function<bool()>* presentationCurrent = nullptr, bool* committed = nullptr,
+    std::uint64_t mouseSummonTicket = 0);
 static void shortcutSummonClearRenderWait();
 static void hideWindowAnimated(HWND hwnd, bool preserveRestoreIntent = false,
                                const char* overlayEntrypoint = "hideWindowAnimated");
@@ -12852,7 +13039,8 @@ static void bringToFront(HWND hwnd, bool maximizeWindow = false,
     if (!admitted()) return;
     if(hwnd==g_hwnd&&g_gameOverlay.active()){g_gameOverlay.requestCheck();return;}
     if (!hwnd) return;
-    if (!focusPrepareSummonSession(nullptr, outsideSteamFse)) return;
+    std::uint64_t mouseSummonTicket=0;
+    if (!focusPrepareSummonSession(&mouseSummonTicket, outsideSteamFse)) return;
     const auto sequence = g_focusSessionSequence;
     const std::function<bool()> current = [&] { return sequence == g_focusSessionSequence && admitted(); };
     if (!current()) return;
@@ -12864,7 +13052,7 @@ static void bringToFront(HWND hwnd, bool maximizeWindow = false,
     // after an animated tray hide while WebView2 and the frontend media are
     // already paused, so a controller-only restore is not sufficient.
     showWindowAnimated(hwnd, maximizeWindow ? SW_MAXIMIZE : IsIconic(hwnd) ? SW_RESTORE : SW_SHOW, false,
-        presentationCurrent ? &current : nullptr, committed);
+        presentationCurrent ? &current : nullptr, committed, mouseSummonTicket);
     if (!current() || (committed && !*committed)) return;
     ipc_emit("window.summoned", {});
     if (!current()) return;
@@ -12899,7 +13087,6 @@ static void hideWindowAnimated(HWND hwnd, bool preserveRestoreIntent, const char
 // ── 手柄全局快捷调节前向声明（调用 ipc_emit） ──
 static inline int clampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static void nativeAdjustTdp(int delta);
-static void nativeAdjustRtss(int delta);
 static void nativeApplyBrightness(int dir, bool enabled, int step = 5);
 static void toggleMouseMode(ymcc::mousePolicy::ModeChange change, std::uint64_t shortcutAttempt,
                             const ymcc::sleeppower::SharedPowerV1& power);
@@ -13047,6 +13234,8 @@ unsigned long long readAttemptSequence=0,readPowerGeneration=0,readContinuityGen
     // Read-owner stamped immutable physical key; null never becomes a slot/name fallback.
     std::shared_ptr<const std::string> axisCalibrationDeviceKey;
     bool axisCalibrationLtAnalog=false,axisCalibrationRtAnalog=false;
+    // Immutable provider classification of this read; never runtime admission.
+    std::uint8_t readBindingOrdinal=0;
 };
 // Shared source contract: frames, shortcuts, calibration, feedback and recovery
 // health all bind the same published source facts through the capability catalog.
@@ -13060,6 +13249,25 @@ static ymcc::capabilities::controller::InputBinding inputCaptureBindStandardInpu
     if(sample->inputSource=="rog-medium-xinput" && sample->physicalReaderPid && sample->physicalReaderSequence)
         return ymcc::capabilities::controller::bindStandardInput("xinput",sample->connectedMask);
     return ymcc::capabilities::controller::bindStandardInput(sample->inputSource,sample->connectedMask);
+}
+// Zero is unbound, including the initial/reset snapshot (source "none", no slots).
+static_assert(ymcc::capabilities::controller::inputProviders.size() <= UINT8_MAX);
+static_assert([] {
+    for (const auto& row : ymcc::capabilities::controller::inputProviders)
+        for (auto alias : row.sourceAliases) if (alias == "none") return false;
+    return true;
+}());
+static std::uint8_t inputCaptureReadBindingOrdinal(ymcc::capabilities::controller::InputBinding binding) noexcept {
+    const auto& providers=ymcc::capabilities::controller::inputProviders;
+    for (std::size_t i=0;i<providers.size();++i)
+        if (binding.provider==&providers[i]) return static_cast<std::uint8_t>(i+1);
+    return 0;
+}
+static ymcc::capabilities::controller::InputBinding inputCapturePublishedReadBinding(const InputCaptureGamepadSnapshot* source) noexcept {
+    const auto& providers=ymcc::capabilities::controller::inputProviders;
+    const auto ordinal=source ? source->readBindingOrdinal : 0;
+    if (ordinal==0 || static_cast<std::size_t>(ordinal)>providers.size()) return {};
+    return {&providers[ordinal-1]};
 }
 static thread_local const InputCaptureGamepadSnapshot* t_commonFrameSource=nullptr;
 struct CommonFrameSourceScope {
@@ -14307,6 +14515,7 @@ static std::atomic<bool> g_sensorSuspendCallbackActive{false};
 constexpr UINT32 kInputCaptureWakeSensorPollIntervalMs = 2000;
 constexpr int kInputCaptureWakeSensorPollMaxAttempts = 5;
 static std::atomic<bool> g_sensorWakePollActive{false};
+static std::weak_ptr<ymcc::inputHost::sharedPower::Scope> g_sensorWakePollPower; // Sensor STA only.
 static std::atomic<UINT64> g_sensorWakePollToken{0};      // 绑定的 sensor generation
 static std::atomic<int> g_sensorWakePollAttempts{0};
 // F4（第七十七批，死开关修复）：日志详细车道开关——input.diagnostics.
@@ -15737,7 +15946,14 @@ static void oemVirtualCaptureLocked(OemProducerTokens& tokens,
     auto& observation=tokens.virtualObservation;
     observation.capturedAt=capturedAt;observation.controller=g_oemVirtualControllerSample;observation.desktop=g_oemVirtualDesktopSample;observation.sequenceOwned={};
     // Only published scalar ownership, never the mutating GetAsync-based query.
-    for(unsigned vk=0;vk<256;++vk)if(observation.desktop.keys.has(vk)&&nativeKeyboardSequenceInputFenceValue(static_cast<WORD>(vk)))observation.sequenceOwned.set(vk);
+    for(unsigned word=0;word<observation.desktop.keys.words.size();++word){
+        auto remaining=observation.desktop.keys.words[word];
+        while(remaining){
+            const unsigned vk=word*64u+static_cast<unsigned>(std::countr_zero(remaining));
+            if(nativeKeyboardSequenceInputFenceValue(static_cast<WORD>(vk)))observation.sequenceOwned.set(vk);
+            remaining&=remaining-1;
+        }
+    }
     observation.known=true;observation.epoch=g_oemShortcutEdgeEpoch.load(std::memory_order_acquire);
     observation.power=currentPowerGeneration();observation.profile=g_oemBackProfileId.load(std::memory_order_acquire);
     observation.keyboardInterfaceGeneration=g_gpdBackIfaceGen.load(std::memory_order_acquire);
@@ -26543,8 +26759,9 @@ static constexpr size_t kInputCaptureSampleQueueLimit = 256;
 static void inputCaptureQueueSample(json rec);
 static void inputCaptureDrainQueuedSamples();
 
-static void inputCaptureStartWinRtSensorsImpl();  // 定义在后部（冷启动完整路径）
-static void inputCaptureArmWakeSensorPollIfAbsent();  // 定义在 resubscribe 之后（批90 提取）
+static void inputCaptureStartWinRtSensorsImpl(const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& expectedPower={},
+    const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& initiatingPower={});
+static void inputCaptureArmWakeSensorPollIfAbsent(const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& power);
 static bool inputCaptureMockHandshakeFlag();  // MOCK 伪装握手门（2026-09-15，定义在后部）
 
 // MSI-G3E-20261011: a real COM Sensor API reader for the internal sensor that
@@ -26574,31 +26791,32 @@ static bool inputCaptureSensorStopRequested() {
     return g_inputCaptureSensorsSuspended.load(std::memory_order_acquire) ||
         !power || !power->current() || !inputCaptureSensorPowerMayRun() || g_sensorThreadMailbox.stopRequested();
 }
-template<class Sensor>
-static Sensor inputCaptureAvailableWinRtSensor(const char* kind) {
+template<class Sensor,class Stop>
+static Sensor inputCaptureAvailableWinRtSensor(const char* kind,const Stop& stop) {
     ymcc::sensors::ChoiceReceipt receipt;
     const ULONGLONG deadline=GetTickCount64()+1500;
     Sensor sensor=ymcc::sensors::chooseAvailable<Sensor>(
-        []{return Sensor::GetDefault();},
+        [&]{return stop()?Sensor{nullptr}:Sensor::GetDefault();},
         [&] {
+            if(stop())return std::vector<ymcc::sensors::Candidate>{};
             const auto devices=ymcc::sensors::getStaResults(
                 winrt::Windows::Devices::Enumeration::DeviceInformation::FindAllAsync([]{
                     if constexpr(std::is_same_v<Sensor,winrt::Windows::Devices::Sensors::Accelerometer>)
                         return Sensor::GetDeviceSelector(winrt::Windows::Devices::Sensors::AccelerometerReadingType::Standard);
                     else return Sensor::GetDeviceSelector();
                 }()),
-                deadline,[]{return inputCaptureSensorStopRequested();});
+                deadline,stop);
             std::vector<ymcc::sensors::Candidate> candidates;
             for(const auto& device:devices) candidates.push_back({W2U(std::wstring(device.Id().c_str())),device.IsEnabled()});
             return candidates;
         },
         [&](const std::string& id) {
-            if(GetTickCount64()>=deadline || inputCaptureSensorStopRequested()) return Sensor{nullptr};
-            return ymcc::sensors::getStaResults(Sensor::FromIdAsync(U2W(id)),deadline,
-                []{return inputCaptureSensorStopRequested();});
+            if(GetTickCount64()>=deadline || stop()) return Sensor{nullptr};
+            return ymcc::sensors::getStaResults(Sensor::FromIdAsync(U2W(id)),deadline,stop);
         },receipt);
-    if(!receipt.usedDefault && (GetTickCount64()>=deadline || inputCaptureSensorStopRequested())) {
-        sensor=nullptr;receipt.stage=inputCaptureSensorStopRequested()?"cancelled":"timeout";
+    const bool cancelled=stop();
+    if(cancelled || (!receipt.usedDefault && GetTickCount64()>=deadline)) {
+        sensor=nullptr;receipt.stage=cancelled?"cancelled":"timeout";
     }
     if(!receipt.usedDefault) appendDomainLog("gyro","sensor-winrt-discovery",{{"kind",kind},{"stage",receipt.stage},
         {"enumerated",receipt.enumerated},{"enabled",receipt.enabled},{"opened",receipt.opened},
@@ -26630,8 +26848,11 @@ static bool inputCaptureStopHcWindowsSensorApi() {
     return g_hcWindowsSensorApiProvider.stop();
 }
 
-static bool inputCaptureStartMsiSensorApi(UINT64 generation) {
-    if (!g_inputCaptureSink || inputCaptureSensorStopRequested() ||
+static bool inputCaptureStartMsiSensorApi(UINT64 generation,
+    const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& expectedPower) {
+    const auto powerCurrent=[expectedPower]{return expectedPower && g_sensorActivePower.load(std::memory_order_acquire)==expectedPower &&
+        expectedPower->current() && !inputCaptureSensorStopRequested();};
+    if (!g_inputCaptureSink || !powerCurrent() ||
         !inputCaptureMsiLegacyNeeded(g_machineIdentity,static_cast<bool>(g_gyroSensor),static_cast<bool>(g_accelSensor))) return false;
     const auto* capability=ymcc::msi_sensor::motionCapability(g_machineIdentity.deviceClass,g_machineIdentity.product);
     if(!capability) return false;
@@ -26639,6 +26860,7 @@ static bool inputCaptureStartMsiSensorApi(UINT64 generation) {
     g_msiSensorApiGeneration.store(generation,std::memory_order_release);
     ymcc::msi_sensor::Options options;
     options.generation=generation;
+    options.admitted=powerCurrent;
     options.wantGyro=!g_gyroSensor; options.wantAccel=!g_accelSensor;
     options.clawHidCompatible=capability->clawHidSensorApiLayout;
     options.diagnostic=[generation](const char* event,HRESULT hr) {
@@ -26657,9 +26879,8 @@ static bool inputCaptureStartMsiSensorApi(UINT64 generation) {
         appendDomainLog("gyro","sensorapi-inventory",{{"generation",generation},{"sensors",rows},
             {"gyroIndex",gyro},{"accelIndex",accel},{"selectionScope","declared-type-or-claw-physical-name-or-sdk-fields"}});
     };
-    const auto power=g_sensorActivePower.load(std::memory_order_acquire);
-    options.sample=[sink,generation,capability,power](const ymcc::msi_sensor::Sample& sample) {
-        if(!power || !power->current() || g_msiSensorApiGeneration.load(std::memory_order_acquire)!=generation) return;
+    options.sample=[sink,generation,capability,powerCurrent](const ymcc::msi_sensor::Sample& sample) {
+        if(!powerCurrent() || g_msiSensorApiGeneration.load(std::memory_order_acquire)!=generation) return;
         const bool gyro=sample.kind==ymcc::msi_sensor::Kind::Gyro;
         const std::string deviceId=sample.descriptor.devicePath.empty()
             ? "sensorapi:"+ymcc::msi_sensor::guidString(sample.descriptor.id)
@@ -26691,7 +26912,7 @@ static bool inputCaptureStartMsiSensorApi(UINT64 generation) {
                 {"matrixPhysicalValidation","not-claimed"},{"mockHandshake",false}});
         }
     };
-    const bool started=g_msiSensorApiProvider.start(std::move(options));
+    const bool started=powerCurrent()&&g_msiSensorApiProvider.start(std::move(options));
     if(!started) g_msiSensorApiGeneration.store(0,std::memory_order_release);
     appendDomainLog("gyro","sensorapi-status",{{"phase",started ? "fallback-pending-first-reading" : "fallback-start-refused"},
         {"generation",generation},{"hardwareReady",false},{"winrtGyroPreferred",static_cast<bool>(g_gyroSensor)},
@@ -26788,8 +27009,11 @@ static void inputCaptureStopWinRtSensorsImpl() {
 // E3（五十五批）：Resume = 同对象重订阅（HC IMUGyrometer.UpdateSensor +
 // StartListening，IMUGyrometer.cs:18-73），不重建传感器对象；对象缺失时
 // 回退完整 start（冷启动兜底，不新增重建语义）。仅在专职 STA 线程内调用。
-static bool inputCaptureStartHcWindowsSensorApi(UINT64 generation) {
-    if(!g_inputCaptureSink || inputCaptureSensorStopRequested() || !generation ||
+static bool inputCaptureStartHcWindowsSensorApi(UINT64 generation,
+    const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& expectedPower) {
+    const auto powerCurrent=[expectedPower]{return expectedPower && g_sensorActivePower.load(std::memory_order_acquire)==expectedPower &&
+        expectedPower->current() && !inputCaptureSensorStopRequested();};
+    if(!g_inputCaptureSink || !powerCurrent() || !generation ||
         !inputCaptureHcWindowsLegacyNeeded(g_machineIdentity,static_cast<bool>(g_gyroSensor),static_cast<bool>(g_accelSensor))) return false;
     if(g_hcWindowsSensorApiProvider.running()) return false;
     const bool partialWinRt=static_cast<bool>(g_gyroSensor)||static_cast<bool>(g_accelSensor);
@@ -26797,7 +27021,7 @@ static bool inputCaptureStartHcWindowsSensorApi(UINT64 generation) {
         // Retire an incomplete pair before starting the single-provider fallback.
         inputCaptureStopWinRtSensorsImpl();
     if(g_sensorUnsubscribeRetained.load(std::memory_order_acquire))return false;
-        if(inputCaptureSensorStopRequested() || g_hcWindowsSensorApiProvider.running()) return false;
+        if(!powerCurrent() || g_hcWindowsSensorApiProvider.running()) return false;
         generation=g_inputCaptureSensorGeneration;
         g_inputCaptureSink->SetBindingGeneration(generation);
     }
@@ -26807,6 +27031,7 @@ static bool inputCaptureStartHcWindowsSensorApi(UINT64 generation) {
     g_hcWindowsSensorApiGeneration.store(generation,std::memory_order_release);
     ymcc::msi_sensor::Options options;
     options.generation=generation;options.wantGyro=true;options.wantAccel=true;
+    options.admitted=powerCurrent;
     options.clawHidCompatible=false;options.accelPollFloorMs=kInputCaptureRequestedSensorIntervalMs;
     options.diagnostic=[generation,deviceClass](const char* event,HRESULT hr) {
         if(g_hcWindowsSensorApiGeneration.load(std::memory_order_acquire)!=generation) return;
@@ -26823,9 +27048,8 @@ static bool inputCaptureStartHcWindowsSensorApi(UINT64 generation) {
             {"sensors",rows},{"gyroIndex",gyro},{"accelIndex",accel},{"selectionScope","standard-sdk-only;unique-per-kind"},
             {"completePairSelected",gyro>=0&&accel>=0},{"hardwareReady",false}});
     };
-    const auto power=g_sensorActivePower.load(std::memory_order_acquire);
-    options.sample=[sink,generation,deviceClass,power](const ymcc::msi_sensor::Sample& sample) {
-        if(!power || !power->current() || g_hcWindowsSensorApiGeneration.load(std::memory_order_acquire)!=generation || sample.generation!=generation ||
+    options.sample=[sink,generation,deviceClass,powerCurrent](const ymcc::msi_sensor::Sample& sample) {
+        if(!powerCurrent() || g_hcWindowsSensorApiGeneration.load(std::memory_order_acquire)!=generation || sample.generation!=generation ||
             sink->activeBindingGeneration.load(std::memory_order_acquire)!=generation || !sample.timestamp100ns) return;
         const bool gyro=sample.kind==ymcc::msi_sensor::Kind::Gyro;
         if(sample.layout!=(gyro?"sdk-motion-gyro-dps":"sdk-motion-accel-g")) return;
@@ -26854,7 +27078,7 @@ static bool inputCaptureStartHcWindowsSensorApi(UINT64 generation) {
                 {"matrixAppliedAtIngress",false},{"completePairObserved",meta.gyroPresent&&meta.accelPresent},{"mockHandshake",false}});
         }
     };
-    const bool started=g_hcWindowsSensorApiProvider.start(std::move(options));
+    const bool started=powerCurrent()&&g_hcWindowsSensorApiProvider.start(std::move(options));
     if(!started)g_hcWindowsSensorApiGeneration.store(0,std::memory_order_release);
     appendDomainLog("gyro","hc-windows-sensorapi-status",{{"phase",started?"pending-first-reading":"start-refused"},
         {"generation",generation},{"deviceClass",deviceClass},{"partialWinRtRetired",partialWinRt},
@@ -26862,10 +27086,16 @@ static bool inputCaptureStartHcWindowsSensorApi(UINT64 generation) {
     return started;
 }
 
-static void inputCaptureResubscribeWinRtSensorsImpl() {
-    if (!g_inputCaptureSink || inputCaptureSensorStopRequested()) return;
+static void inputCaptureResubscribeWinRtSensorsImpl(const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& expectedPower={},
+    const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& initiatingPower={}) {
+    const auto power=expectedPower?expectedPower:g_sensorActivePower.load(std::memory_order_acquire);
+    const auto stop=[&]{return !power || g_sensorActivePower.load(std::memory_order_acquire)!=power ||
+        !power->current() || (initiatingPower && !initiatingPower->current()) || inputCaptureSensorStopRequested();};
+    if (!g_inputCaptureSink || stop()) return;
     if (!g_gyroSensor && !g_accelSensor) {
-        inputCaptureStartWinRtSensorsImpl();
+        inputCaptureStartWinRtSensorsImpl(power,initiatingPower);
+        if(stop() && g_sensorActivePower.load(std::memory_order_acquire)==power)
+            g_inputCaptureSensorsSuspended.store(true,std::memory_order_release);
         return;
     }
     // 幂等：若已订阅（E4 场景校准完成时流仍活跃），先退订再重订，避免
@@ -26875,8 +27105,9 @@ static void inputCaptureResubscribeWinRtSensorsImpl() {
         inputCaptureUnsubscribeWinRtSensorsImpl();
     // A failed revoke retains its token AND paused admission so a later valid resume can retry.
     if (g_gyroReadingChangedSubscribed || g_accelReadingChangedSubscribed ||
-        !g_msiSensorApiProvider.stopped() || !g_hcWindowsSensorApiProvider.stopped() || inputCaptureSensorStopRequested()) {
-        g_inputCaptureSensorsSuspended.store(true, std::memory_order_release);
+        !g_msiSensorApiProvider.stopped() || !g_hcWindowsSensorApiProvider.stopped() || stop()) {
+        if(g_sensorActivePower.load(std::memory_order_acquire)==power)
+            g_inputCaptureSensorsSuspended.store(true, std::memory_order_release);
         appendNativeLifecycleLog("gyro-power-resubscribe-deferred", {{"reason", "previous-reader-not-retired-or-power-blocked"}});
         return;
     }
@@ -26884,32 +27115,42 @@ static void inputCaptureResubscribeWinRtSensorsImpl() {
     const UINT64 bindingGeneration = ++g_inputCaptureSensorGeneration;
     g_inputCaptureSink->SetBindingGeneration(bindingGeneration);
     const auto sink = g_inputCaptureSink;
-    const auto power=g_sensorActivePower.load(std::memory_order_acquire);
+    const auto retirePartial=[&]{
+        inputCaptureUnsubscribeWinRtSensorsImpl();
+        if(g_sensorActivePower.load(std::memory_order_acquire)==power)
+            g_inputCaptureSensorsSuspended.store(true,std::memory_order_release);
+    };
     if (g_gyroSensor) {
         try {
             const UINT32 interval = (std::max)(g_gyroSensor.MinimumReportInterval(), kInputCaptureRequestedSensorIntervalMs);
             g_gyroSensor.ReportInterval(interval);
         } catch (...) {}
+        if(stop()){retirePartial();return;}
         g_gyroReadingChangedToken = g_gyroSensor.ReadingChanged([sink, bindingGeneration,power](const auto&, const auto& args) {
             if(power && power->current())sink->OnGyro(args, bindingGeneration);
         });
         g_gyroReadingChangedSubscribed = true;
     }
+    if(stop()){retirePartial();return;}
     if (g_accelSensor) {
         try {
             const UINT32 interval = (std::max)(g_accelSensor.MinimumReportInterval(), kInputCaptureRequestedSensorIntervalMs);
             g_accelSensor.ReportInterval(interval);
         } catch (...) {}
+        if(stop()){retirePartial();return;}
         g_accelReadingChangedToken = g_accelSensor.ReadingChanged([sink, bindingGeneration,power](const auto&, const auto& args) {
             if(power && power->current())sink->OnAccel(args, bindingGeneration);
         });
         g_accelReadingChangedSubscribed = true;
     }
-    inputCaptureStartMsiSensorApi(bindingGeneration);
-    inputCaptureStartHcWindowsSensorApi(bindingGeneration);
+    if(stop()){retirePartial();return;}
+    inputCaptureStartMsiSensorApi(bindingGeneration,power);
+    if(stop()){retirePartial();return;}
+    inputCaptureStartHcWindowsSensorApi(bindingGeneration,power);
+    if(stop()){retirePartial();return;}
     // E8（六十八批，用户已批准）：唤醒转场完成但传感器仍缺失
     // （Resubscribe 失败/GetDefault null）→ 启动受限轮询（arm 辅助见下）。
-    inputCaptureArmWakeSensorPollIfAbsent();
+    inputCaptureArmWakeSensorPollIfAbsent(power);
 }
 
 static bool inputCaptureVirtualGyroWakeBusy();
@@ -26917,15 +27158,16 @@ static bool inputCaptureVirtualGyroHostMayWake();
 
 // This is called only after the existing Host accepts a current physical-source frame.
 // No waiting, device access or settings write is allowed under the Host lock.
-static void inputCaptureNoteVirtualGyroReady(unsigned long long hostEpoch, std::uint64_t config) {
+static void inputCaptureNoteVirtualGyroReady(unsigned long long hostEpoch, std::uint64_t config,
+        const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& submittedPower) {
     const auto power=currentPowerGeneration();
-    if(!config || !g_virtualGyroWake.needsReady(hostEpoch,power) || !inputCaptureVirtualGyroHostMayWake() || inputCaptureSensorStopRequested() ||
+    if(!config || !g_virtualGyroWake.needsReady(hostEpoch,power,submittedPower.get()) || !inputCaptureVirtualGyroHostMayWake() || inputCaptureSensorStopRequested() ||
         g_exitRequested.load(std::memory_order_acquire) || !g_inputReady.load(std::memory_order_acquire) ||
         g_externalPriorityVirtualSuspended.load(std::memory_order_acquire) ||
         !g_sleepRecoveryOutputWanted.load(std::memory_order_acquire))return;
     const auto sink=g_inputCaptureSink;
     const auto generation=sink?sink->activeBindingGeneration.load(std::memory_order_acquire):0;
-    if(g_virtualGyroWake.accepted(hostEpoch,power,ymcc::windows_motion::retain(sink,generation),GetTickCount64(),config)) {
+    if(g_virtualGyroWake.accepted(hostEpoch,power,ymcc::windows_motion::retain(sink,generation),GetTickCount64(),config,submittedPower)) {
         if(g_sensorThreadWake)SetEvent(g_sensorThreadWake);
         appendNativeLifecycleLog("gyro-virtual-link-wake",{{"phase","queued"},{"hostEpoch",hostEpoch},
             {"bindingGeneration",generation},{"settleMs",ymcc::sensors::virtual_link::Wake::settleMs},
@@ -26965,15 +27207,21 @@ static void inputCaptureVirtualGyroWakeStep() {
             sink->gyroBindingGeneration==ticket->bindingGeneration && sink->accelBindingGeneration==ticket->bindingGeneration &&
             recent(sink->gyroReceiptTick) && recent(sink->accelReceiptTick);
     }
+    if((fresh || ticket->verification) &&
+        !g_virtualGyroWake.current(*ticket,inputHostEpochToken(),currentPowerGeneration()))return;
     if(fresh){log(ticket->verification?"samples-resumed":"already-streaming",true);return;}
     if(ticket->verification){log("samples-still-stale",false);return;}
+    const auto sensorPower=g_sensorActivePower.load(std::memory_order_acquire);
     if(!g_virtualGyroWake.commit(*ticket,inputHostEpochToken(),currentPowerGeneration(),GetTickCount64(),[&] {
-        return !inputCaptureSensorStopRequested() && inputCaptureVirtualGyroHostMayWake() &&
+        return sensorPower && sensorPower->current() && g_sensorActivePower.load(std::memory_order_acquire)==sensorPower &&
+            !inputCaptureSensorStopRequested() && inputCaptureVirtualGyroHostMayWake() &&
             inputHostEpochToken()==ticket->host && currentPowerGeneration()==ticket->power;
     }))return;
     // Reuse the established same-object StopListening/StartListening path once.
     // The independent motion/output gates stay untouched, including mode/trigger.
-    try {inputCaptureResubscribeWinRtSensorsImpl();}
+    // After commit, Host OFF cannot strand a stopped shared sensor. Only the
+    // original sensor-owner power controls restoration, not a replacement.
+    try {inputCaptureResubscribeWinRtSensorsImpl(sensorPower);}
     catch(...) {log("resubscribe-failed",false);return;}
     const auto generation=sink->activeBindingGeneration.load(std::memory_order_acquire);
     if(inputCaptureSensorStopRequested() || !inputCaptureVirtualGyroHostMayWake() || !g_gyroReadingChangedSubscribed || !g_accelReadingChangedSubscribed ||
@@ -26986,8 +27234,10 @@ static void inputCaptureVirtualGyroWakeStep() {
 
 // 批90（2026-09-12 用户授权）提取：传感器缺失（GetDefault null）时启动
 // E8 受限轮询，绑定本次 generation 令牌；新一次唤醒转场作废旧轮询。
-static void inputCaptureArmWakeSensorPollIfAbsent() {
+static void inputCaptureArmWakeSensorPollIfAbsent(const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& power) {
     if (g_gyroSensor || g_accelSensor || g_msiSensorApiProvider.running() || g_hcWindowsSensorApiProvider.running()) return;
+    if (!power || g_sensorActivePower.load(std::memory_order_acquire)!=power || !power->current() || inputCaptureSensorStopRequested()) return;
+    g_sensorWakePollPower=power;
     g_sensorWakePollToken.store(g_inputCaptureSensorGeneration, std::memory_order_release);
     g_sensorWakePollAttempts.store(0, std::memory_order_release);
     g_sensorWakePollActive.store(true, std::memory_order_release);
@@ -27008,8 +27258,11 @@ static void inputCaptureArmWakeSensorPollIfAbsent() {
 // （IMUGyrometer.UpdateSensor 单次、null 即弃）——此为唤醒后传感器上电
 // 延迟的路线加固，非 HC 对齐项。
 static void inputCaptureSensorWakePollStep() {
+    if(!g_sensorWakePollActive.load(std::memory_order_acquire))return;
     const UINT64 token = g_sensorWakePollToken.load(std::memory_order_acquire);
-    if (g_inputCaptureSensorGeneration != token) {
+    const auto power=g_sensorWakePollPower.lock();
+    if (!power || g_sensorActivePower.load(std::memory_order_acquire)!=power || !power->current() ||
+        inputCaptureSensorStopRequested() || g_inputCaptureSensorGeneration != token) {
         appendNativeLifecycleLog("gyro-wake-poll-invalidated", {
             {"token", token}, {"current", g_inputCaptureSensorGeneration},
             {"hcParity", "no-hc-analog"}
@@ -27036,7 +27289,11 @@ static void inputCaptureSensorWakePollStep() {
         return;
     }
     g_sensorWakePollAttempts.store(done + 1, std::memory_order_release);
-    inputCaptureStartWinRtSensorsImpl();   // 再试 GetDefault+订阅（同 STA 线程）
+    inputCaptureStartWinRtSensorsImpl(power);
+    if(!power->current() || g_sensorActivePower.load(std::memory_order_acquire)!=power){
+        g_sensorWakePollActive.store(false,std::memory_order_release);
+        return;
+    }
     const bool success = g_gyroSensor || g_accelSensor;
     if (success) {
         appendNativeLifecycleLog("gyro-wake-poll-succeeded", {
@@ -27090,8 +27347,9 @@ struct GyroPnpOutcome {
     unsigned long code=0;
     const char* reason="not-run";
 };
-static bool inputCapturePnPReArmSensorDevice(GyroPnpOutcome* outcome=nullptr) {
+static bool inputCapturePnPReArmSensorDevice(GyroPnpOutcome* outcome,const std::function<bool()>& allowed) {
     if(outcome)*outcome={};
+    if(!allowed())return false;
     const InputCaptureSensorMeta meta = inputCaptureSensorMetaSnapshot();
     const std::wstring instanceId = inputCapturePnPInstanceIdFromDeviceId(U2W(meta.gyroDeviceId));
     if (instanceId.empty()) {
@@ -27128,6 +27386,10 @@ static bool inputCapturePnPReArmSensorDevice(GyroPnpOutcome* outcome=nullptr) {
         {"tag", "百式"}, {"instance", W2U(instanceId)},
         {"hcParity", "no-hc-analog"}
     });
+    if(!allowed()){
+        if(outcome)*outcome={"skipped","admission",nullptr,false,0,"power-revoked-before-disable"};
+        return false;
+    }
     const CONFIGRET rcDisable = CM_Disable_DevNode(dn, CM_DISABLE_UI_NOT_OK);
     if (rcDisable != CR_SUCCESS) {
         if(outcome)*outcome={"failed","disable","CM_Disable_DevNode",true,static_cast<unsigned long>(rcDisable),"disable-failed"};
@@ -27141,6 +27403,7 @@ static bool inputCapturePnPReArmSensorDevice(GyroPnpOutcome* outcome=nullptr) {
     // 这个 1s 断开不是普通 WinRT 重订阅；它是百式真正要复刻的
     //“设备管理器禁用→启用”驱动级重武装。
     Sleep(1000);
+    // A successful disable owes enable even when the initiating scope is revoked.
     const CONFIGRET rcEnable = CM_Enable_DevNode(dn, 0);
     const bool enabled = rcEnable == CR_SUCCESS;
     if(outcome)*outcome={enabled?"succeeded":"failed","enable","CM_Enable_DevNode",true,static_cast<unsigned long>(rcEnable),enabled?"enable-succeeded":"enable-failed"};
@@ -27273,12 +27536,14 @@ static void gyroJudgeBeginObservation(bool observationOnly, const char* trigger,
 }
 // ── 百式执行线：低频等待首个 100 → 单次武装 → 3s warmup → 数据判定 ──
 static void inputCaptureSensorHighMagKeepaliveStep() {
+    static std::weak_ptr<ymcc::inputHost::sharedPower::Scope> observedPower; // Sensor STA only.
     // ── 0. 任务边界 ──
     // 百式不是常驻后台监控：gyro 未有效启用时不建立任务链；成功后 taskEnabled
     // 被关闭，后续泵拍只在这里 return，不再做任何百式数据检查。
     const bool taskEnabled = g_gyroJudgeTaskEnabled.load(std::memory_order_acquire);
     const UINT64 taskEpoch = g_gyroJudgeTaskEpoch.load(std::memory_order_acquire);
     if (!taskEnabled) {
+        observedPower.reset();
         if (g_gyroJudgeSeenTaskEpoch != taskEpoch ||
             g_gyroJudgeState != GyroJudgeState::Idle) {
             g_gyroJudgeSeenTaskEpoch = taskEpoch;
@@ -27310,6 +27575,7 @@ static void inputCaptureSensorHighMagKeepaliveStep() {
     }
     // ── 1. 手动启用后的新任务代 ──
     if (g_gyroJudgeSeenTaskEpoch != taskEpoch) {
+        observedPower.reset();
         g_gyroJudgeSeenTaskEpoch = taskEpoch;
         g_gyroJudgeState = GyroJudgeState::Idle;
         g_gyroJudgeFailCount = 0;
@@ -27355,6 +27621,12 @@ static void inputCaptureSensorHighMagKeepaliveStep() {
         !g_inputReady.load(std::memory_order_acquire)) {
         return;
     }
+    const auto power=g_sensorActivePower.load(std::memory_order_acquire);
+    const auto allowed=[&]{return power && g_sensorActivePower.load(std::memory_order_acquire)==power && power->current() &&
+        !inputCaptureSensorStopRequested() && g_powerLifecycle.load(std::memory_order_acquire)==PowerLifecycle::Ready &&
+        g_inputReady.load(std::memory_order_acquire) && g_gyroJudgeTaskEnabled.load(std::memory_order_acquire) &&
+        g_gyroJudgeTaskEpoch.load(std::memory_order_acquire)==taskEpoch;};
+    if(!allowed())return;
 
     // 2026-11-03 user decision: 百式 is ROG-only. GPD/other devices keep
     // their existing source owners; broader recovery requires player evidence.
@@ -27393,6 +27665,18 @@ static void inputCaptureSensorHighMagKeepaliveStep() {
         bindingGeneration = g_inputCaptureSink->activeBindingGeneration.load(std::memory_order_acquire);
     }
     const ULONGLONG now = GetTickCount64();
+    if(!allowed())return;
+    const std::weak_ptr<ymcc::inputHost::sharedPower::Scope> empty;
+    const bool hadPower=observedPower.owner_before(empty)||empty.owner_before(observedPower);
+    if(hadPower && observedPower.lock()!=power){
+        observedPower=power;
+        g_gyroJudgeObserveStarted=false;
+        g_gyroJudgeConsumedHighMotionEpisode=highMotionEpisode;
+        g_gyroJudgeConsumedAccelMotionEpisode=accelMotionEpisode;
+        if(g_gyroJudgeState==GyroJudgeState::Sampling)gyroJudgeFinishInconclusive("sensor-power-scope-changed",now);
+        return;
+    }
+    observedPower=power;
     const ULONGLONG highMotionAgeMs = highMotionTick == 0 ? ~0ull : (now - highMotionTick);
     const ULONGLONG gyroReceiptAgeMs = gyroLastReceipt == 0 ? ~0ull : (now - gyroLastReceipt);
     const ULONGLONG accelMotionAgeMs = accelMotionTick == 0 ? ~0ull : (now - accelMotionTick);
@@ -27561,8 +27845,10 @@ static void inputCaptureSensorHighMagKeepaliveStep() {
     // 禁用→启用，再重建 WinRT 实例并重新订阅。PnP 失败时仍保留 WinRT
     // 重建作为降级路径，但日志必须明确区分两者，不能把纯重订阅冒充成功重武装。
     GyroPnpOutcome pnpOutcome;
-    const bool pnpReset = inputCapturePnPReArmSensorDevice(&pnpOutcome);
-    inputCaptureStartWinRtSensorsImpl();
+    const bool pnpReset = inputCapturePnPReArmSensorDevice(&pnpOutcome,allowed);
+    if(!allowed())return;
+    inputCaptureStartWinRtSensorsImpl(power);
+    if(!allowed())return;
     gyroJudgeBeginObservation(false, triggerKind, pnpReset,&pnpOutcome);
 }
 
@@ -27570,8 +27856,12 @@ static void inputCaptureSensorHighMagKeepaliveStep() {
 // HC 的 ReportInterval = Max(MinimumReportInterval, updateInterval)，YMCC
 // 旧实现用 kInputCaptureRequestedSensorIntervalMs==8 做 updateInterval，
 // HC 用 TimerManager.GetPeriod()==8ms，区间参数完全一致（main.cpp:6026）。
-static void inputCaptureStartWinRtSensorsImpl() {
-    if (!g_inputCaptureSink || inputCaptureSensorStopRequested()) return;
+static void inputCaptureStartWinRtSensorsImpl(const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& expectedPower,
+    const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& initiatingPower) {
+    const auto power=expectedPower?expectedPower:g_sensorActivePower.load(std::memory_order_acquire);
+    const auto stop=[&]{return !power || g_sensorActivePower.load(std::memory_order_acquire)!=power ||
+        !power->current() || (initiatingPower && !initiatingPower->current()) || inputCaptureSensorStopRequested();};
+    if (!g_inputCaptureSink || stop()) return;
     inputCaptureStopWinRtSensorsImpl();
     if(g_sensorUnsubscribeRetained.load(std::memory_order_acquire) ||
        !g_msiSensorApiProvider.stopped() || !g_hcWindowsSensorApiProvider.stopped()){
@@ -27579,12 +27869,13 @@ static void inputCaptureStartWinRtSensorsImpl() {
         try {appendNativeLifecycleLog("gyro-power-start-deferred",{{"reason","previous-reader-resources-not-retired"}});} catch(...) {}
         return;
     }
+    if(stop())return;
     g_inputCaptureSink->ResetSamples();
     const UINT64 bindingGeneration = ++g_inputCaptureSensorGeneration;
     g_inputCaptureSink->SetBindingGeneration(bindingGeneration);
     try {
-        g_gyroSensor = inputCaptureAvailableWinRtSensor<winrt::Windows::Devices::Sensors::Gyrometer>("gyro");
-        if(inputCaptureSensorStopRequested()){inputCaptureStopWinRtSensorsImpl();return;}
+        g_gyroSensor = inputCaptureAvailableWinRtSensor<winrt::Windows::Devices::Sensors::Gyrometer>("gyro",stop);
+        if(stop()){inputCaptureStopWinRtSensorsImpl();return;}
         if (g_gyroSensor) {
             const UINT32 interval = (std::max)(g_gyroSensor.MinimumReportInterval(), kInputCaptureRequestedSensorIntervalMs);
             g_gyroSensor.ReportInterval(interval);
@@ -27596,15 +27887,15 @@ static void inputCaptureStartWinRtSensorsImpl() {
                 g_sensorMeta.gyroFamily = "winrt";
             }
             const auto sink = g_inputCaptureSink;
-            const auto power=g_sensorActivePower.load(std::memory_order_acquire);
+            if(stop()){inputCaptureStopWinRtSensorsImpl();return;}
             g_gyroReadingChangedToken = g_gyroSensor.ReadingChanged([sink, bindingGeneration,power](const auto&, const auto& args) {
                 if(power && power->current())sink->OnGyro(args, bindingGeneration);
             });
             g_gyroReadingChangedSubscribed = true;
             g_inputCaptureSawRealGyro.store(true, std::memory_order_release);
         }
-        g_accelSensor = inputCaptureAvailableWinRtSensor<winrt::Windows::Devices::Sensors::Accelerometer>("accel");
-        if(inputCaptureSensorStopRequested()){inputCaptureStopWinRtSensorsImpl();return;}
+        g_accelSensor = inputCaptureAvailableWinRtSensor<winrt::Windows::Devices::Sensors::Accelerometer>("accel",stop);
+        if(stop()){inputCaptureStopWinRtSensorsImpl();return;}
         if (g_accelSensor) {
             const UINT32 interval = (std::max)(g_accelSensor.MinimumReportInterval(), kInputCaptureRequestedSensorIntervalMs);
             g_accelSensor.ReportInterval(interval);
@@ -27616,7 +27907,7 @@ static void inputCaptureStartWinRtSensorsImpl() {
                 g_sensorMeta.accelFamily = "winrt";
             }
             const auto sink = g_inputCaptureSink;
-            const auto power=g_sensorActivePower.load(std::memory_order_acquire);
+            if(stop()){inputCaptureStopWinRtSensorsImpl();return;}
             g_accelReadingChangedToken = g_accelSensor.ReadingChanged([sink, bindingGeneration,power](const auto&, const auto& args) {
                 if(power && power->current())sink->OnAccel(args, bindingGeneration);
             });
@@ -27629,6 +27920,7 @@ static void inputCaptureStartWinRtSensorsImpl() {
         inputCaptureStopWinRtSensorsImpl();
         writeLog("WARN", json({{"event", "input-capture.winrt-sensor-init-failed"}, {"hresult", "unknown"}}).dump());
     }
+    if(stop()){inputCaptureStopWinRtSensorsImpl();return;}
     // A failed WinRT subscription can have invalidated the original token.
     const UINT64 fallbackGeneration=g_inputCaptureSensorGeneration;
     if(fallbackGeneration!=bindingGeneration) g_inputCaptureSink->SetBindingGeneration(fallbackGeneration);
@@ -27664,8 +27956,8 @@ static void inputCaptureStartWinRtSensorsImpl() {
     });
     if (!gyroOk)
         appendDomainLog("gyro", "gyro-unavailable", {{"family", "winrt"}, {"reason", "no-default-gyrometer"}, {"sensorApiFallbackPending",legacyPending}});
-    if(legacyPending) inputCaptureStartMsiSensorApi(fallbackGeneration);
-    inputCaptureStartHcWindowsSensorApi(fallbackGeneration);
+    if(legacyPending && !stop()) inputCaptureStartMsiSensorApi(fallbackGeneration,power);
+    if(!stop()) inputCaptureStartHcWindowsSensorApi(fallbackGeneration,power);
 }
 
 // ── 专职传感器线程主体（2026-09-10，导入端修复）────────────────────────
@@ -27745,12 +28037,29 @@ static json inputCaptureWindowsInventoryJson(const ymcc::sensors::inventory::Sna
         {"observationOnly",true},{"sensorObjectsOpened",0},{"selectionWritten",false},
         {"samplesPublished",false},{"physicalSensorPresenceProven",false},{"gameConsumptionProven",false}};
 }
-static ymcc::sensors::inventory::ObservationStore<json> g_windowsSensorInventory;
+struct WindowsInventoryPermit {
+    ymcc::sleeppower::SharedPowerV1 power;
+    ymcc::sleeppower::RevocationMirrors::Registration cancellation;
+    bool current() const noexcept {
+        return cancellation&&!cancellation.cancelled()&&sharedPowerLifecycleCurrent(power)&&!cancellation.cancelled();
+    }
+};
+struct WindowsInventoryObservation {
+    json body;
+    std::shared_ptr<const WindowsInventoryPermit> permit;
+};
+static ymcc::sensors::inventory::ObservationStore<WindowsInventoryObservation> g_windowsSensorInventory;
 
-static void inputCaptureObserveWindowsInventory(const ymcc::sensors::inventory::Ticket& ticket) noexcept {
+static std::shared_ptr<const WindowsInventoryPermit> inputCaptureObserveWindowsInventory(const ymcc::sensors::inventory::Ticket& ticket) noexcept {
     using namespace ymcc::sensors::inventory;
+    std::shared_ptr<const WindowsInventoryPermit> permit;
     try {
-        const auto sourceCurrent=[&]{return ticket.power!=0&&ticket.power==currentPowerGeneration()&&
+        ymcc::sleeppower::SharedPowerV1 power;
+        if(captureSharedPowerLifecycle(power)&&power.generation==ticket.power){
+            auto cancellation=observeSharedPowerRevocation(power);
+            if(cancellation)permit=std::make_shared<const WindowsInventoryPermit>(WindowsInventoryPermit{power,std::move(cancellation)});
+        }
+        const auto sourceCurrent=[&]{return permit&&permit->current()&&ticket.power==currentPowerGeneration()&&
             ymcc::windows_motion::current(ticket.binding)&&g_inputCaptureSink&&
             ticket.binding.activeBinding.get()==&g_inputCaptureSink->activeBindingGeneration;};
         const auto cancelled=[&]{return !sourceCurrent()||inputCaptureSensorStopRequested()||g_sensorThreadMailbox.hasQueuedWork();};
@@ -27761,7 +28070,7 @@ static void inputCaptureObserveWindowsInventory(const ymcc::sensors::inventory::
         const auto after=inputCaptureSensorMetaSnapshot();
         if(!sourceCurrent()){snapshot.sourceCurrent=false;snapshot.state=State::Retired;}
         const auto body=inputCaptureWindowsInventoryJson(snapshot,before,after,ticket);
-        g_windowsSensorInventory.publish(ticket,snapshot,body);
+        g_windowsSensorInventory.publish(ticket,snapshot,{body,permit});
         appendDomainLog("gyro","sensor-winrt-inventory",body);
     } catch(...) {
         // Observation failures cannot tear down a successfully subscribed source.
@@ -27769,6 +28078,15 @@ static void inputCaptureObserveWindowsInventory(const ymcc::sensors::inventory::
             {"observationOnly",true},{"bindingGeneration",ticket.binding.bindingGeneration},
             {"powerGenerationAtStart",ticket.power},{"sourceCurrent",false},{"selectionWritten",false},{"samplesPublished",false}});}catch(...){}
     }
+    return permit;
+}
+
+static void inputCaptureScheduleWindowsInventory(ymcc::sensors::inventory::Schedule& schedule,
+    std::shared_ptr<const WindowsInventoryPermit>& lastPermit,const ymcc::sensors::inventory::Ticket& ticket) {
+    if(lastPermit&&!lastPermit->current()){schedule.reset();lastPermit.reset();}
+    ymcc::sleeppower::SharedPowerV1 live;
+    if(!captureSharedPowerLifecycle(live)||live.generation!=ticket.power){schedule.reset();return;}
+    if(schedule.claim(ticket.binding,ticket.power))lastPermit=inputCaptureObserveWindowsInventory(ticket);
 }
 
 static ymcc::sensors::inventory::Ticket inputCaptureWindowsInventoryTicket() {
@@ -27791,13 +28109,16 @@ static json inputCaptureWindowsSensorStatus() {
     const json selected={{"gyro",{{"id",meta.gyroDeviceId},{"family",meta.gyroFamily},{"present",meta.gyroPresent}}},
         {"accel",{{"id",meta.accelDeviceId},{"family",meta.accelFamily},{"present",meta.accelPresent}}}};
     json selectedMatches=nullptr;
-    if(view.lastObservation&&view.lastObservation->is_object()&&view.lastObservation->contains("selectedAtEnd"))
-        selectedMatches=(*view.lastObservation)["selectedAtEnd"]==selected;
+    const auto* observation=view.lastObservation?&*view.lastObservation:nullptr;
+    if(observation&&observation->body.contains("selectedAtEnd"))
+        selectedMatches=observation->body["selectedAtEnd"]==selected;
     if(view.metadataContextCurrent&&selectedMatches==false){view.metadataContextCurrent=false;view.reason="selected-metadata-changed";}
     json groups=nullptr;
-    if(view.metadataContextCurrent&&view.state==State::Complete&&view.lastObservation&&
-        view.lastObservation->is_object()&&view.lastObservation->contains("providers")&&(*view.lastObservation)["providers"].is_array())
-        groups=(*view.lastObservation)["providers"];
+    if(view.metadataContextCurrent&&view.state==State::Complete&&observation&&observation->body.contains("providers"))
+        groups=observation->body["providers"];
+    if(observation&&(!observation->permit||!observation->permit->current())){
+        view.metadataContextCurrent=false;view.reason="observation-power-retired";view.state=State::Retired;groups=nullptr;
+    }
     return {{"schemaVersion",1},{"scope","windows-winrt-metadata"},{"readOnly",true},
         {"queryDoesNotEnumerate",true},{"selectionSupported",false},
         {"deviceClass",g_machineIdentity.deviceClass},{"observedAtUptimeMs",observedAt},{"completedAtUptimeMs",completedAt},
@@ -27808,13 +28129,16 @@ static json inputCaptureWindowsSensorStatus() {
         {"observationBindingGeneration",view.generation},{"observationPowerGeneration",view.power},
         {"queryBindingGeneration",initial.binding.bindingGeneration},{"queryPowerGeneration",initial.power},
         {"selectedAtQuery",selected},{"selectedMetadataMatchesObservation",selectedMatches},
-        {"lastObservation",view.lastObservation?*view.lastObservation:json(nullptr)},
+        {"lastObservation",observation?observation->body:json(nullptr)},
         {"candidateGroupsFromCurrentContext",groups},{"metadataAvailabilityCurrentProven",false},
         {"sensorObjectsOpenedByQuery",0},{"selectionWritten",false},{"samplesPublished",false},
         {"sampleFreshnessProven",false},{"hostSubmissionProven",false},{"gameConsumptionProven",false}};
 }
 
 // Cache-only SDK census, distinct from WinRT DeviceInformation and live samples.
+static void inputCaptureRequestSensorApiInventory(const ymcc::sensors::inventory::Ticket& ticket) {
+    ymcc::sensors::sensorapi_inventory::Census::request(ticket,&readSharedSystemPower,g_sharedPowerRevocations);
+}
 static json inputCaptureSensorApiInventoryStatus() {
     const auto started=GetTickCount64();
     const auto initial=inputCaptureWindowsInventoryTicket();
@@ -27843,7 +28167,11 @@ static std::optional<WindowsSourceProbeRequest> g_windowsSourceProbePending;
 static std::atomic<bool> g_windowsSourceProbeBusy{false};
 static bool g_windowsSourceProbeStaOpen=false; // guarded by the probe inbox mutex
 static uint64_t g_windowsSourceProbeNextId=0;
-static ymcc::sensors::inventory::ObservationStore<json> g_windowsSourceProbeHistory;
+struct WindowsSourceProbeObservation {
+    json body;
+    PowerPolicyWriteScope power;
+};
+static ymcc::sensors::inventory::ObservationStore<WindowsSourceProbeObservation> g_windowsSourceProbeHistory;
 static void inputCaptureWindowsProbeSetStaOpen(bool accepting) {
     std::lock_guard<std::mutex> lock(g_windowsSourceProbeMx);g_windowsSourceProbeStaOpen=accepting;
 }
@@ -27865,10 +28193,12 @@ static json inputCaptureWindowsSourceProbeStatus() {
     const auto final=inputCaptureWindowsProbeCurrentTicket();
     const bool stable=sameScope(initial,final)&&ymcc::windows_motion::current(initial.binding)&&
         ymcc::windows_motion::current(final.binding);
-    bool context=view.metadataContextCurrent&&stable;
-    if(view.lastObservation&&view.lastObservation->value("selectedAtRequest",json(nullptr))!=selected)context=false;
+    const auto* observation=view.lastObservation?&*view.lastObservation:nullptr;
+    bool powerCurrent=observation&&observation->power.current();
+    bool context=powerCurrent&&view.metadataContextCurrent&&stable&&
+        observation->body.value("selectedAtRequest",json(nullptr))==selected;
     json currentPairs=json::array();
-    if(view.lastObservation&&view.lastObservation->contains("pairs"))for(const auto& pair:(*view.lastObservation)["pairs"]){
+    if(observation&&observation->body.contains("pairs"))for(const auto& pair:observation->body["pairs"]){
         bool fresh=context&&(view.state==State::Complete||view.state==State::Partial||view.state==State::TimedOut);
         json currentParts=json::array();
         if(!pair.contains("parts")||pair["parts"].size()!=2)fresh=false;
@@ -27883,12 +28213,19 @@ static json inputCaptureWindowsSourceProbeStatus() {
         currentPairs.push_back({{"providerKey",pair.value("providerKey",std::string{})},
             {"rawPairCurrent",fresh},{"parts",currentParts},{"transformQualified",false},{"eligibleForOutputSelection",false}});
     }
+    if(powerCurrent&&!observation->power.current()){
+        powerCurrent=false;context=false;
+        for(auto& pair:currentPairs){
+            pair["rawPairCurrent"]=false;
+            for(auto& part:pair["parts"])part["rawSourceCurrent"]=false;
+        }
+    }
     return {{"schemaVersion",1},{"scope","windows-explicit-raw-candidate-probe"},{"readOnly",true},
         {"busy",g_windowsSourceProbeBusy.load(std::memory_order_acquire)},
         {"recorded",view.lastObservation.has_value()},{"observationSerial",view.serial},
-        {"observationState",stateName(view.state)},{"observationAgeMs",view.age?json(*view.age):json(nullptr)},
+        {"observationState",stateName(observation&&!powerCurrent?State::Retired:view.state)},{"observationAgeMs",view.age?json(*view.age):json(nullptr)},
         {"contextCurrent",context},{"contextStableAtQuery",stable},{"observedAtUptimeMs",now},
-        {"lastObservation",view.lastObservation?*view.lastObservation:json(nullptr)},
+        {"lastObservation",observation?observation->body:json(nullptr)},
         {"currentPairEvidence",currentPairs},{"queryOpensSensors",false},{"reportIntervalsWritten",false},
         {"selectionWritten",false},{"samplesPublishedToInput",false},{"calibrationWritten",false},
         {"physicalPairingProven",false},{"firmwareFreshnessProven",false},{"gameConsumptionProven",false}};
@@ -27903,7 +28240,8 @@ static json inputCaptureWindowsSourceProbeRequest(const PowerPolicyWriteScope& p
     const auto initial=inputCaptureWindowsProbeCurrentTicket();
     if(!ymcc::windows_motion::current(initial.binding)||!initial.power)return {{"ok",false},{"reason","source-not-active"}};
     const auto observed=g_windowsSensorInventory.inspect(initial,GetTickCount64());
-    if(!observed.metadataContextCurrent||observed.state!=State::Complete||
+    if(!observed.metadataContextCurrent||observed.state!=State::Complete||!observed.lastObservation||
+        !observed.lastObservation->permit||!observed.lastObservation->permit->current()||
         observed.serial!=status.value("observationSerial",uint64_t{0}))
         return {{"ok",false},{"reason","source-changed"}};
     std::array<std::vector<Device>,2> devices;
@@ -28086,7 +28424,7 @@ static void inputCaptureRunWindowsSourceProbe(bool abandoning=false) noexcept {
         inventory::Snapshot receipt;receipt.state=state;receipt.started=started;receipt.finished=GetTickCount64();
         receipt.budget=1500;receipt.sourceCurrent=sourceCurrent();if(!receipt.sourceCurrent)receipt.state=inventory::State::Retired;
         body["status"]=inventory::stateName(receipt.state);body["sourceContextCurrentAtEnd"]=receipt.sourceCurrent;
-        g_windowsSourceProbeHistory.publish(request->ticket,receipt,body);
+        g_windowsSourceProbeHistory.publish(request->ticket,receipt,{body,request->power});
         appendDomainLog("gyro","sensor-winrt-candidate-probe",body);
     }catch(...){}
     }catch(...){g_windowsSourceProbeBusy.store(false,std::memory_order_release);}
@@ -28523,10 +28861,11 @@ static void inputCaptureRediscoverMissingWindowsSensors() noexcept {
             g_windowsSensorDeviceChange.reset();return;
         }
         const auto scope=inputCaptureWindowsInventoryTicket();
-        const auto serial=g_windowsSensorDeviceChange.claim(scope,GetTickCount64());
-        if(!serial)return;
+        const auto hint=g_windowsSensorDeviceChange.claim(scope,GetTickCount64());
+        if(!hint)return;
+        const auto serial=hint->serial;
         const auto ignored=[&](const char* reason){appendDomainLog("gyro","windows-sensor-device-change",{
-            {"phase","ignored"},{"reason",reason},{"hint",*serial},{"bindingGeneration",scope.binding.bindingGeneration},
+            {"phase","ignored"},{"reason",reason},{"hint",serial},{"bindingGeneration",scope.binding.bindingGeneration},
             {"powerGeneration",scope.power},{"hardwareReady",false}});};
         const auto& identity=g_machineIdentity;
         if(!identity.resolved||(!isResolvedGamingZoneG0A1W(identity) && identity.family!=YmccFamily::OneXPlayer)||
@@ -28547,22 +28886,26 @@ static void inputCaptureRediscoverMissingWindowsSensors() noexcept {
         }
         // A signalled failed Provider still owns its COM/handle cleanup. Settle it
         // through the original owner, never infer retirement from running()==false.
+        if(!hint->permit->current()){ignored("hint-power-retired");return;}
         if(!inputCaptureStopHcWindowsSensorApi()||!g_msiSensorApiProvider.stop(0)||
             !g_hcWindowsSensorApiProvider.stopped()||!g_msiSensorApiProvider.stopped()){
             ignored("previous-source-not-retired");return;
         }
-        if(inputCaptureSensorStopRequested()||g_sensorThreadMailbox.hasQueuedWork()||
-            scope.power!=currentPowerGeneration()||!ymcc::windows_motion::current(scope.binding)||
-            sink!=g_inputCaptureSink||inputCaptureWindowsSelectionHasWork()||
-            g_windowsSourceProbeBusy.load(std::memory_order_acquire)){
+        const auto stillCurrent=[&]{return hint->permit->current()&&!inputCaptureSensorStopRequested()&&
+            !g_sensorThreadMailbox.hasQueuedWork()&&scope.power==currentPowerGeneration()&&
+            ymcc::windows_motion::current(scope.binding)&&sink==g_inputCaptureSink&&
+            !inputCaptureWindowsSelectionHasWork()&&!g_windowsSourceProbeBusy.load(std::memory_order_acquire)&&
+            hint->permit->current();};
+        if(!stillCurrent()){
             ignored("scope-or-owner-changed-before-discovery");return;
         }
-        appendDomainLog("gyro","windows-sensor-device-change",{{"phase","discover-missing"},{"hint",*serial},
+        appendDomainLog("gyro","windows-sensor-device-change",{{"phase","discover-missing"},{"hint",serial},
             {"deviceClass",identity.deviceClass},{"bindingGeneration",scope.binding.bindingGeneration},
             {"powerGeneration",scope.power},{"hardwareReady",false}});
+        if(!stillCurrent()){ignored("scope-or-owner-changed-before-start");return;}
         inputCaptureStartWinRtSensorsImpl();
         // A requested/finished discovery is not a fresh sample or recovery receipt.
-        appendDomainLog("gyro","windows-sensor-device-change",{{"phase","discovery-returned"},{"hint",*serial},
+        appendDomainLog("gyro","windows-sensor-device-change",{{"phase","discovery-returned"},{"hint",serial},
             {"deviceClass",identity.deviceClass},{"bindingGenerationBefore",scope.binding.bindingGeneration},
             {"bindingGeneration",sink->activeBindingGeneration.load(std::memory_order_acquire)},{"powerGeneration",scope.power},
             {"hardwareReady",false},{"winrtGyroObject",static_cast<bool>(g_gyroSensor)},
@@ -28578,7 +28921,7 @@ static void inputCaptureNoteWindowsSensorDeviceChange() noexcept {
         if(!g_sensorThread||!g_sensorThreadWake||WaitForSingleObject(g_sensorThread,0)!=WAIT_TIMEOUT||
             !g_sensorThreadMailbox.acceptsWork()||inputCaptureSensorStopRequested())return;
         const auto scope=inputCaptureWindowsInventoryTicket();
-        if(!g_windowsSensorDeviceChange.note(scope,GetTickCount64()))return;
+        if(!g_windowsSensorDeviceChange.note(scope,GetTickCount64(),&readSharedSystemPower,g_sharedPowerRevocations))return;
         const bool signalled=SetEvent(g_sensorThreadWake)!=FALSE;
         appendDomainLog("gyro","windows-sensor-device-change",{{"phase","hint-queued"},{"wakeSignalled",signalled},
             {"bindingGeneration",scope.binding.bindingGeneration},{"powerGeneration",scope.power},{"completed",false}});
@@ -28650,6 +28993,7 @@ static DWORD WINAPI inputCaptureSensorThreadProc(LPVOID parameter) noexcept {
         const HANDLE wake = g_sensorThreadWake;
         if (!wake) throw std::runtime_error("missing sensor wake event");
         ymcc::sensors::inventory::Schedule inventorySchedule;
+        std::shared_ptr<const WindowsInventoryPermit> inventoryPermit;
         inputCaptureWindowsProbeSetStaOpen(true);
         inputCaptureWindowsSelectionSetStaOpen(true);
         while (!shutdown) {
@@ -28693,18 +29037,31 @@ static DWORD WINAPI inputCaptureSensorThreadProc(LPVOID parameter) noexcept {
                     } else
 #endif
                     switch (ticket->request) {
-                        case SensorThreadRequest::Start: {const bool attempted=!inputCaptureSensorStopRequested(); inputCaptureStartWinRtSensorsImpl(); success=!attempted || !inputCaptureSensorPowerMayRun() || !g_inputCaptureSensorsSuspended.load(std::memory_order_acquire); break;}
+                        case SensorThreadRequest::Start: {
+                            const auto& power=ticket->scope.publicPower;
+                            // Start without current sensor admission still opens capture in
+                            // restricted mode; it cannot borrow later sensor authority.
+                            if(!power || g_sensorActivePower.load(std::memory_order_acquire)!=power ||
+                               !power->current() || inputCaptureSensorStopRequested())break;
+                            inputCaptureStartWinRtSensorsImpl(power);
+                            success=g_sensorActivePower.load(std::memory_order_acquire)!=power || !power->current() ||
+                                !inputCaptureSensorPowerMayRun() || !g_inputCaptureSensorsSuspended.load(std::memory_order_acquire);
+                            break;
+                        }
                         case SensorThreadRequest::Resume:
-                            if(!inputCaptureSensorResumeScopeCurrent(ticket->scope)){success=false;break;}
-                            // Any current explicit Resume can repair a previous failed
-                            // admission. Later terminal work still wins before subscription.
-                            if(g_sensorThreadMailbox.stopRequested() ||
-                               (ticket->scope.retryOf && g_sensorThreadMailbox.latestTicketId()!=ticket->id)){
-                                success=false;break;
+                            {
+                                // PostPower installs the scope under this same lock. A dequeued
+                                // command cannot overwrite a newer scope or undo its pause.
+                                std::lock_guard<std::mutex> lock(g_sensorThreadMx);
+                                if(!inputCaptureSensorResumeScopeCurrent(ticket->scope) ||
+                                   g_sensorActivePower.load(std::memory_order_acquire)!=ticket->scope.publicPower ||
+                                   g_sensorThreadMailbox.stopRequested() ||
+                                   (ticket->scope.retryOf && g_sensorThreadMailbox.latestTicketId()!=ticket->id)){
+                                    success=false;break;
+                                }
+                                g_inputCaptureSensorsSuspended.store(false,std::memory_order_release);
                             }
-                            g_sensorActivePower.store(ticket->scope.publicPower,std::memory_order_release);
-                            g_inputCaptureSensorsSuspended.store(false,std::memory_order_release);
-                            inputCaptureResubscribeWinRtSensorsImpl();
+                            inputCaptureResubscribeWinRtSensorsImpl(ticket->scope.publicPower,ticket->scope.sleepRepairPower);
                             success=ticket->scope.publicPower->current() &&
                                 (!ticket->scope.sleepRepairPower || ticket->scope.sleepRepairPower->current()) &&
                                 g_sensorActivePower.load(std::memory_order_acquire)==ticket->scope.publicPower &&
@@ -28714,7 +29071,16 @@ static DWORD WINAPI inputCaptureSensorThreadProc(LPVOID parameter) noexcept {
                         case SensorThreadRequest::Rebind:
                             // Preserve same-object HC StopListening/StartListening. Do NOT
                             // restore the historically rejected automatic full rebind chain.
-                            inputCaptureResubscribeWinRtSensorsImpl(); break;
+                            if(const auto& power=ticket->scope.publicPower;
+                               power && g_sensorActivePower.load(std::memory_order_acquire)==power && power->current() &&
+                               (!ticket->scope.calibrationPower || ticket->scope.calibrationPower->current())) {
+                                inputCaptureResubscribeWinRtSensorsImpl(power,ticket->scope.calibrationPower);
+                                if(ticket->scope.calibrationPower)
+                                    success=ticket->scope.calibrationPower->current()&&power->current()&&
+                                        g_sensorActivePower.load(std::memory_order_acquire)==power&&
+                                        !g_inputCaptureSensorsSuspended.load(std::memory_order_acquire);
+                            } else if(ticket->scope.calibrationPower)success=false;
+                            break;
                         case SensorThreadRequest::Suspended: inputCaptureUnsubscribeWinRtSensorsImpl(); break;
                         case SensorThreadRequest::Stop:
                             if(const auto power=g_sensorActivePower.load(std::memory_order_acquire))power->cancel();
@@ -28769,12 +29135,12 @@ static DWORD WINAPI inputCaptureSensorThreadProc(LPVOID parameter) noexcept {
                 {
                     const auto owner=g_inputCaptureSink;
                     const auto generation=owner?owner->activeBindingGeneration.load(std::memory_order_acquire):0;
-                    if(!generation){inventorySchedule.reset();ymcc::sensors::sensorapi_inventory::Census::cancel();}
+                    if(!generation){inventorySchedule.reset();inventoryPermit.reset();ymcc::sensors::sensorapi_inventory::Census::cancel();}
                     else if(!inputCaptureSensorStopRequested()&&!g_sensorThreadMailbox.hasQueuedWork()){
                         const auto binding=ymcc::windows_motion::retain(owner,generation);
                         const auto power=currentPowerGeneration();
-                        ymcc::sensors::sensorapi_inventory::Census::request({binding,power});
-                        if(inventorySchedule.claim(binding,power))inputCaptureObserveWindowsInventory({binding,power});
+                        inputCaptureRequestSensorApiInventory({binding,power});
+                        inputCaptureScheduleWindowsInventory(inventorySchedule,inventoryPermit,{binding,power});
                     }
                     if(!g_sensorThreadMailbox.hasQueuedWork())inputCaptureRunWindowsSelection();
                     if(!g_sensorThreadMailbox.hasQueuedWork())inputCaptureRunWindowsSourceProbe();
@@ -28867,14 +29233,32 @@ static void inputCaptureSensorThreadRetryPowerWake(HWND window) noexcept {
     } catch(...) { /* A transport fault must not suppress independent projection. */ }
 }
 
-static bool inputCaptureSensorThreadPost(SensorThreadRequest req) {
+static bool inputCaptureSensorThreadPost(SensorThreadRequest req,
+    const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& submittedPower=nullptr) {
     ymcc::sensors::ThreadMailbox::Handle ticket;
+    bool signalled=false;
     {
         std::lock_guard<std::mutex> lock(g_sensorThreadMx);
-        if(!g_sensorThread) return false;
-        ticket=g_sensorThreadMailbox.submit(req);
-        if(ticket && g_sensorThreadWake) SetEvent(g_sensorThreadWake);
+        if(!g_sensorThread || !g_sensorThreadWake) return false;
+        ymcc::sensors::ThreadMailbox::Scope scope;
+        if(req==SensorThreadRequest::Start)scope.publicPower=submittedPower;
+        else if(req==SensorThreadRequest::Resubscribe || req==SensorThreadRequest::Rebind){
+            scope.publicPower=g_sensorActivePower.load(std::memory_order_acquire);
+            if(req==SensorThreadRequest::Resubscribe&&submittedPower){
+                if(!submittedPower->current()||!scope.publicPower||!scope.publicPower->current())return false;
+                scope.calibrationPower=submittedPower;
+            }
+        }
+        ticket=g_sensorThreadMailbox.submitIfLatest(req,scope,0);
+        if(ticket){
+            signalled=SetEvent(g_sensorThreadWake)!=FALSE;
+            // The event wakes the entire FIFO. Keep the accepted ticket, not
+            // a new Start/Resubscribe request, for transport-only redelivery.
+            if(signalled)g_sensorThreadPowerWakePending.reset();
+            else g_sensorThreadPowerWakePending=ticket;
+        }
     }
+    if(ticket&&!signalled)sleepPowerArmRedelivery(g_hwnd);
     const auto result=g_sensorThreadMailbox.wait(ticket,std::chrono::milliseconds(5000));
     if(result==ymcc::sensors::ThreadMailbox::Result::Completed) return true;
     writeLog("WARN",json({{"event","input-capture.sensor-thread.request-not-completed"},
@@ -28895,7 +29279,7 @@ static bool inputCaptureStartSensorsForCurrentPower() {
     const auto previous=g_sensorActivePower.exchange(power,std::memory_order_acq_rel);
     if(previous && previous!=power)previous->cancel();
     g_inputCaptureSensorsSuspended.store(!power,std::memory_order_release);
-    const bool startCompleted=inputCaptureSensorThreadPost(SensorThreadRequest::Start);
+    const bool startCompleted=inputCaptureSensorThreadPost(SensorThreadRequest::Start,power);
     if(capture!=inputCaptureSensorCaptureGeneration() || serial!=g_sensorThreadOwnerSerial.load(std::memory_order_acquire) ||
        sink!=g_inputCaptureSink || g_sensorActivePower.load(std::memory_order_acquire)!=power){
         if(power)power->cancel();
@@ -30811,6 +31195,8 @@ static std::atomic<std::shared_ptr<const WindowsManualGyroCalibration>> g_window
 static std::shared_ptr<const WindowsManualGyroCalibration> g_windowsManualGyroActive; // BUS only
 static std::atomic<uint64_t> g_windowsManualGyroSequence{0};
 static std::optional<ymcc::sleeppower::SharedPowerV1> g_autoGyroStillPower, g_autoGyroActivePower; // BUS only
+static std::string g_autoGyroStillDeviceId; // BUS only; binds the 3s preflight to one sensor source
+static void inputCaptureGyroCalibrationClearStill();
 static bool inputCaptureGyroCalibrationPowerCurrent() {
     if (g_windowsManualGyroActive) return g_windowsManualGyroActive->power->publicationCurrent();
     return !g_autoGyroActivePower || ymcc::sleeppower::powerPublicationCurrent(&readSharedSystemPower,*g_autoGyroActivePower);
@@ -30823,11 +31209,16 @@ static void inputCaptureManualGyroRelease() {
     auto request=std::exchange(g_windowsManualGyroActive,{});
     if (request) g_windowsManualGyroRequest.compare_exchange_strong(request,{});
     g_autoGyroActivePower.reset();
+    inputCaptureGyroCalibrationClearStill();
 }
 static void inputCaptureGyroCalibrationStamp(json& event) {
+    ymcc::sleeppower::SharedPowerV1 idle;
     const auto* power=g_windowsManualGyroActive ? g_windowsManualGyroActive->power->captured() :
         g_autoGyroActivePower ? &*g_autoGyroActivePower : g_autoGyroStillPower ? &*g_autoGyroStillPower : nullptr;
-    if (!power) return;
+    if (!power) {
+        if (!ymcc::sleeppower::capturePower(&readSharedSystemPower,idle)) return;
+        power=&idle;
+    }
     if (g_windowsManualGyroActive) {
         event["provider"]="windows";
         event["requestId"]=g_windowsManualGyroActive->id;
@@ -30844,13 +31235,14 @@ static bool inputCaptureGyroCalibrationTakeRequest() {
     if (!request) {
         if (!g_gyroCalibRequested.exchange(false,std::memory_order_acq_rel)) return false;
         g_autoGyroActivePower=std::exchange(g_autoGyroStillPower,{});
+        inputCaptureGyroCalibrationClearStill();
         if (g_autoGyroActivePower && inputCaptureGyroCalibrationPowerCurrent()) return true;
         g_autoGyroActivePower.reset();
         g_calibSourceAuto.store(false,std::memory_order_release);
         return false;
     }
     g_windowsManualGyroActive=std::move(request);
-    g_autoGyroStillPower.reset();
+    inputCaptureGyroCalibrationClearStill();
     g_calibSourceAuto.store(false,std::memory_order_release);
     g_gyroCalibRequested.store(false,std::memory_order_release);
     return true;
@@ -30870,6 +31262,16 @@ static std::atomic<int> g_calibUiStatus{0}; // 0 uncalibrated 1 waiting-still 2 
 static ULONGLONG g_autoCalibWindowStart = 0;
 static ULONGLONG g_autoStillSince = 0;
 static ULONGLONG g_autoStillLastSteadyTick = 0;
+static ULONGLONG g_autoStillLastSampleTick = 0;
+static UINT64 g_autoStillBinding = 0;
+static void inputCaptureGyroCalibrationClearStill() {
+    g_autoGyroStillPower.reset();
+    g_autoGyroStillDeviceId.clear();
+    g_autoStillSince=0;
+    g_autoStillLastSteadyTick=0;
+    g_autoStillLastSampleTick=0;
+    g_autoStillBinding=0;
+}
 static bool g_gmProcessedThisTick = false;
 static bool g_gyroCalibFreshPairThisTick = false;
 static UINT64 g_gyroCalibBindingThisTick = 0;
@@ -31302,9 +31704,9 @@ static ymcc::reviewed_calibration::StorageReceipt inputCaptureWriteReviewedCalib
 }
 
 static bool inputCaptureStoreCalibration(const std::string& deviceId,
-    float ox, float oy, float oz, int weight, float confidence) {
+    float ox, float oy, float oz, int weight, float confidence,const std::function<bool()>& sessionCurrent) {
     const auto key=inputCaptureCalibrationStorageKey(deviceId);if(key.empty())return false;
-    const auto current=[&]{return inputCaptureGyroCalibrationPowerCurrent() && inputCaptureCalibrationStorageKey(deviceId)==key;};
+    const auto current=[&]{return sessionCurrent() && inputCaptureCalibrationStorageKey(deviceId)==key;};
     if(const auto* recipe=inputCaptureSourceQualifiedCalibrationRecipe())
         return inputCaptureWriteReviewedCalibration(key,*recipe,ox,oy,oz,weight,confidence,current).saved;
     return inputCaptureWriteCalibrationRecord(key,nullptr,ox,oy,oz,weight,confidence,current).saved;
@@ -31370,10 +31772,10 @@ static void inputCaptureReviewedCalibrationObserve(const ymcc::windows_motion::S
     const InputCaptureSensorMeta* frameMeta,const InputCaptureSensorMeta& currentMeta) {
     auto& context=g_reviewedCalibrationContext;
     if(!frame||!frameMeta||!g_gmProcessedThisTick||!ymcc::windows_motion::current(*frame)){
-        g_autoStillSince=0;g_autoStillLastSteadyTick=0;context.observed=false;return;
+        inputCaptureGyroCalibrationClearStill();context.observed=false;return;
     }
     if(context.observed&&inputCaptureReviewedCalibrationSourceMatches(context.lastSource,frame,frameMeta,currentMeta))return;
-    g_autoStillSince=0;g_autoStillLastSteadyTick=0;
+    inputCaptureGyroCalibrationClearStill();
     const auto source=inputCaptureReviewedCalibrationSource(frame,frameMeta);
     context.observed=inputCaptureReviewedCalibrationSourceMatches(source,frame,frameMeta,currentMeta);
     if(context.observed)context.lastSource=source;
@@ -31396,7 +31798,7 @@ static bool inputCaptureReviewedCalibrationOwnerMatches(const ymcc::reviewed_cal
 static void inputCaptureReviewedCalibrationFinish(const char* reason,
     const ymcc::reviewed_calibration::StorageReceipt& storage,bool applied,bool sourceCurrent) {
     auto& transaction=g_reviewedCalibrationContext.transaction;
-    const bool currentAtFinalize=sourceCurrent&&inputCaptureReviewedCalibrationSourceCurrent(transaction.source);
+    const bool currentAtFinalize=sourceCurrent&&inputCaptureGyroCalibrationPowerCurrent()&&inputCaptureReviewedCalibrationSourceCurrent(transaction.source);
     if(sourceCurrent&&!currentAtFinalize)reason="source-retired-before-finalize";
     sourceCurrent=currentAtFinalize;
     const bool accepted=storage.saved&&applied&&sourceCurrent;
@@ -31444,13 +31846,22 @@ static void inputCaptureReviewedCalibrationReject(const char* reason) {
     inputCapturePostCalibStatus(g_autoCalibTrusted.load()?3:0);
     inputCaptureManualGyroRelease();
 }
+// Calibration refresh is not a wake and cannot borrow a newer Ready publication.
+static void inputCaptureGyroCalibrationResubscribe() {
+    const auto* original=g_windowsManualGyroActive ? g_windowsManualGyroActive->power->captured() :
+        g_autoGyroActivePower ? &*g_autoGyroActivePower : nullptr;
+    if(!original||!inputCaptureGyroCalibrationPowerCurrent())return;
+    using namespace ymcc::inputHost::sharedPower;
+    const auto permit=Scope::create(&readSharedSystemPower,g_sharedPowerRevocations,true,Use::Lifecycle,original);
+    if(permit)inputCaptureSensorThreadPost(SensorThreadRequest::Resubscribe,permit);
+}
 static void inputCaptureReviewedCalibrationTick(const ymcc::windows_motion::Stamp* frame,
     const InputCaptureSensorMeta* frameMeta,const InputCaptureSensorMeta& currentMeta) {
     using namespace ymcc::reviewed_calibration;
     auto& context=g_reviewedCalibrationContext;auto& transaction=context.transaction;
     const auto current=[&]{return inputCaptureGyroCalibrationPowerCurrent() && inputCaptureReviewedCalibrationSourceMatches(transaction.source,frame,frameMeta,inputCaptureSensorMetaSnapshot());};
     if(g_gyroCalibStageAtomic.load(std::memory_order_acquire)==GyroCalibStage::ExitManual){
-        if(current())inputCaptureSensorThreadPost(SensorThreadRequest::Resubscribe);
+        if(current())inputCaptureGyroCalibrationResubscribe();
         g_gyroCalibStageAtomic.store(GyroCalibStage::None,std::memory_order_release);transaction.active=false;inputCaptureManualGyroRelease();return;
     }
     if(transaction.active&&!current()){
@@ -31639,6 +32050,7 @@ static void inputCaptureGyroCalibrationTick(
         g_gmSessionResetRequested.exchange(false)) {
         inputCaptureWindowsProcessingRetire(false);
         g_gmResetMotionApi(g_gm);
+        inputCaptureGyroCalibrationClearStill();
         g_gmProcessedThisTick=false;g_calibRestoredDeviceId.clear();
         g_reviewedCalibrationContext.owner.storageKey.clear();g_reviewedCalibrationContext.owner.weight=0;
         g_autoCalibTrusted.store(false);g_autoCalibFinished.store(false);
@@ -31663,17 +32075,22 @@ static void inputCaptureGyroCalibrationTick(
         inputCapturePostCalibStatus(3);
     const auto ownedMeta = frameMeta ? std::nullopt : std::optional{inputCaptureSensorMetaSnapshot()};
     const InputCaptureSensorMeta& autoMeta = frameMeta ? *frameMeta : *ownedMeta;
-    if(((g_realStickTest.autoCalibrate&&!g_autoCalibFinished.load()&&!g_autoCalibTrusted.load())||calibBusy) &&
-        inputCaptureSourceQualifiedCalibrationRecipe())
+    const bool sourceQualified=inputCaptureSourceQualifiedCalibrationRecipe()!=nullptr;
+    if(((g_realStickTest.autoCalibrate&&!g_autoCalibFinished.load()&&!g_autoCalibTrusted.load())||calibBusy) && sourceQualified)
         inputCaptureReviewedCalibrationObserve(reviewedFrame,reviewedMeta,autoMeta);
     if (preStage == GyroCalibStage::None &&
         g_realStickTest.autoCalibrate &&
         !g_autoCalibFinished.load(std::memory_order_acquire) &&
         !g_autoCalibTrusted.load(std::memory_order_acquire) &&
         !g_gyroCalibRequested.load(std::memory_order_acquire) && !inputCaptureManualGyroPending() &&
-        autoMeta.gyroPresent &&
-        g_gmProcessedThisTick) {
+        autoMeta.gyroPresent && !autoMeta.gyroDeviceId.empty() &&
+        g_gmProcessedThisTick && (!sourceQualified || g_reviewedCalibrationContext.observed)) {
         const ULONGLONG nowTick = GetTickCount64();
+        if (g_autoGyroStillPower &&
+            (!ymcc::sleeppower::powerPublicationCurrent(&readSharedSystemPower,*g_autoGyroStillPower) ||
+             g_autoGyroStillDeviceId!=autoMeta.gyroDeviceId || g_autoStillBinding!=g_gyroCalibBindingThisTick ||
+             nowTick-g_autoStillLastSampleTick>kAutoCalibStillGraceMs))
+            inputCaptureGyroCalibrationClearStill();
         if (g_autoCalibWindowStart == 0) g_autoCalibWindowStart = nowTick;
         // 滚动窗口（用户裁决 2026-09-29）：原实现窗口到期即 g_autoCalibFinished=true
         // 永久锁死本进程，实测（2026-09-28 导出日志：raw==calOut、无
@@ -31682,14 +32099,12 @@ static void inputCaptureGyroCalibrationTick(
         if (nowTick - g_autoCalibWindowStart > kAutoCalibWindowMs) {
             g_autoCalibWindowStart = nowTick;
             g_autoCalibAttempts.store(0, std::memory_order_release);
-            g_autoStillSince = 0;
-            g_autoStillLastSteadyTick = 0;
+            inputCaptureGyroCalibrationClearStill();
         }
         const int attempts = g_autoCalibAttempts.load(std::memory_order_acquire);
         if (attempts >= kAutoCalibMaxAttempts) {
             // 本轮预算用尽：保持「未校准」，等窗口滚动后重开一轮（不永久锁死）。
-            g_autoStillSince = 0;
-            g_autoStillLastSteadyTick = 0;
+            inputCaptureGyroCalibrationClearStill();
             inputCapturePostCalibStatus(0);
         } else {
             // g_gmIsSteady（DLL GetAutoCalibrationIsSteady）仅在
@@ -31707,8 +32122,23 @@ static void inputCaptureGyroCalibrationTick(
             }
             const bool steady = (g_gmIsSteady && g_gmIsSteady(g_gm)) || magnitudeSteady;
             if (steady) {
-                if (g_autoStillSince == 0) g_autoStillSince = nowTick;
+                if (g_autoStillSince == 0) {
+                    ymcc::sleeppower::SharedPowerV1 power;
+                    if (!ymcc::sleeppower::capturePower(&readSharedSystemPower,power)) {
+                        inputCaptureGyroCalibrationClearStill();
+                        return;
+                    }
+                    g_autoGyroStillPower=power;
+                    g_autoGyroStillDeviceId=autoMeta.gyroDeviceId;
+                    g_autoStillBinding=g_gyroCalibBindingThisTick;
+                    g_autoStillSince=nowTick;
+                }
+                if (!g_autoGyroStillPower || !ymcc::sleeppower::powerPublicationCurrent(&readSharedSystemPower,*g_autoGyroStillPower)) {
+                    inputCaptureGyroCalibrationClearStill();
+                    return;
+                }
                 g_autoStillLastSteadyTick = nowTick;
+                g_autoStillLastSampleTick = nowTick;
                 inputCapturePostCalibStatus(1);
                 if (nowTick - g_autoStillSince >= kAutoCalibStillMs) {
                     g_autoCalibAttempts.store(attempts + 1, std::memory_order_release);
@@ -31723,31 +32153,26 @@ static void inputCaptureGyroCalibrationTick(
             } else if (g_autoStillLastSteadyTick != 0 &&
                        nowTick - g_autoStillLastSteadyTick <= kAutoCalibStillGraceMs) {
                 // 抖动容错：瞬时失稳（<=250ms）不重置静止计时。
+                g_autoStillLastSampleTick = nowTick;
                 inputCapturePostCalibStatus(1);
             } else {
-                g_autoStillSince = 0;
-                g_autoStillLastSteadyTick = 0;
-                inputCapturePostCalibStatus(1);
+                inputCaptureGyroCalibrationClearStill();
             }
         }
     } else if (preStage == GyroCalibStage::None &&
                !g_gyroCalibRequested.load(std::memory_order_acquire) &&
                !g_autoCalibTrusted.load(std::memory_order_acquire)) {
-        g_autoStillSince = 0;
-        g_autoStillLastSteadyTick = 0;
-        if (!g_realStickTest.autoCalibrate || !autoMeta.gyroPresent)
-            inputCapturePostCalibStatus(0);
+        inputCaptureGyroCalibrationClearStill();
     }
-    if(inputCaptureSourceQualifiedCalibrationRecipe()||g_reviewedCalibrationContext.transaction.active){
+    if(sourceQualified||g_reviewedCalibrationContext.transaction.active){
         inputCaptureReviewedCalibrationTick(reviewedFrame,reviewedMeta,autoMeta);
         return;
     }
     if (g_gyroCalibStageAtomic.load(std::memory_order_acquire)==GyroCalibStage::None && inputCaptureGyroCalibrationTakeRequest()) {
-        if (g_windowsManualGyroActive) {
-            g_calibSourceAuto.store(false,std::memory_order_release);
+        if (g_windowsManualGyroActive || g_autoGyroActivePower) {
             g_windowsManualGyroPrior={};
             if (!inputCaptureGyroCalibrationPowerCurrent() || !autoMeta.gyroPresent || autoMeta.gyroDeviceId.empty()) {
-                inputCaptureReviewedCalibrationReject("manual-source-unavailable");return;
+                inputCaptureReviewedCalibrationReject("source-or-power-unavailable");return;
             }
             g_windowsManualGyroPrior.handle=g_gm;
             g_windowsManualGyroPrior.session=g_gmSessionStart;
@@ -31767,11 +32192,17 @@ static void inputCaptureGyroCalibrationTick(
         inputCapturePostCalibStatus(2);
     }
     const GyroCalibStage stage = g_gyroCalibStageAtomic.load(std::memory_order_acquire);
-    if (g_windowsManualGyroActive && stage!=GyroCalibStage::ExitManual &&
-        (!inputCaptureGyroCalibrationPowerCurrent() || g_windowsManualGyroPrior.handle!=g_gm ||
-         g_windowsManualGyroPrior.session!=g_gmSessionStart || autoMeta.gyroDeviceId!=g_gyroCalibSessionDeviceId)) {
+    const auto sessionCurrent=[&] {
+        if (!inputCaptureGyroCalibrationPowerCurrent()) return false;
+        const auto current=inputCaptureSensorMetaSnapshot();
+        return current.gyroPresent && current.gyroDeviceId==g_gyroCalibSessionDeviceId &&
+            autoMeta.gyroDeviceId==g_gyroCalibSessionDeviceId &&
+            g_gyroCalibBindingThisTick==g_gyroCalibSessionBinding;
+    };
+    if (stage!=GyroCalibStage::None && stage!=GyroCalibStage::ExitManual &&
+        (!sessionCurrent() || g_windowsManualGyroPrior.handle!=g_gm || g_windowsManualGyroPrior.session!=g_gmSessionStart)) {
         inputCaptureRestoreManualGyroPrior();
-        inputCaptureReviewedCalibrationReject("manual-source-or-power-retired");
+        inputCaptureReviewedCalibrationReject("source-or-power-retired");
         g_gyroCalibStageAtomic.store(GyroCalibStage::None,std::memory_order_release);
         return;
     }
@@ -31808,15 +32239,17 @@ static void inputCaptureGyroCalibrationTick(
             bool saved=false;
             const int weight = trusted?static_cast<int>(g_gyroCalibConfidence * 10.0f):0;
             const bool fromAuto = g_calibSourceAuto.load(std::memory_order_acquire);
+            bool applied=false;
             // 用户裁决（2026-09-16）：大于 99% 才存、才套用偏移；不到不覆盖旧零点。
             if (trusted) {
                 const InputCaptureSensorMeta meta = inputCaptureSensorMetaSnapshot();
-                if (!g_windowsManualGyroActive) g_gmSetOffset(g_gm,g_gyroCalibOx,g_gyroCalibOy,g_gyroCalibOz,weight);
-                if (meta.gyroPresent && !meta.gyroDeviceId.empty() &&
-                    (!g_windowsManualGyroActive || meta.gyroDeviceId==g_gyroCalibSessionDeviceId))
-                    saved=inputCaptureStoreCalibration(meta.gyroDeviceId, g_gyroCalibOx, g_gyroCalibOy, g_gyroCalibOz, weight, g_gyroCalibConfidence);
-                if (!g_windowsManualGyroActive || (saved && inputCaptureGyroCalibrationPowerCurrent())) {
-                    if (g_windowsManualGyroActive) g_gmSetOffset(g_gm,g_gyroCalibOx,g_gyroCalibOy,g_gyroCalibOz,weight);
+                if (sessionCurrent() && meta.gyroDeviceId==g_gyroCalibSessionDeviceId)
+                    saved=inputCaptureStoreCalibration(meta.gyroDeviceId, g_gyroCalibOx, g_gyroCalibOy, g_gyroCalibOz, weight, g_gyroCalibConfidence,sessionCurrent);
+                if (saved && sessionCurrent()) {
+                    g_gmSetOffset(g_gm,g_gyroCalibOx,g_gyroCalibOy,g_gyroCalibOz,weight);
+                    applied=sessionCurrent();
+                }
+                if (applied) {
                     inputCaptureReviewedCalibrationNoteApplied(meta.gyroDeviceId,weight);
                     g_autoCalibTrusted.store(true, std::memory_order_release);
                     g_autoCalibFinished.store(true, std::memory_order_release);
@@ -31833,20 +32266,19 @@ static void inputCaptureGyroCalibrationTick(
                 inputCaptureRestoreManualGyroPrior();
                 inputCapturePostCalibStatus(g_autoCalibTrusted.load(std::memory_order_acquire) ? 3 : 0);
             }
-            appendNativeLifecycleLog("gyro-calibration-result", {
-                {"ok", true}, {"saved", saved}, {"confidence", g_gyroCalibConfidence}, {"weight", weight},
+            // Finish the local mode transition before publishing the terminal receipt.
+            if (sessionCurrent()) g_gmSetMode(g_gm,0);
+            else if (!applied) inputCaptureRestoreManualGyroPrior();
+            json result={
+                {"ok", applied}, {"saved", saved}, {"applied", applied}, {"confidence", g_gyroCalibConfidence}, {"weight", weight},
                 {"source", fromAuto ? "auto" : "manual"},
                 {"offset", {{"x", g_gyroCalibOx}, {"y", g_gyroCalibOy}, {"z", g_gyroCalibOz}}},
                 {"hcFlow", "Reset->Fusion->Poll->Offset->Manual"},
                 {"pollWindowMs", g_gyroCalibPollWindowMs}, {"processedTicks", g_gyroCalibProcessedTicks},
                 {"sensorPairCurrent", sameMsiPair}, {"msiPolicy", g_gyroCalibMsiSession}
-            });
-            json result={{"ok", true},
-                {"saved", saved},
-                {"source", fromAuto ? "auto" : "manual"},
-                {"confidence", g_gyroCalibConfidence}, {"weight", weight},
-                {"offset", {{"x", g_gyroCalibOx}, {"y", g_gyroCalibOy}, {"z", g_gyroCalibOz}}}};
+            };
             inputCaptureGyroCalibrationStamp(result);
+            appendNativeLifecycleLog("gyro-calibration-result",result);
             gamepadSerialPostEvent("gyro.calibrate.result",result);
             g_windowsManualGyroPrior={};
             g_calibSourceAuto.store(false, std::memory_order_release);
@@ -31854,7 +32286,6 @@ static void inputCaptureGyroCalibrationTick(
             break;
         }
         case GyroCalibStage::ExitManual:
-            g_gmSetMode(g_gm, 0);                   // Manual
             // E4（五十五批 ⑥）：校准成功后重订阅半程——置 Manual 后追加
             // 「仅重订阅不释放」刷新（= E3 Resume 半程，Resubscribe 请求由
             // 专职 STA sensor 线程执行，对象保留）。防御源于 YMCC 冷启动
@@ -31862,7 +32293,7 @@ static void inputCaptureGyroCalibrationTick(
             // HC 无对应物（SensorsManager.Calibrate 后数据流天然持续）。
             // 批93 回滚：v3 曾改为 Rebind（完全断开重绑）导致回归，恢复 Resubscribe。
             // 验收：校准后 30s 内帧 matrix.gz ≈ raw gz − offset 即时成立。
-            if (inputCaptureGyroCalibrationPowerCurrent()) inputCaptureSensorThreadPost(SensorThreadRequest::Resubscribe);
+            if (sessionCurrent()) inputCaptureGyroCalibrationResubscribe();
             g_gyroCalibStageAtomic.store(GyroCalibStage::None, std::memory_order_release);
             inputCaptureManualGyroRelease();
             break;
@@ -32002,13 +32433,19 @@ static bool inputCaptureWindowsProcessingFrameCurrent(const WindowsSensorView& v
 }
 static void inputCaptureWindowsProcessingAbortCalibration(const char* reason) {
     const bool requested=g_gyroCalibRequested.exchange(false,std::memory_order_acq_rel);
-    const bool staged=g_gyroCalibStageAtomic.load(std::memory_order_acquire)!=GyroCalibStage::None;
-    if(g_reviewedCalibrationContext.transaction.active)inputCaptureReviewedCalibrationFinish(reason,{},false,false);
+    const auto stage=g_gyroCalibStageAtomic.load(std::memory_order_acquire);
+    const bool staged=stage!=GyroCalibStage::None;
+    if(stage==GyroCalibStage::ExitManual){
+        g_reviewedCalibrationContext.transaction.active=false;
+        inputCaptureManualGyroRelease();
+    }
+    else if(g_reviewedCalibrationContext.transaction.active)inputCaptureReviewedCalibrationFinish(reason,{},false,false);
     else if(requested||staged||g_windowsManualGyroActive){
         inputCaptureRestoreManualGyroPrior();inputCaptureReviewedCalibrationReject(reason);
     }
     g_gyroCalibStageAtomic.store(GyroCalibStage::None,std::memory_order_release);
     g_calibSourceAuto.store(false,std::memory_order_release);
+    inputCaptureGyroCalibrationClearStill();
 }
 static bool inputCaptureWindowsStrictPairCurrent(const WindowsSensorView& view, bool max3, UINT64 now) {
     const auto& gyro=view.parts[0];const auto& accel=view.parts[1];
@@ -32083,7 +32520,7 @@ static bool inputCaptureWindowsProcessingAdopt(WindowsSensorView& view) noexcept
             g_gmSetMode(g_gm,0);g_gmSetOffset(g_gm,0,0,0,0);
             g_reviewedCalibrationContext={};g_calibRestoredDeviceId.clear();
             g_autoCalibTrusted.store(false);g_autoCalibFinished.store(false);g_autoCalibAttempts.store(0);
-            g_autoCalibWindowStart=0;g_autoStillSince=0;g_autoStillLastSteadyTick=0;
+            g_autoCalibWindowStart=0;inputCaptureGyroCalibrationClearStill();
             g_gyroCalibFreshPairThisTick=false;g_gyroCalibBindingThisTick=0;g_gyroCalibSessionBinding=0;g_gyroCalibSessionDeviceId.clear();
             g_gyroCalibDeadline=0;g_gyroCalibProcessedTicks=0;g_gyroCalibConfidence=0;
             g_gyroCalibOx=g_gyroCalibOy=g_gyroCalibOz=0;g_gmProcessedThisTick=false;
@@ -36073,7 +36510,8 @@ static bool hidHideRun(const std::wstring& arguments,std::string* output=nullptr
         DWORD* code;
         std::string operation;
         bool visibilitySnapshotBatch;
-        std::string stage="admission",text;
+        const char* stage="admission";
+        std::string text;
         std::optional<DWORD> childExit;
         bool success=false,outputKnown=false;
         std::string writerAttemptId;
@@ -36158,7 +36596,11 @@ static bool hidHideRun(const std::wstring& arguments,std::string* output=nullptr
         failureReceipt.stage="pipe-create";
         SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
         if(!CreatePipe(&scope.readPipe,&scope.writePipe,&sa,0)){*exitCodeOut=GetLastError();return false;}
-        if(!SetHandleInformation(scope.readPipe,HANDLE_FLAG_INHERIT,0)){*exitCodeOut=GetLastError();failureReceipt.stage="pipe-inheritance";return false;}
+        failureReceipt.stage="pipe-inheritance";
+        if(!SetHandleInformation(scope.readPipe,HANDLE_FLAG_INHERIT,0)){*exitCodeOut=GetLastError();return false;}
+        // Keep the diagnostic stage at the boundary actually reached. In particular,
+        // an expired durable reservation is not evidence that CreatePipe failed.
+        failureReceipt.stage="job-prepare";
         STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES|STARTF_USESHOWWINDOW;
         si.hStdOutput=scope.writePipe;si.hStdError=scope.writePipe;si.wShowWindow=SW_HIDE;
         std::wstring cmd=L"\""+cli+L"\" "+arguments;
@@ -36169,30 +36611,36 @@ static bool hidHideRun(const std::wstring& arguments,std::string* output=nullptr
             if(exitCodeOut)*exitCodeOut=scope.job.error();
             ymcc::hidHideCliWriterRuntime::note(scope.writer->recordPath(),"launch-rejected","atomic-CLI-job-unavailable");return false;
         }
+        failureReceipt.stage="writer-reservation";
         ymcc::hidhideCliWriter::Attempt reservation;
         reservation.attemptId=scope.attemptId;reservation.parent=*parent;reservation.jobName=jobName;
         if(!scope.writer->reserve(scope.writer->record()->revision,reservation)) {
             ymcc::hidHideCliWriterRuntime::note(scope.writer->recordPath(),"launch-rejected",scope.writer->error().reason.c_str());return false;
         }
         try { failureReceipt.writerAttemptId=scope.attemptId; } catch(...) {} // Diagnostics must not affect CLI execution.
+        failureReceipt.stage="pre-create-admission";
         if(expired()){if(exitCodeOut)*exitCodeOut=WAIT_TIMEOUT;return false;}
         if(!currentRequest()){if(exitCodeOut)*exitCodeOut=ERROR_CANCELLED;return false;}
+        failureReceipt.stage="process-create";
         const BOOL created=ymcc::processEfficiency::createProcess(nullptr,buf.data(),nullptr,nullptr,TRUE,
             CREATE_NO_WINDOW|CREATE_SUSPENDED|scope.job.flags(),nullptr,nullptr,scope.job.startup(),&scope.pi);
         const DWORD createError=created?ERROR_SUCCESS:GetLastError();
-        if(!CloseHandle(scope.writePipe))return false;
+        if(!CloseHandle(scope.writePipe)){failureReceipt.stage="pipe-write-close";return false;}
         scope.writePipe=nullptr;
-        if(!created){*exitCodeOut=createError;failureReceipt.stage="process-create";return false;}
+        if(!created){*exitCodeOut=createError;return false;}
+        failureReceipt.stage="writer-child-publication";
         const auto child=hidHideCliWriterCapture(scope.pi.hProcess);
         if(!child||!scope.writer->markMayRun(scope.writer->record()->revision,scope.attemptId,*child)) {
             ymcc::hidHideCliWriterRuntime::note(scope.writer->recordPath(),"launch-rejected","CLI-child-identity-not-durably-published");return false;
         }
         // Neither runtime code nor DLL initialization may execute before the
         // child's exact PID/birth and named Job are committed to the writer slot.
+        failureReceipt.stage="pre-resume-admission";
         if(expired()){if(exitCodeOut)*exitCodeOut=WAIT_TIMEOUT;return false;}
         if(!currentRequest()){if(exitCodeOut)*exitCodeOut=ERROR_CANCELLED;return false;}
+        failureReceipt.stage="process-resume";
         if(ResumeThread(scope.pi.hThread)!=1)return false;
-        if(!CloseHandle(scope.pi.hThread))return false;
+        if(!CloseHandle(scope.pi.hThread)){failureReceipt.stage="primary-thread-close";return false;}
         scope.pi.hThread=nullptr;
         auto& text=failureReceipt.text;char chunk[4096];constexpr std::size_t maxCaptureBytes=1024*1024;
         bool complete=false;DWORD failure=ERROR_READ_FAULT;
@@ -52249,7 +52697,8 @@ static MsiDinputFeedbackResult msiDinputFeedbackWrite(BYTE smallMotor, BYTE larg
                                                       const ymcc::touchhaptic::SourceToken* expectedToken=nullptr,
                                                       const ymcc::game_feedback::SourceBoundCommand* gameCommand=nullptr,
                                                       const KeyFeedbackConfirm* keyConfirm=nullptr,
-                                                      const PowerPolicyWriteScope* manualPower=nullptr) {
+                                                      const PowerPolicyWriteScope* manualPower=nullptr,
+                                                      const ymcc::sleeppower::SharedPowerV1* touchPower=nullptr) {
     MsiDinputFeedbackResult result;
     if((smallMotor||largeMotor)&&g_exitRequested.load(std::memory_order_acquire)){
         result.reason=ymcc::touchhaptic::Reason::Cancelled;return result;
@@ -52285,7 +52734,8 @@ static MsiDinputFeedbackResult msiDinputFeedbackWrite(BYTE smallMotor, BYTE larg
         if(g_msiFeedbackLeaseInvalidated.exchange(false,std::memory_order_acq_rel))(void)g_msiFeedbackLease.invalidate();
         const auto write=g_msiFeedbackLease.write(key,record,smallMotor,largeMotor,[&]{
             if(auto* resource=g_msiFeedbackLease.resource())result.diag=resource->diag;
-            if(manualPower&&!manualPower->publicationCurrent()){powerExpired=true;return false;}
+            if((manualPower&&!manualPower->publicationCurrent())||
+                (touchPower&&!sharedPowerLifecycleCurrent(*touchPower))){powerExpired=true;return false;}
             // Opening/revalidating the lease can overlap exit. Zero is return
             // work; a nonzero request must recheck the fence at the writer.
             if((smallMotor||largeMotor)&&(g_exitRequested.load(std::memory_order_acquire)||
@@ -58543,7 +58993,94 @@ static void inputHostNoteVirtualGyroAcceptedLocked(std::uint64_t config,
     if(!(sentContext==context) || !readCurrent(sentSource,context,now) || !readCurrent(latest,context,now) ||
         !ymcc::input::recoveryHealth::sameSource(sentSource,latest) || sentSource.continuity!=latest.continuity ||
         sentSource.sequence>latest.sequence || sentSource.completed>latest.completed)return;
-    inputCaptureNoteVirtualGyroReady(g_inputHostEpoch,config);
+    inputCaptureNoteVirtualGyroReady(g_inputHostEpoch,config,submitted.powerScope);
+}
+
+namespace {
+using StatusAccessory=ymcc::monitorgamepad::Accessories;
+using StatusScope=ymcc::monitorgamepad::PowerScope;
+using StatusAppearance=ymcc::monitorgamepad::Appearance;
+static StatusScope gamepadStatusScope(const ymcc::sleeppower::SharedPowerV1& power) noexcept {
+    return {power.generation,power.suspendSerial,power.observedNotificationSequence};
+}
+struct StatusTimedSource {
+    StatusAccessory value{};
+    StatusScope scope{};
+    std::uint64_t until=0,intent=0,host=0,demand=0;
+};
+static std::atomic<bool> g_statusBusAccessoryPresent{false},g_statusShortcutPresent{false};
+static std::mutex g_statusAccessoryMx;
+static ymcc::monitorgamepad::AccessorySample g_statusBusAccessory;
+static StatusTimedSource g_statusShortcut[2]; // Separate Steam and QAM pulses.
+static StatusTimedSource g_statusScreenSpecial[2]; // UI owner only.
+
+static int gamepadStatusAccessProfile(StatusAppearance appearance) noexcept {
+    return appearance==StatusAppearance::SteamDeck?1:appearance==StatusAppearance::Ps5?2:0;
+}
+static void gamepadStatusBusAccessory(std::uint64_t demand,const StatusAccessory& value,const StatusScope& scope,
+    std::uint64_t intent,std::uint64_t host) noexcept {
+    if(value==StatusAccessory{}&&!g_statusBusAccessoryPresent.load(std::memory_order_relaxed))return;
+    // Same producer as the real virtual report; unchanged motion-free input
+    // need not take this lock. Only active data needs a bounded lease refresh.
+    const auto now=GetTickCount64();
+    const ymcc::monitorgamepad::AccessorySource source{scope,demand,intent,host};
+    static thread_local ymcc::monitorgamepad::AccessorySource oldSource;
+    static thread_local StatusAccessory oldValue;
+    static thread_local std::uint64_t refreshAt=0;
+    if(scope[0]&&source==oldSource&&value==oldValue&&now<refreshAt)return;
+    const std::lock_guard lock(g_statusAccessoryMx);
+    if(demand!=g_gamepadStatusOverlay.accessoryDemand())return;
+    g_statusBusAccessory.update(source,value,now);
+    oldSource=source;oldValue=value;refreshAt=now+80;
+    g_statusBusAccessoryPresent.store(value!=StatusAccessory{}||g_statusBusAccessory.clicks||g_statusBusAccessory.keys,
+        std::memory_order_release);
+}
+static void gamepadStatusSteamShortcut(bool quick,const ymcc::sleeppower::SharedPowerV1& power,std::uint64_t demand) noexcept {
+    if((demand&3u)!=1||!sharedPowerLifecycleCurrent(power))return;
+    const std::lock_guard lock(g_statusAccessoryMx);
+    if(demand!=g_gamepadStatusOverlay.accessoryDemand())return;
+    g_statusShortcut[quick?1:0]={{ {},std::uint8_t(quick?2:1)},gamepadStatusScope(power),GetTickCount64()+150,0,0,demand};
+    g_statusShortcutPresent.store(true,std::memory_order_release);
+}
+static void gamepadStatusRefreshAccessories(HWND owner,const StatusScope& scope) noexcept {
+    const auto appearance=g_gamepadStatusOverlay.effectiveAppearance(g_gamepadStatusPersonaAppearance.load(std::memory_order_acquire));
+    const int profile=g_gamepadStatusOverlay.enabled()&&scope[0]?gamepadStatusAccessProfile(appearance):0;
+    const auto demand=g_gamepadStatusOverlay.setAccessoryDemand(profile);
+    if(!profile){g_gamepadStatusOverlay.offerAccessories(owner,{},scope,appearance);return;}
+    StatusAccessory value;
+    std::uint64_t now=0;
+    if(g_statusBusAccessoryPresent.load(std::memory_order_acquire)||g_statusShortcutPresent.load(std::memory_order_acquire)){
+        now=GetTickCount64();
+        const std::lock_guard lock(g_statusAccessoryMx);
+        value=g_statusBusAccessory.take({scope,demand,g_inputHostVirtualIntentRevision.load(std::memory_order_acquire),
+            inputHostEpochToken()},now);
+        if(g_statusBusAccessory.latest==StatusAccessory{})g_statusBusAccessoryPresent.store(false,std::memory_order_release);
+        bool shortcutLive=false;
+        for(const auto& key:g_statusShortcut)if(key.demand==demand&&key.scope==scope&&now<key.until){
+            shortcutLive=true;value.keys|=key.value.keys;
+        }
+        if(!shortcutLive)g_statusShortcutPresent.store(false,std::memory_order_release);
+    }
+    for(auto& key:g_statusScreenSpecial)if(key.value.keys){
+        if(key.until&&!now)now=GetTickCount64();
+        if(key.scope==scope&&key.demand==demand&&(!key.until||now<key.until))value.keys|=key.value.keys;
+        else key={};
+    }
+    g_gamepadStatusOverlay.offerAccessories(owner,value,scope,appearance);
+}
+static void gamepadStatusScreenSpecial(int profile,int index,bool down,
+        const ymcc::sleeppower::SharedPowerV1* original) noexcept {
+    if(!index||!g_gamepadStatusOverlay.enabled()){
+        g_statusScreenSpecial[0]=g_statusScreenSpecial[1]={};return;
+    }
+    auto& key=g_statusScreenSpecial[index-1];
+    if(!original||!sharedPowerLifecycleCurrent(*original)){key={};return;}
+    const auto scope=gamepadStatusScope(*original);
+    if(!down){if(key.scope!=scope)key={};else if(key.value.keys&&!key.until)key.until=GetTickCount64()+60;return;}
+    const auto appearance=g_gamepadStatusOverlay.effectiveAppearance(g_gamepadStatusPersonaAppearance.load(std::memory_order_acquire));
+    const auto demand=g_gamepadStatusOverlay.setAccessoryDemand(gamepadStatusAccessProfile(appearance));
+    key=(profile&&profile==int(demand&3u))?StatusTimedSource{{{},std::uint8_t(1u<<(index-1))},scope,0,0,0,demand}:StatusTimedSource{};
+}
 }
 
 static json inputHostSubmitPad(bool physicalSourceAdmitted, const XINPUT_GAMEPAD& pad,
@@ -58580,7 +59117,7 @@ static json inputHostSubmitPad(bool physicalSourceAdmitted, const XINPUT_GAMEPAD
     // Share only the immutable provider lookup for this held BUS sample.
     // Recovery health still rechecks live authority at each original call.
     const auto* commonFrameSource=t_commonFrameSource;
-    const auto commonFrameBinding=inputCaptureBindStandardInput(commonFrameSource);
+    const auto commonFrameBinding=inputCapturePublishedReadBinding(commonFrameSource);
     frameSubmission.sample=inputHostFrameSubmissionSample(commonFrameSource,&commonFrameBinding);
     frameSubmission.sourcePower=t_commonFrameSource?t_commonFrameSource->sharedPower:ymcc::sleeppower::SharedPowerV1{};
     frameSubmission.feedbackSource=t_commonFrameSource?t_commonFrameSource->feedbackSource:ymcc::touchhaptic::SourceToken{};
@@ -59102,7 +59639,7 @@ static json inputHostSubmitPad(bool physicalSourceAdmitted, const XINPUT_GAMEPAD
             virtualEvidenceStamp.captureBinding(g_inputHostRunId,g_inputHostHostInstanceId); // Fixed-size metadata before the existing request.
             const auto switchAcceptedSource=ymcc::inputHost::switchVerificationRuntime::captureAcceptedSourceLocked(physicalSourceAdmitted);
             const auto recoveryHealthRequestContext = inputHostRecoveryHealthContextLocked(false);
-            const auto virtualGyroReadyConfig=g_virtualGyroWake.needsReady(g_inputHostEpoch,currentPowerGeneration())
+            const auto virtualGyroReadyConfig=g_virtualGyroWake.needsReady(g_inputHostEpoch,currentPowerGeneration(),frameSubmission.powerScope.get())
                 ? g_virtualGyroWake.configuration() : 0;
             const auto virtualGyroReadySource=virtualGyroReadyConfig
                 ? inputHostRecoveryHealthSource(commonFrameSource,physicalSourceAdmitted,&commonFrameBinding)
@@ -59326,6 +59863,20 @@ static json inputHostSubmitPad(bool physicalSourceAdmitted, const XINPUT_GAMEPAD
         if (fault) faultHostEpoch = g_inputHostEpoch;
     }
     gameFeedbackDispatchScope.accepted=accepted;
+    if(const auto demand=g_gamepadStatusOverlay.accessoryDemand();demand&3u){
+        const int profile=int(demand&3u);
+        StatusAccessory value;
+        StatusScope scope{};
+        if(accepted&&!semanticNeutral&&frameSubmission.powerScope&&profile==ymcc::screenpads::activeProfile.load()){
+            scope=gamepadStatusScope(frameSubmission.powerScope->power());
+            if(effectiveContent.touchpads.present){
+                const auto& l=effectiveContent.touchpads.left;const auto& r=effectiveContent.touchpads.right;
+                value.pads={ymcc::monitorgamepad::padMark(l.down,l.click,l.x,l.y),ymcc::monitorgamepad::padMark(r.down,r.click,r.x,r.y)};
+            }
+            if(profile==2)value.keys=std::uint8_t(effectiveContent.screenButtons&3u);
+        }
+        gamepadStatusBusAccessory(demand,value,scope,frameSubmission.ticket.intent,frameSubmission.ticket.host);
+    }
     inputHostNativeSignalEvidence(effectiveContent,commonFrameReceipt,diagSubmitAttempted,accepted,
         semanticNeutral,nativeSignalWireTick,nativeSignalWireSample,nativeSignalRequestPower,barrierMask,
         pad,outputPad,blend,analogAdmitted);
@@ -60787,7 +61338,7 @@ static void inputCaptureCommonFrameEvidence(const json& hostFrame,bool semanticN
 
 // Display data only: callers still read every Host/persona fact on this tick.
 // Reuse the disabled frame while those facts match; this never authorizes output.
-static std::shared_ptr<const json> inputCaptureInactiveHostFrameOwner(bool hostActive, const std::string& lifecycle,
+static const std::shared_ptr<const json>& inputCaptureInactiveHostFrameOwner(bool hostActive, const std::string& lifecycle,
     std::string_view persona, const std::string& targetStick) {
     struct Key {
         bool hostActive = false;
@@ -61698,7 +62249,8 @@ static void inputCaptureOnGamepad(bool live, const XINPUT_GAMEPAD& pad, DWORD pr
         dsuFrame.timestampMs=GetTickCount64();
         // Copy the sample's public scope; assembly must not relabel an old read.
         if (t_commonFrameSource) dsuFrame.source.sharedPower=t_commonFrameSource->sharedPower;
-        dsuFrame.source.physical=inputHostFrameSubmissionSample(t_commonFrameSource);
+        const auto readBinding=inputCapturePublishedReadBinding(t_commonFrameSource);
+        dsuFrame.source.physical=inputHostFrameSubmissionSample(t_commonFrameSource,&readBinding);
         if (controllerMotionRoute) dsuFrame.source.controller=controllerMotion;
         else dsuFrame.source.windows=windowsSensorView.submission;
         dsuFrame.validate=inputCaptureDsuFrameCurrent;
@@ -61802,7 +62354,8 @@ static void inputCaptureOnGamepad(bool live, const XINPUT_GAMEPAD& pad, DWORD pr
     // when gyro is off; only the motion contribution remains safe-zero.
     const bool publicationAllowed = g_realStickTest.enabled && g_realStickTest.virtualTargetEnabled;
     json ownedHostFrame;
-    std::shared_ptr<const json> retainedInactiveHostFrame;
+    // Cache is BUS-thread-local; only the posted telemetry record takes ownership.
+    const std::shared_ptr<const json>* retainedInactiveHostFrame = nullptr;
     const json* hostFrameView = &ownedHostFrame;
     bool publishedSemanticNeutral=submitNeutral;
     if (publicationAllowed) {
@@ -61904,9 +62457,9 @@ static void inputCaptureOnGamepad(bool live, const XINPUT_GAMEPAD& pad, DWORD pr
             lifecycle = g_inputHostLifecycle;
         }
         inputHostNotePublicationStage(InputHostPublicationStage::TargetDisabled);
-        retainedInactiveHostFrame = inputCaptureInactiveHostFrameOwner(
+        retainedInactiveHostFrame = &inputCaptureInactiveHostFrameOwner(
             hostActive, lifecycle, inputHostPersona(), g_realStickTest.targetStick);
-        hostFrameView = retainedInactiveHostFrame.get();
+        hostFrameView = retainedInactiveHostFrame->get();
     }
     const json& hostFrame = *hostFrameView;
     inputCaptureCommonFrameEvidence(hostFrame,publishedSemanticNeutral);
@@ -61939,6 +62492,7 @@ static void inputCaptureOnGamepad(bool live, const XINPUT_GAMEPAD& pad, DWORD pr
 // Capture the existing telemetry schema without building its JSON tree.
 // Every dynamic read stays in its original relative evaluation position.
 ymcc::gyro_telemetry::Record telemetryRecord;
+if(t_commonFrameSource)telemetryRecord.sourcePower=t_commonFrameSource->sharedPower;
 telemetryRecord.sequence = static_cast<unsigned long long>(now);
 telemetryRecord.timestampUtc = telemetryTimestampUtc;
 telemetryRecord.sensorPresent = inputCaptureGyroPresentSnapshot();
@@ -61952,7 +62506,7 @@ telemetryRecord.processedAcceleration = {linearAccelX, linearAccelY, linearAccel
 telemetryRecord.orientation = {orientationW, orientationX, orientationY, orientationZ};
 telemetryRecord.gamepadMotionPlane = buildGamepadMotionPlane();
 if (retainedInactiveHostFrame) {
-    telemetryRecord.immutableHostFrame = retainedInactiveHostFrame;
+    telemetryRecord.immutableHostFrame = *retainedInactiveHostFrame;
     telemetryRecord.retainImmutableHostFields(g_realStickTest.targetStick == "left");
 } else telemetryRecord.output = hostFrame.value(g_realStickTest.targetStick == "left" ? "leftStick" : "rightStick", telemetryZeroAxes());
 telemetryRecord.targetStick = g_realStickTest.targetStick;
@@ -61966,8 +62520,7 @@ if (!retainedInactiveHostFrame) telemetryRecord.layoutContribution = hostFrame.v
 if (!retainedInactiveHostFrame) telemetryRecord.motionManager = ymcc::gyro_telemetry::valueOrEmptyObject(hostFrame, "motionManager");
 if (!retainedInactiveHostFrame) telemetryRecord.layoutManager = ymcc::gyro_telemetry::valueOrEmptyObject(hostFrame, "layoutManager");
 if (!retainedInactiveHostFrame) telemetryRecord.latency = ymcc::gyro_telemetry::valueOrEmptyObject(hostFrame, "latency");
-if (retainedInactiveHostFrame) telemetryRecord.immutableHostFrame = std::move(retainedInactiveHostFrame);
-else telemetryRecord.hostFrame = std::move(ownedHostFrame);
+if (!retainedInactiveHostFrame) telemetryRecord.hostFrame = std::move(ownedHostFrame);
 
 return telemetryRecord;
 }());
@@ -63051,7 +63604,8 @@ struct Win5GuideRead {
 // invalidate a pair; a sampled bit edge is not proof of an embedded button.
 static void win5MenuDiagnosticObserve(bool enabled, std::array<Win5GuideRead, 4>& reads,
         ULONGLONG started, ULONGLONG power, unsigned topology, unsigned identityEpoch,
-        ULONGLONG intent, DWORD admitted, const std::string& source, bool publishUi) noexcept {
+        ULONGLONG intent, DWORD admitted, const std::string& source, bool publishUi,
+        ULONGLONG canonicalReadAttemptSequence) noexcept {
     using Probe = Win5GuideProbe;
     static constexpr const char* names[]{"not-polled", "canonical-failed", "ordinal-unavailable", "ordinal-failed", "up", "down"};
     static std::array<Win5GuideRead, 4> previous{};
@@ -63155,7 +63709,7 @@ static void win5MenuDiagnosticObserve(bool enabled, std::array<Win5GuideRead, 4>
             }
         }
         json observation={{"schema", 1}, {"sequence", ++sequence},
-            {"readStartedTick", started}, {"observedTick", now}, {"readWindowMs", now - started},
+            {"canonicalReadAttemptSequence", canonicalReadAttemptSequence}, {"readStartedTick", started}, {"observedTick", now}, {"readWindowMs", now - started},
             {"readPower", power}, {"readTopology", topology}, {"readIdentity", identityEpoch},
             {"readEpochsStable", stable}, {"virtualIntentRevision", intent}, {"configuredPersona", inputHostConfiguredPersona()},
             {"xinputSelectedSlot", selected < 4 ? json(selected) : json(nullptr)},
@@ -63193,7 +63747,7 @@ static std::uint64_t desktopMouseXboxSampleBinding(DWORD slot,unsigned identity,
 }
 
 struct NativeDesktopMouseCandidate {
-    static constexpr unsigned kWakeReturn=1,kWakeStart=2;
+    static constexpr unsigned kWakeReturn=1,kWakeStart=2,kWakeInitialStart=4;
     NativeDesktopMouseCandidate(std::wstring_view path,uint64_t p,uint64_t e,uint64_t t,unsigned i,unsigned g,bool single,DWORD index,uint64_t sampledAt):
         route(path),power(p),episode(e),ticket(t),identity(i),topology(g),singlePad(single),slot(index),sampleTick(sampledAt){}
     std::wstring route;
@@ -63330,7 +63884,9 @@ static void nativeDesktopMouseObserveXinput(const InputHostFallbackXinputRead& s
             if(sample.discoveryPass && !request && candidate->wakeOnFreshRead.load(std::memory_order_acquire)){
                 const auto wakes=candidate->wakeOnFreshRead.exchange(0,std::memory_order_acq_rel);
                 if(wakes&NativeDesktopMouseCandidate::kWakeReturn)nativeDesktopMouseOfferReturnReconnect();
-                if(wakes&NativeDesktopMouseCandidate::kWakeStart)nativeDesktopMouseInputChanged();
+                if((wakes&NativeDesktopMouseCandidate::kWakeStart) ||
+                   ((wakes&NativeDesktopMouseCandidate::kWakeInitialStart) &&
+                    !g_nativeDesktopMouseRequest.load(std::memory_order_acquire)))nativeDesktopMouseInputChanged();
             }
         }
     }
@@ -63492,7 +64048,7 @@ static void desktopMouseOfferInput(DWORD admittedMask,bool msi,const XINPUT_GAME
     desktopMousePhysicalFrame({}, {},false,tick,session);
 }
 
-static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = nullptr) {
+static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = nullptr,bool statusAccessoryTick=false) {
     const auto shortcutMsiRevocation=g_oemVirtualMsiRevocation.load(std::memory_order_acquire);
     // R3b″：物理快照计数（来源由调用点 RAII 标注；逐槽 API 计数见下）。
     GpReadScope gpReadCost;
@@ -64173,8 +64729,13 @@ static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = n
     if (publishUi && (win5GuideDemand || g_win5MenuSample.source.valid()))
         win5MenuPublishSample(win5GuideDemand, win5GuideReads, diagnosticReadPower,
             diagnosticReadTopology, diagnosticReadIdentity, win5GuideIntent, admittedMask);
+    // Serialized by g_gamepadReadMx. Share this attempt ID, not the sparse Guide offer
+    // sequence or a timestamp. A Guide offer alone does not imply cache publication.
+    static ULONGLONG nextDiagnosticReadSequence=0;
+    const auto diagnosticReadSequence=++nextDiagnosticReadSequence;
     win5MenuDiagnosticObserve(win5GuideDiagnostic, win5GuideReads, probeNow, diagnosticReadPower,
-        diagnosticReadTopology, diagnosticReadIdentity, win5GuideIntent, admittedMask, inputSource, publishUi);
+        diagnosticReadTopology, diagnosticReadIdentity, win5GuideIntent, admittedMask, inputSource, publishUi,
+        diagnosticReadSequence);
     // 批111（2026-09-24 实机 RCA，155009 包）：唤醒边沿必须以**准入**为准，不能用 raw 掩码。
     // 实测：每次切换都是「raw 0→1 先到、准入 0→1 后到」——掉线即释放 sourceMask（
     // gamepad-physical-source-released），重确认 ~330 ms 后才恢复（reconfirmed）⇒ 用 raw 判
@@ -64398,10 +64959,10 @@ static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = n
     OemVirtualControllerSample shortcutControllerSample;
     {
         std::lock_guard<std::mutex> lock(g_inputCaptureGamepadSnapshotMx);
-        static unsigned long long diagnosticReadSequence=0;
         // A disconnected frame always ends continuity; it only needs the prior counter.
+        const auto previousReadBinding = inputCapturePublishedReadBinding(&g_inputCaptureGamepadSnapshot);
         const auto previousHealthSource = live
-            ? inputHostRecoveryHealthSource(&g_inputCaptureGamepadSnapshot, true)
+            ? inputHostRecoveryHealthSource(&g_inputCaptureGamepadSnapshot, true, &previousReadBinding)
             : ymcc::input::recoveryHealth::Source{.continuity=g_inputCaptureGamepadSnapshot.readContinuityGeneration};
         g_inputCaptureGamepadSnapshot = {live, pad, g_xinputPrimarySlot, admittedMask, inputSource};
         g_inputCaptureGamepadSnapshot.specialXbox = g_xinputSpecialButton;
@@ -64413,7 +64974,7 @@ static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = n
         g_inputCaptureGamepadSnapshot.commonHidCombinedTriggerRaw=usedCommonHid?commonHidRead.combinedTriggerRaw:0;
         g_inputCaptureGamepadSnapshot.commonHidIsolationSharedRead=usedCommonHid&&commonHidRead.isolationSharedRead;
         g_inputCaptureGamepadSnapshot.commonHidNativeStickMask=usedCommonHid?commonHidRead.nativeStickMask:0;
-        g_inputCaptureGamepadSnapshot.readAttemptSequence=++diagnosticReadSequence;
+        g_inputCaptureGamepadSnapshot.readAttemptSequence=diagnosticReadSequence;
         g_inputCaptureGamepadSnapshot.readStartedTick=usedPhysicalReader?physicalReaderSample.tick:probeNow;
         const auto canonicalReadCompleted=GetTickCount64();
         g_inputCaptureGamepadSnapshot.readCompletedTick=usedPhysicalReader?physicalReaderSample.tick:canonicalReadCompleted;
@@ -64439,6 +65000,7 @@ static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = n
         nativeDesktopMouseObserveXinput(g_inputHostFallbackXinputRead,admittedMask);
         if(inputSource=="msi-dinput")msiDinputApplyCanonicalReadProof(g_inputCaptureGamepadSnapshot,msiCanonicalReadProof);
         const auto readBinding = inputCaptureBindStandardInput(&g_inputCaptureGamepadSnapshot);
+        g_inputCaptureGamepadSnapshot.readBindingOrdinal=inputCaptureReadBindingOrdinal(readBinding);
         inputCaptureStampFeedbackSourceLocked(g_inputCaptureGamepadSnapshot, readBinding);
         g_inputCaptureGamepadSnapshot.readContinuityGeneration = live
             ? ymcc::input::recoveryHealth::nextContinuity(previousHealthSource,
@@ -64584,6 +65146,8 @@ static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = n
     }
     // Event-only protection edges. The ordinary countdown never writes per-frame logs.
     static json publishedStartProtectionEdge;
+    // Sample accessory motion on the existing 50 ms gamepad heartbeat only.
+    if(statusAccessoryTick&&g_gamepadStatusOverlay.enabled())gamepadStatusRefreshAccessories(g_hwnd,inputReceiptScope);
     const auto& protection = virtualOutput.at("startProtection");
     const bool protectionLocked = protection.at("locked").get<bool>();
     const auto& protectionRequest = protection.at("requestId");
@@ -66155,7 +66719,8 @@ static bool nativeQamFollowupSubmit(const ymcc::qamfollowup::Ticket& t,const cha
 }
 static void nativeScreenQuickAccessCapture(ymcc::screenpads::ScreenQuickAccessPress& press,
     const ymcc::screenpads::QuickAccessActivation& activation) noexcept {
-    if(captureSharedPowerLifecycle(press.power))press.origin=nativeSteamQamOrigin(&activation);
+    if(captureSharedPowerLifecycle(press.power)&&press.action==ymcc::screenpads::StandaloneAction::SteamQuickAccess)
+        press.origin=nativeSteamQamOrigin(&activation);
 }
 static void nativeQamContext() {
     using namespace ymcc::screenpads;
@@ -66232,20 +66797,21 @@ static bool nativeScreenStandaloneSubmit(ymcc::screenpads::StandaloneAction acti
     const ymcc::screenpads::ScreenQuickAccessPress* press) {
     const auto coldDeadline=nativeSteamMenuColdDeadline(GetTickCount64());
     using namespace ymcc::screenpads;
-    ymcc::sleeppower::SharedPowerV1 powerScope;
     const bool quick=action==StandaloneAction::SteamQuickAccess;
-    if(quick && (!press||press->generation!=generation))return false;
-    if(quick)powerScope=press->power;
-    const bool powerCaptured=quick?press->origin.edgeTime!=0:captureSharedPowerLifecycle(powerScope);
+    if(!press||press->generation!=generation||press->action!=action)return false;
+    const auto powerScope=press->power;
+    if(!sharedPowerLifecycleCurrent(powerScope)||(quick&&!press->origin.edgeTime)){
+        standaloneFinish(generation,StandaloneStatus::PowerBlocked);return true;
+    }
     const auto powerGeneration=powerScope.generation;
     static std::atomic<unsigned long long> sequence{0};const auto requestId=++sequence;
     // Never sample a replacement foreground or power scope at release.
     const auto origin=quick?press->origin:NativeSteamQamOrigin{};
-    const bool originCurrentAtRelease=!quick||(powerCaptured&&origin.current());
+    const bool originCurrentAtRelease=!quick||origin.current();
     if(quick && originCurrentAtRelease && sharedPowerLifecycleCurrent(powerScope))
         ymcc::qamfollowup::begin(g_hwnd,false,powerGeneration,&powerScope,origin);
     const auto qamTicket=ymcc::qamfollowup::snapshot(); // Bind this original UP, never a later gesture.
-    const bool queued=gamepadSerialSubmit([action,generation,powerGeneration,powerScope,powerCaptured,requestId,qamTicket,coldDeadline,origin,originCurrentAtRelease] {
+    const bool queued=gamepadSerialSubmit([action,generation,powerGeneration,powerScope,requestId,qamTicket,coldDeadline,origin,originCurrentAtRelease] {
         bool sourceSettled=false;
         try {
             using namespace ymcc::screenpads;
@@ -66271,7 +66837,7 @@ static bool nativeScreenStandaloneSubmit(ymcc::screenpads::StandaloneAction acti
             };
             const auto allowed=[&] {return standaloneCurrent(generation) && !g_exitRequested.load() &&
                 !g_shortcutRecordingActive.load() && g_inputReady.load() &&
-                powerCaptured && sharedPowerLifecycleCurrent(powerScope) && sgVirtualWriterAllowedNow();};
+                sharedPowerLifecycleCurrent(powerScope) && sgVirtualWriterAllowedNow();};
             if(!allowed()) {signal["reason"]="input-power-or-lifecycle-gate";finish(StandaloneStatus::PowerBlocked);return;}
             if(action==StandaloneAction::MicrophoneMute) {
                 signal["signal"]="windows-core-audio";
@@ -66513,6 +67079,7 @@ struct PendingShortcutSummon {
     long long rules;
     bool maximize;
     WindowKeyIntent keyFeedback;
+    bool screenButton=false;
 };
 static std::optional<PendingShortcutSummon> g_pendingShortcutSummon;
 static bool shortcutSummonRenderBusy() {
@@ -66522,20 +67089,22 @@ static bool shortcutSummonPendingCurrent(const PendingShortcutSummon& pending, U
     return now-pending.requestedAt<=ymcc::kSummonIntentLifetimeMs&&pending.presentation==g_summonGeneration&&
         pending.rules==g_nativeKeyboardShortcutRevision&&
         !g_exitRequested.load()&&!g_shortcutRecordingActive.load()&&!radialHasInputOwner()&&!customSteamLibraryInputSuppressed()&&
+        (!pending.screenButton||ymcc::screenpads::summonPowerCurrent(pending.power))&&
         ymcc::presentationpower::current(&readSharedSystemPower,pending.power)&&GetAncestor(GetForegroundWindow(),GA_ROOT)==pending.target.hwnd;
 }
 static bool shortcutSummonWaitForRender(const FocusTargetSnapshot& target,bool maximize,const WindowKeyIntent& keyFeedback,
-                                        const ymcc::sleeppower::SharedPowerV1& power) {
+                                        const ymcc::sleeppower::SharedPowerV1& power,bool screenButton=false) {
     const auto now=GetTickCount64();
     if(g_pendingShortcutSummon&&shortcutSummonPendingCurrent(*g_pendingShortcutSummon,now)&&
-            g_pendingShortcutSummon->target.hwnd==target.hwnd){
+            g_pendingShortcutSummon->target.hwnd==target.hwnd&&g_pendingShortcutSummon->screenButton==screenButton){
         g_pendingShortcutSummon->maximize|=maximize;
         return true;
     }
     if(!target.valid||!target.hwnd||GetAncestor(GetForegroundWindow(),GA_ROOT)!=target.hwnd||
+        (screenButton&&!ymcc::screenpads::summonPowerCurrent(power))||
         !ymcc::presentationpower::current(&readSharedSystemPower,power))return false;
     g_pendingShortcutSummon=PendingShortcutSummon{target,power,now,g_summonGeneration,g_nativeKeyboardShortcutRevision,maximize,
-        keyFeedback.current() ? keyFeedback : WindowKeyIntent{}};
+        keyFeedback.current() ? keyFeedback : WindowKeyIntent{},screenButton};
     appendNativeLifecycleLog("gamepad-summon-hold",{{"status","queued-render-not-ready"}});
     return true;
 }
@@ -66545,8 +67114,10 @@ static void shortcutSummonClearRenderWait(){g_pendingShortcutSummon.reset();}
 static bool nativeYmccShortcutSummon(const FocusTargetSnapshot& captured, bool maximizeWindow = false,
         const ymcc::ShortcutWindowVisibility* sampled = nullptr, const WindowKeyIntent& keyFeedback = {},
         const std::function<bool()>* presentationCurrent = nullptr,
-        const ymcc::sleeppower::SharedPowerV1* originalPower = nullptr) {
-    const auto admitted = [&] { return !presentationCurrent || (*presentationCurrent)(); };
+        const ymcc::sleeppower::SharedPowerV1* originalPower = nullptr, bool screenButton = false) {
+    const auto admitted = [&] { return (!presentationCurrent || (*presentationCurrent)())&&
+        (!screenButton||(originalPower&&ymcc::screenpads::summonPowerCurrent(*originalPower))); };
+    const bool guarded=presentationCurrent||screenButton;
     if (!admitted() || !g_hwnd || !IsWindow(g_hwnd)) return false;
     ymcc::sleeppower::SharedPowerV1 recognitionPower;
     if (originalPower) recognitionPower = *originalPower;
@@ -66564,7 +67135,7 @@ static bool nativeYmccShortcutSummon(const FocusTargetSnapshot& captured, bool m
         if(!hides){
             // Revoke the old Y-menu handoff before any render wait or focus preparation.
             g_quickGamePresentation.fetch_add(1,std::memory_order_acq_rel);
-            if(shortcutSummonRenderBusy())return shortcutSummonWaitForRender(captured,maximizeWindow,keyFeedback,recognitionPower);
+            if(shortcutSummonRenderBusy())return shortcutSummonWaitForRender(captured,maximizeWindow,keyFeedback,recognitionPower,screenButton);
         }
     }
     if (!admitted() || (presentationCurrent && (hides || overlayActive))) return false;
@@ -66581,6 +67152,7 @@ static bool nativeYmccShortcutSummon(const FocusTargetSnapshot& captured, bool m
     }
     focusShortcutInputEvidence("before-decision",generation,captured.valid);
     if (hides) {
+        if (guarded && !current()) return false;
         g_pendingSummonTarget = {};
         focusBeginReturnToPreviousWindow(GetTickCount64(), true);
         appendNativeLifecycleLog("gamepad-summon-hidden", {{"generation", generation}});
@@ -66597,10 +67169,10 @@ static bool nativeYmccShortcutSummon(const FocusTargetSnapshot& captured, bool m
     // recognizer also seeds this slot, but custom chords/OEM keys need the same
     // handoff to focusPrepareSummonSession before UI input ownership begins.
     focusPrepareIsolationBeforeShow();
-    if (presentationCurrent && !current()) return false;
+    if (guarded && !current()) return false;
     g_pendingSummonTarget = target;
     bool rogFse=false;
-    const auto overlayAttempt=gameOverlayTryBegin(target,maximizeWindow,rogFse,presentationCurrent ? &current : nullptr);
+    const auto overlayAttempt=gameOverlayTryBegin(target,maximizeWindow,rogFse,guarded ? &current : nullptr);
     if(overlayAttempt!=GameOverlayAttempt::Ordinary){
         if(overlayAttempt==GameOverlayAttempt::Begun){
             if (!current()) return true;
@@ -66611,7 +67183,7 @@ static bool nativeYmccShortcutSummon(const FocusTargetSnapshot& captured, bool m
         }else focusEndIsolationOnUi();
         return overlayAttempt==GameOverlayAttempt::Begun;
     }
-    if (presentationCurrent && !current()) {
+    if (guarded && !current()) {
         if (generation == g_summonGeneration) g_pendingSummonTarget = {};
         return false;
     }
@@ -66629,8 +67201,8 @@ static bool nativeYmccShortcutSummon(const FocusTargetSnapshot& captured, bool m
     const auto priorFeedback=g_keyFeedbackPresentationRevision.load(std::memory_order_relaxed);
     bool committed = false;
     bringToFront(g_hwnd, maximizeWindow, outsideSteamFse,
-        presentationCurrent ? &current : nullptr, presentationCurrent ? &committed : nullptr);
-    if (presentationCurrent && (!committed || !current())) {
+        guarded ? &current : nullptr, guarded ? &committed : nullptr);
+    if (guarded && (!committed || !current())) {
         if (!committed && generation == g_summonGeneration) g_pendingSummonTarget = {};
         return committed;
     }
@@ -66644,7 +67216,7 @@ static bool nativeYmccShortcutSummon(const FocusTargetSnapshot& captured, bool m
             keyFeedbackPresentation(true,recallPower);
     }
     focusShortcutInputEvidence("show-returned",generation,target.valid);
-    if (presentationCurrent && !current()) return committed;
+    if (guarded && !current()) return committed;
     const bool lightNoGame = !g_focusIsolationGameOpen.load(std::memory_order_acquire) &&
         focusLightIsolationCurrent() &&
         (selectedLightNoGame || g_focusSession.lightNoGame);
@@ -66678,7 +67250,7 @@ static bool replayShortcutSummonAfterRender(const std::function<bool()>* present
             ymcc::presentationpower::current(&readSharedSystemPower,pending->power);
     };
     const bool accepted=current&&nativeYmccShortcutSummon(pending->target,pending->maximize,nullptr,
-        windowKeyIntentAfterRender(pending->keyFeedback),presentationCurrent ? &admitted : nullptr,&pending->power);
+        windowKeyIntentAfterRender(pending->keyFeedback),presentationCurrent ? &admitted : nullptr,&pending->power,pending->screenButton);
     if(current&&!accepted&&(!presentationCurrent || admitted()))
         nativeShortcutFeedback("window.summon", "failed", "YMCC", "YMCC 当前无法呼出，请重试。");
     appendNativeLifecycleLog("gamepad-summon-hold",{{"status",accepted?"render-ready-accepted":current?"render-ready-refused":"render-request-retired"},
@@ -68486,7 +69058,7 @@ static void gamepadEvalImpl(UINT_PTR fallbackConnectionTimer) {
     // Keep the read and the following edge/hold semantics on one coherent
     // snapshot.  The 125 Hz BUS uses the unlocked read helper below this UI
     // lane and cannot interleave a partial physical tuple here.
-    gamepadReadStateUnlocked(true);
+    gamepadReadStateUnlocked(true,nullptr,report==0&&fallbackConnectionTimer!=0);
     commonControllerHidUiHandoff();
     const ExternalPriorityGamepadUiScope externalUi;
     const auto suspendDefaultSummon = [] {
@@ -69724,17 +70296,98 @@ static bool archiveOutputReadableAndNonEmpty(const std::wstring& path,
     const bool regular=fspath::is_regular_file(path, ec);
     if (ec) {record("file-status-error");return false;}
     if (!regular) {record("not-regular-file");return false;}
-    const auto size = fspath::file_size(path, ec);
+    const auto pathSize = fspath::file_size(path, ec);
     if (ec) {record("file-size-error");return false;}
-    if (size == 0) {record("empty-file",true,0);return false;}
+    if (pathSize == 0) {record("empty-file",true,0);return false;}
     const HANDLE input=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
         nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
     const bool opened=input!=INVALID_HANDLE_VALUE;
     const DWORD openError=opened?ERROR_SUCCESS:GetLastError();
-    if(opened)CloseHandle(input);
-    record(opened?"stream-opened-nonempty":"stream-open-failed",true,size);
-    if(check)check->openError=openError;
-    return opened;
+    if(!opened){
+        record("stream-open-failed",true,pathSize);
+        if(check)check->openError=openError;
+        return false;
+    }
+    // Bound the ZIP reads by the size of the handle actually opened.
+    LARGE_INTEGER openSize{};
+    if(!GetFileSizeEx(input,&openSize)){
+        ec=std::error_code(static_cast<int>(GetLastError()),std::system_category());
+        CloseHandle(input);
+        record("file-size-error");return false;
+    }
+    const auto size=static_cast<std::uintmax_t>(openSize.QuadPart);
+    if(!size){CloseHandle(input);record("empty-file",true,0);return false;}
+    unsigned char signature[4]{};
+    DWORD read=0;
+    const bool readSignature=ReadFile(input,signature,sizeof(signature),&read,nullptr)!=FALSE;
+    const bool zipStart=readSignature&&read==sizeof(signature)&&signature[0]==0x50&&signature[1]==0x4b&&
+        ((signature[2]==0x03&&signature[3]==0x04)||(signature[2]==0x05&&signature[3]==0x06));
+    if(!zipStart){
+        CloseHandle(input);
+        record(readSignature?"zip-header-mismatch":"zip-header-read-failed",true,size);
+        return false;
+    }
+    // Read only the ZIP end record, maximum comment and one tar output block
+    // of zero padding. This is a structural check, not member/CRC validation.
+    constexpr DWORD endBytes=22, maxComment=65535, maxPadding=10239;
+    const auto tailSize=static_cast<DWORD>((std::min)(size,std::uintmax_t{endBytes+maxComment+maxPadding}));
+    std::array<unsigned char,endBytes+maxComment+maxPadding> tail;
+    LARGE_INTEGER offset{};offset.QuadPart=static_cast<LONGLONG>(size-tailSize);
+    const bool tailRead=SetFilePointerEx(input,offset,nullptr,FILE_BEGIN)&&ReadFile(input,tail.data(),tailSize,&read,nullptr)&&read==tailSize;
+    bool zipEnd=false,directoryReadFailed=false;
+    if(tailRead&&tailSize>=endBytes){
+        const auto le16=[](const unsigned char* p){return DWORD(p[0])|(DWORD(p[1])<<8);};
+        const auto le32=[&](const unsigned char* p){return le16(p)|(le16(p+2)<<16);};
+        const auto le64=[&](const unsigned char* p){return std::uint64_t{le32(p)}|(std::uint64_t{le32(p+4)}<<32);};
+        const auto tailAt=size-tailSize;
+        const auto readAt=[&](std::uintmax_t at,unsigned char* dest,DWORD bytes){
+            if(at>size||bytes>size-at)return false;
+            if(at>=tailAt){
+                for(DWORD j=0;j<bytes;++j)dest[j]=tail[at-tailAt+j];
+                return true;
+            }
+            LARGE_INTEGER pos{};pos.QuadPart=static_cast<LONGLONG>(at);
+            if(SetFilePointerEx(input,pos,nullptr,FILE_BEGIN)&&ReadFile(input,dest,bytes,&read,nullptr)&&read==bytes)return true;
+            directoryReadFailed=true;
+            return false;
+        };
+        DWORD nonzeroEnd=tailSize;
+        while(nonzeroEnd&&tail[nonzeroEnd-1]==0)--nonzeroEnd;
+        for(DWORD i=tailSize-endBytes+1;i--!=0;){
+            if(tail[i]!=0x50||tail[i+1]!=0x4b||tail[i+2]!=0x05||tail[i+3]!=0x06)continue;
+            const auto* endRecord=tail.data()+i;
+            const DWORD end=i+endBytes+le16(endRecord+20);
+            if(end>tailSize||end<nonzeroEnd||tailSize-end>maxPadding)continue;
+            const auto diskEntries=le16(endRecord+8);
+            std::uintmax_t entries=le16(endRecord+10), directoryBytes=le32(endRecord+12), directoryAt=le32(endRecord+16);
+            if(le16(endRecord+4)||le16(endRecord+6))continue;
+            auto directoryEnd=tailAt+i;
+            const bool zip64=diskEntries==0xffff||entries==0xffff||directoryBytes==0xffffffff||directoryAt==0xffffffff;
+            if(zip64||directoryAt>directoryEnd||directoryBytes!=directoryEnd-directoryAt){
+                constexpr DWORD locatorBytes=20, recordBytes=56;
+                unsigned char locator[locatorBytes], record[recordBytes];
+                if(directoryEnd<locatorBytes+recordBytes)continue;
+                const auto locatorAt=directoryEnd-locatorBytes;
+                if(!readAt(locatorAt,locator,locatorBytes)||le32(locator)!=0x07064b50||le32(locator+4)||le32(locator+16)!=1)continue;
+                const auto recordAt=le64(locator+8);
+                if(recordAt>locatorAt-recordBytes||!readAt(recordAt,record,recordBytes)||le32(record)!=0x06064b50||
+                    le64(record+4)!=locatorAt-recordAt-12||le32(record+16)||le32(record+20))continue;
+                const auto entries64=le64(record+32), bytes64=le64(record+40), at64=le64(record+48);
+                if(le64(record+24)!=entries64||(diskEntries!=0xffff&&diskEntries!=entries64)||
+                    (entries!=0xffff&&entries!=entries64)||(directoryBytes!=0xffffffff&&directoryBytes!=bytes64)||
+                    (directoryAt!=0xffffffff&&directoryAt!=at64))continue;
+                entries=entries64;directoryBytes=bytes64;directoryAt=at64;directoryEnd=recordAt;
+            }else if(diskEntries!=entries)continue;
+            if(directoryAt>directoryEnd||directoryBytes!=directoryEnd-directoryAt)continue;
+            if(!entries){if(!directoryEnd&&!directoryBytes&&!directoryAt&&signature[2]==0x05){zipEnd=true;break;}continue;}
+            if(directoryAt<4||entries>directoryBytes/46)continue;
+            unsigned char firstEntry[4]{};
+            if(readAt(directoryAt,firstEntry,sizeof(firstEntry))&&le32(firstEntry)==0x02014b50){zipEnd=true;break;}
+        }
+    }
+    CloseHandle(input);
+    record(zipEnd?"stream-opened-nonempty":tailRead&&!directoryReadFailed?"zip-end-mismatch":"zip-end-read-failed",true,size);
+    return zipEnd;
 }
 
 struct ArchiveWriterSource {
@@ -71239,6 +71892,7 @@ static std::mutex             g_ccdWriteMutex;
 static std::unordered_set<DWORD> g_ccdSeen;
 static std::atomic<bool>      g_ccdRunning{false};
 static std::atomic<bool>      g_ccdStop{false};
+static std::atomic<bool>      g_ccdNeedsFull{false};
 static std::once_flag         g_ccdSelfOnce;
 static DWORD                  g_ccdSelfPid = 0;
 static std::wstring           g_ccdSelfExe;
@@ -71340,7 +71994,7 @@ static ULONGLONG ccdProcessCreated(HANDLE process) {
 
 // Capture the original affinity from the same opened process instance. A failed
 // capture means this process is not writable by this owner.
-static bool ccdRecordOriginal(DWORD pid, HANDLE process, ULONG_PTR targetMask) {
+static bool ccdRecordOriginal(DWORD pid, HANDLE process) {
     const ULONGLONG created = ccdProcessCreated(process);
     if (!created) return false;
     DWORD_PTR original = 0, system = 0;
@@ -71348,16 +72002,19 @@ static bool ccdRecordOriginal(DWORD pid, HANDLE process, ULONG_PTR targetMask) {
     std::lock_guard<std::mutex> lk(g_ccdMutex);
     auto existing = g_ccdOriginal.find(pid);
     if (existing != g_ccdOriginal.end()) {
-        if (existing->second.created == created) return true;
+        if (existing->second.created == created) {
+            if (!existing->second.lastWrittenMask) existing->second.originalMask = (ULONG_PTR)original;
+            return true;
+        }
         g_ccdOriginal.erase(existing);
     }
-    g_ccdOriginal[pid] = { pid, created, (ULONG_PTR)original, targetMask };
+    g_ccdOriginal[pid] = { pid, created, (ULONG_PTR)original, 0 };
     return true;
 }
 
 static bool ccdApplyToPid(DWORD pid, ULONG_PTR mask, unsigned long long generation,
-                          CcdSweepResult& result) {
-    if (!ccdGenerationCurrent(generation)) {
+                          CcdSweepResult& result, const std::function<bool()>& current) {
+    if (!ccdGenerationCurrent(generation) || !current()) {
         result.staleAborted++;
         return false;
     }
@@ -71374,12 +72031,17 @@ static bool ccdApplyToPid(DWORD pid, ULONG_PTR mask, unsigned long long generati
             CloseHandle(h);
             return false;
         }
-        if (!ccdRecordOriginal(pid, h, mask)) {
+        if (!ccdGenerationCurrent(generation) || !current()) {
+            result.staleAborted++;
+            CloseHandle(h);
+            return false;
+        }
+        if (!ccdRecordOriginal(pid, h)) {
             result.captureFailed++;
             CloseHandle(h);
             return false;
         }
-        if (!ccdGenerationCurrent(generation)) {
+        if (!ccdGenerationCurrent(generation) || !current()) {
             result.staleAborted++;
             CloseHandle(h);
             return false;
@@ -71400,15 +72062,17 @@ static bool ccdApplyToPid(DWORD pid, ULONG_PTR mask, unsigned long long generati
     }
 }
 
-static CcdSweepResult ccdApplyMode(int mode, unsigned long long generation, ULONG_PTR mask) {
+static CcdSweepResult ccdApplyMode(int mode, unsigned long long generation, ULONG_PTR mask,
+                                     const std::function<bool()>& current) {
     CcdSweepResult result;
-    if (!ccdGenerationCurrent(generation)) {
+    if (!ccdGenerationCurrent(generation) || !current()) {
         result.staleAborted++;
         return result;
     }
     ccdEnsureSelfIdentity();
     const auto topology = ymcc::processInventory::read(ymcc::processInventory::resolveQuery(),
             ymcc::processInventory::currentTime, 0);
+    if (!current()) { ++result.staleAborted; return result; }
     if (topology->status != ymcc::processInventory::Status::Complete) return result;
     std::vector<DWORD> pids;
     for (const auto& pe : topology->rows) {
@@ -71416,13 +72080,14 @@ static CcdSweepResult ccdApplyMode(int mode, unsigned long long generation, ULON
     }
     result.attempted = (int)pids.size();
     for (DWORD pid : pids) {
-        if (!ccdGenerationCurrent(generation)) {
+        if (!ccdGenerationCurrent(generation) || !current()) {
             result.staleAborted++;
             break;
         }
-        ccdApplyToPid(pid, mask, generation, result);
+        ccdApplyToPid(pid, mask, generation, result, current);
     }
-    {
+    if (!current()) ++result.staleAborted;
+    if (result.staleAborted == 0) {
         std::lock_guard<std::mutex> lk(g_ccdMutex);
         g_ccdSeen.clear();
         for (DWORD pid : pids) g_ccdSeen.insert(pid);
@@ -71441,15 +72106,17 @@ static CcdSweepResult ccdApplyMode(int mode, unsigned long long generation, ULON
     return result;
 }
 
-static CcdSweepResult ccdApplyNew(int mode, unsigned long long generation, ULONG_PTR mask) {
+static CcdSweepResult ccdApplyNew(unsigned long long generation, ULONG_PTR mask,
+                                     const std::function<bool()>& current) {
     CcdSweepResult result;
-    if (!ccdGenerationCurrent(generation)) {
+    if (!ccdGenerationCurrent(generation) || !current()) {
         result.staleAborted++;
         return result;
     }
     ccdEnsureSelfIdentity();
     const auto topology = ymcc::processInventory::read(ymcc::processInventory::resolveQuery(),
             ymcc::processInventory::currentTime, 0);
+    if (!current()) { ++result.staleAborted; return result; }
     if (topology->status != ymcc::processInventory::Status::Complete) return result;
         for (const auto& pe : topology->rows) {
             DWORD pid = pe.pid;
@@ -71459,19 +72126,19 @@ static CcdSweepResult ccdApplyNew(int mode, unsigned long long generation, ULONG
                 if (g_ccdSeen.count(pid)) continue;
                 g_ccdSeen.insert(pid);
             }
-            if (!ccdGenerationCurrent(generation)) {
+            if (!ccdGenerationCurrent(generation) || !current()) {
                 result.staleAborted++;
                 break;
             }
             result.attempted++;
-            ccdApplyToPid(pid, mask, generation, result);
+            ccdApplyToPid(pid, mask, generation, result, current);
         }
     return result;
 }
 
 static bool ccdRestoreAllowed(const CcdRestoreRecord& record, ULONGLONG currentCreated,
                               ULONG_PTR currentMask) {
-    return record.created != 0 && record.originalMask != 0 &&
+    return record.created != 0 && record.originalMask != 0 && record.lastWrittenMask != 0 &&
         currentCreated == record.created && currentMask == record.lastWrittenMask;
 }
 
@@ -71512,6 +72179,7 @@ static CcdRestoreResult ccdRestoreOriginals() {
 static DWORD WINAPI ccdWorker(LPVOID) {
     int lastMode = g_ccdMode.load();
     int fullCount = 0;
+    bool retryFull = false;
     while (!g_ccdStop.load()) {
         int mode = g_ccdMode.load();
         bool full = false;
@@ -71524,18 +72192,34 @@ static DWORD WINAPI ccdWorker(LPVOID) {
                 fullCount = 0;
             }
         }
-        if (full || mode != 0) {
+        if (retryFull || full || mode != 0 || g_ccdNeedsFull.load()) {
             std::lock_guard<std::mutex> writeLock(g_ccdWriteMutex);
+            retryFull = retryFull || g_ccdNeedsFull.load();
             int liveMode = g_ccdMode.load();
             unsigned long long generation = 0;
             ULONG_PTR mask = 0;
-            if (ccdTakeSnapshot(liveMode, generation, mask)) {
-                if (full || liveMode != lastMode)
-                    ccdApplyMode(liveMode, generation, mask);
-                else
-                    ccdApplyNew(liveMode, generation, mask);
+            if (!ccdTakeSnapshot(liveMode, generation, mask)) {
+                retryFull = false;
+                lastMode = liveMode;
+            } else {
+                // Only an already committed policy gets fresh authority, and
+                // every individual sweep keeps the scope it started in.
+                ymcc::sleeppower::SharedPowerV1 power;
+                if (!g_ccdStop.load() && captureSharedPowerLifecycle(power)) {
+                    const auto revocation = observeSharedPowerRevocation(power);
+                    const std::function<bool()> current = [&] {
+                        return !g_ccdStop.load() && revocation && !revocation.cancelled() && sharedPowerLifecycleCurrent(power);
+                    };
+                    if (current()) {
+                        const auto sweep = retryFull || full || liveMode != lastMode
+                            ? ccdApplyMode(liveMode, generation, mask, current)
+                            : ccdApplyNew(generation, mask, current);
+                        retryFull = sweep.staleAborted != 0 || !current();
+                        if (!retryFull) lastMode = liveMode;
+                    } else retryFull = true;
+                } else retryFull = true;
             }
-            lastMode = liveMode;
+            g_ccdNeedsFull.store(retryFull);
         }
         Sleep(1200);
     }
@@ -71766,45 +72450,6 @@ static void nativeApplyBrightness(int dir, bool enabled, int step) {
     report({{"ok",planSaved && applied==ERROR_SUCCESS},{"value",(int)next},
         {"mode",dc?"dc":"ac"},{"planValueSaved",planSaved},{"preferenceSaved",preferenceSaved},{"reason",reason}});
 }
-// RTSS 锁帧：读/改写 Profiles\Global 的 Limit=，再通过 RTSS SDK 重载配置。
-static void nativeAdjustRtss(int delta) {
-    if (!g_fpsShortcut) return;
-    std::wstring g = L"C:\\Program Files (x86)\\RivaTuner Statistics Server\\Profiles\\Global";
-    if (!fspath::exists(g)) return;
-    std::string txt = sgReadFile(g);
-    int cur = 0; bool found = false;
-    std::string out;
-    size_t pos = 0;
-    while (pos <= txt.size()) {
-        size_t nl = txt.find('\n', pos);
-        std::string line = txt.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.rfind("Limit=", 0) == 0) {
-            try { cur = std::stoi(line.substr(6)); } catch (...) { cur = 0; }
-            found = true;
-            int next = clampInt(cur + delta, 20, 200);
-            cur = next;
-            out += "Limit=" + std::to_string(next) + "\r\n";
-        } else {
-            out += line;
-            if (!line.empty()) out += "\r\n";
-        }
-        if (nl == std::string::npos) break;
-        pos = nl + 1;
-    }
-    if (!found) {
-        int next = clampInt(60 + delta, 20, 200);
-        cur = next;
-        out += "Limit=" + std::to_string(next) + "\r\n";
-    }
-    sgWriteFileAtomic(g, out); // 原子写，避免 RTSS 在游戏内读 Global 时读到半截
-    const std::wstring dll = L"C:\\Program Files (x86)\\RivaTuner Statistics Server\\RTSSHooks64.dll";
-    // 外部改完文件后：LoadProfile 重新载入磁盘 → UpdateProfiles 套用到运行中的游戏。
-    // 直接按 RTSS SDK 签名调用，不能再经由 rundll32 传参。
-    nativeRtssReloadProfiles(dll);
-    ipc_emit("gamepad.refresh", {});
-}
-
 static bool openTouchKeyboard(const std::function<bool()>& current) {
     return ymcc::touchKeyboard::show(current);
 }
@@ -72310,6 +72955,11 @@ static bool g_desktopMouseOwnsJoyHandoff=false; // provider operation mutex
 static std::atomic<std::uint64_t> g_desktopMouseLastHeldSeen{0};
 static std::atomic<ULONGLONG> g_desktopMouseSummonUntil{0};
 static std::uint64_t g_desktopMouseSummonTicket=0; // UI lane only
+struct DesktopMouseOrdinarySummon {
+    HWND window=nullptr;
+    std::uint64_t ticket=0,suspend=0;
+};
+static DesktopMouseOrdinarySummon g_desktopMouseOrdinarySummon; // UI lane only
 static std::atomic<unsigned> g_desktopMouseGameLaunches{0};
 static std::atomic<ULONGLONG> g_desktopMouseGameProofAfterLaunch{0};
 static std::atomic<std::uint64_t> g_desktopMouseCursorEpoch{1};
@@ -72370,8 +73020,10 @@ static std::shared_ptr<const NativeDesktopMouseCandidate> nativeDesktopMouseCand
     const auto tick=candidate->sampleTick.load(std::memory_order_acquire);
     const auto now=GetTickCount64();
     if(now>=tick && now-tick<=ymcc::kVirtualOutputSourceWindowMaxAgeMs)return candidate;
-    if(now<tick || !waitForFreshRoute || !candidate->singlePad ||
-       _wcsicmp(candidate->route.c_str(),waitForFreshRoute->c_str())!=0)return {};
+    if(now<tick || !wake || !candidate->singlePad)return {};
+    if(waitForFreshRoute){
+        if(_wcsicmp(candidate->route.c_str(),waitForFreshRoute->c_str())!=0)return {};
+    }else if(wake!=NativeDesktopMouseCandidate::kWakeInitialStart)return {};
     candidate->wakeOnFreshRead.fetch_or(wake,std::memory_order_acq_rel);
     // Cover a refresh that completed while the consumer was rejecting the old sample.
     const auto renewed=candidate->sampleTick.load(std::memory_order_acquire);
@@ -72464,14 +73116,18 @@ static std::uint64_t nativeDesktopMouseFseRetryEpoch(const NativeDesktopMouseReq
 static std::shared_ptr<const NativeDesktopMouseCandidate> nativeDesktopMouseStartCandidate(
         const std::shared_ptr<const NativeDesktopMouseRequest>& failed,std::uint64_t power,
         std::uint64_t* fseRetry=nullptr) {
-    if(!failed)return nativeDesktopMouseCandidate(power);
+    // Even before the first request, the publication wake may arrive after
+    // the sample aged out. Re-notify on the next shared discovery, not per frame.
+    if(!failed)return nativeDesktopMouseCandidate(power,nullptr,NativeDesktopMouseCandidate::kWakeInitialStart);
     using Request=NativeDesktopMouseRequest;
     constexpr unsigned coldLoss=Request::kColdTimeout|Request::kColdSourceDisconnected;
     const auto reconnect=failed->reconnect.load(std::memory_order_acquire);
     if(failed->input.load(std::memory_order_acquire)!=-1 ||
        !(reconnect&Request::kLeaseReturned) ||
        !nativeDesktopMouseRequestMatches(*failed))return {};
-    if(!(reconnect&Request::kSourceDisconnected) && (reconnect&coldLoss)!=coldLoss){
+    const bool summonHandoff=(reconnect&(Request::kColdTimeout|Request::kSummonReturnHandoff))==
+        (Request::kColdTimeout|Request::kSummonReturnHandoff) && !failed->visibilityStarted.load(std::memory_order_acquire);
+    if(!(reconnect&Request::kSourceDisconnected) && (reconnect&coldLoss)!=coldLoss && !summonHandoff){
         const auto epoch=nativeDesktopMouseFseRetryEpoch(*failed);
         if(!epoch)return {};
         if(fseRetry)*fseRetry=epoch;
@@ -72851,7 +73507,7 @@ static void desktopMouseGameStartupHint(std::uint64_t rules,bool recognized,
 }
 
 static void desktopMouseOfferAutomaticGame(ymcc::steamsession::WindowProcessCache& cache,DWORD pid,
-    std::shared_ptr<const NativeGameRulesSnapshot> rules,std::uint64_t ruleEpoch) {
+    const std::wstring& name,std::shared_ptr<const NativeGameRulesSnapshot> rules,std::uint64_t ruleEpoch) {
     if(!g_desktopMouseFeeding.load(std::memory_order_acquire)||!desktopMouseWantsStartupWindowFact())return;
     const auto now=GetTickCount64();
     static ULONGLONG nextOffer=0; // Steam window observer thread only
@@ -72862,8 +73518,8 @@ static void desktopMouseOfferAutomaticGame(ymcc::steamsession::WindowProcessCach
     const auto safety=g_desktopMouseSafety.load(std::memory_order_acquire);
     const auto snapshot=g_gameValveObservation.load(std::memory_order_acquire);
     if(!desktopMouseGameClear(snapshot.get(),now,ruleEpoch,power,inventory))return;
-    cache.offerDesktopGameCreate(pid,now,[&](std::uint64_t birth,const std::wstring& image){
-        std::function<void()> work=[pid,birth,image,rules,ruleEpoch,inventory,power,safety]{
+    cache.offerDesktopGameCreate(pid,now,[&](std::uint64_t birth,const std::wstring&){
+        std::function<void()> work=[pid,birth,name,rules,ruleEpoch,inventory,power,safety]{
             struct Done{~Done(){inFlight.store(false,std::memory_order_release);}} done;
             const auto current=[&]{return !g_exitRequested.load(std::memory_order_acquire)&&desktopMouseWantsStartupWindowFact()&&
                 g_desktopMouseFeeding.load(std::memory_order_acquire)&&safety==g_desktopMouseSafety.load(std::memory_order_acquire)&&
@@ -72874,9 +73530,11 @@ static void desktopMouseOfferAutomaticGame(ymcc::steamsession::WindowProcessCach
             auto cancellation=observeSharedPowerRevocation(shared);
             if(!cancellation||cancellation.cancelled())return;
             NativeDetectedGame candidate;
-            if(nativeScanGameOnePid(pid,sgBaseName(image),rules->excludes,rules->whitelist,rules->configured,&candidate)
-                !=NativeOnePidResult::Ok||candidate.processCreated!=birth||candidate.path.empty()||
-                _wcsicmp(candidate.path.c_str(),image.c_str())!=0)return;
+            // CREATE already checked this name against the same immutable rules.
+            // Keep the fresh process identity and ordinary working-set checks.
+            if(nativeScanGameOnePid(pid,name,rules->excludes,rules->whitelist,rules->configured,&candidate,
+                nullptr,NativeOnePidNameRules::OrdinaryCandidateAlreadyChecked)
+                !=NativeOnePidResult::Ok||candidate.processCreated!=birth||candidate.path.empty())return;
             // A qualified hint only retires the negative proof. The existing
             // GameValve still owns positive selection and its shared publication.
             if(!cancellation.cancelled()&&sharedPowerLifecycleCurrent(shared)&&current())
@@ -74483,6 +75141,10 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
                         nativeDesktopMouseSetRequest(std::move(next));
                         if(fseRetry)try{appendNativeLifecycleLog("desktop-mouse-fse-recovery",{
                             {"stage","same-pad-cold-retry-submitted"},{"focus",fseRetry},{"powerGeneration",power.generation}});}catch(...){}
+                        if(old && (old->reconnect.load(std::memory_order_acquire)&NativeDesktopMouseRequest::kSummonReturnHandoff))
+                            try{appendNativeLifecycleLog("desktop-mouse-summon-recovery",{{"stage","same-pad-cold-retry-submitted"},
+                                {"requestStartedTick",old->started},{"powerGeneration",power.generation},
+                                {"suspendSerial",old->suspend}});}catch(...){}
                     }
                 }
             }
@@ -74706,6 +75368,26 @@ static void mousePolicyGameContextChanged(){g_mousePolicy.desktopProviderAvailab
 static void desktopMousePresentationChanged() noexcept {
     if(g_mousePolicyMode.load(std::memory_order_acquire)!=0)
         g_mousePolicy.desktopProviderAvailable();
+}
+static void desktopMouseOrdinarySummonPresented(HWND window,std::uint64_t ticket,std::uint64_t suspend) noexcept {
+    // Called only after the ordinary main window actually presented. A stale
+    // returning ShowWindow must not bind a newer summon to this presentation.
+    if(window && window==g_hwnd && !g_gameOverlaySurface && ticket && ticket==g_desktopMouseSummonTicket &&
+       suspend==g_sharedPowerSuspendSerial.load(std::memory_order_acquire) &&
+       g_desktopMouseBackendSelected.load(std::memory_order_acquire) && nativeDesktopMouseSupported())
+        g_desktopMouseOrdinarySummon={window,ticket,suspend};
+}
+static void desktopMouseOrdinaryPresentationHidden(HWND window,DesktopMouseOrdinarySummon shown) noexcept {
+    if (g_exitRequested.load(std::memory_order_acquire) ||
+        !g_desktopMouseBackendSelected.load(std::memory_order_acquire) || !nativeDesktopMouseSupported())return;
+    // The caller already confirmed hidden or iconic after DefWindowProc. Use
+    // only its pre-dispatch presentation; never clear a reentrant new summon.
+    if(shown.window==window && shown.ticket && shown.ticket==g_desktopMouseSummonTicket &&
+       shown.suspend==g_sharedPowerSuspendSerial.load(std::memory_order_acquire)){
+        g_desktopMouseOrdinarySummon={};
+        g_desktopMouseSummonUntil.store(0,std::memory_order_release);
+    }
+    desktopMousePresentationChanged();
 }
 static void CALLBACK desktopMouseCursorEvent(HWINEVENTHOOK hook,DWORD,HWND,LONG object,LONG child,DWORD,DWORD) {
     if(object==OBJID_CURSOR&&child==CHILDID_SELF&&hook==g_mouseCursorHook&&
@@ -75872,7 +76554,12 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
            (inputHostConfiguredPersona()!="disabled"||(request&&!nativeDesktopMouseRequestMatches(*request))))
             context.exclusiveInput=-1;
         else if((context.exclusiveInput==1&&!request)||(context.exclusiveInput==-1&&request)){
-            if(const auto candidate=nativeDesktopMouseStartCandidate(request,desktopPower.generation)){
+            // A blocked observation may still report a fresh source stamp,
+            // but must not register interest in an expired initial binding.
+            const auto candidate=!request&&(!async||!context.identityKnown||context.ymcc)?
+                nativeDesktopMouseCandidate(desktopPower.generation):
+                nativeDesktopMouseStartCandidate(request,desktopPower.generation);
+            if(candidate){
                 context.exclusiveInput=1;
                 context.exclusiveSource=candidate->ticket;
             }
@@ -77788,6 +78475,7 @@ static bool sgCleanupBeforeExit(bool nonBlocking, bool finalizeSession) {
 
 // ── 唤醒处置：恢复本周期资源；仅自动/代理唤醒进入重睡观察 ──
 static void sgRealWake(const char* src, unsigned long long expectedGeneration, const SgWorkItem* delivery=nullptr) {
+    if(delivery&&delivery->wakeGameReadyOnly)return;
     const auto deliveryCurrent=[&] {
         return !delivery || (delivery->wakeBoundaryMatches(g_sleepPowerDispatch.observedSleepBoundarySequence(),
             g_sharedPowerSuspendSerial.load(std::memory_order_acquire)) &&
@@ -77860,7 +78548,15 @@ static void sgRealWake(const char* src, unsigned long long expectedGeneration, c
         // The final admission can reject this wake if suspend or retry started
         // after the first check. Leave the original task and other consumers alone.
         const bool gameWakeAdmitted = sgBeginWakeGameRecovery(expectedGeneration,delivery);
-        if (!gameWakeAdmitted || !deliveryCurrent()) return;
+        if (!gameWakeAdmitted || !deliveryCurrent()) {
+            const auto entry=sgLatestKernelControlSuspendEntryFileTime();
+            if(!gameWakeAdmitted&&delivery&&!delivery->gameWakeKernelCurrent(entry)){
+                try{sgRecordFact("sleep-game-recovery-wake-superseded",{{"generation",expectedGeneration},
+                    {"stage","batch-admission"},{"wakeQueuedFileTime100ns",delivery->wakeGameQueuedFileTime},
+                    {"laterQualified506FileTime100ns",entry}});}catch(...){}
+            }
+            return;
+        }
         sleepRecoveryAutoArm(expectedGeneration);
         {
             std::lock_guard<std::mutex> opLock(g_sgOpMtx);
@@ -77966,16 +78662,19 @@ static SgSleepMode sgPowerButtonSleepMode() {
     // 1 is sleep/S0-S3 and 2 is hibernate/S4. S4 is detected only to keep it
     // outside SleepTask; its system broadcasts are not trusted as an S3-like
     // entry/wake lifecycle.
-    // The same plan GUID can retain a different action after an in-place edit.
-    ULONG confirmedAc = 0, confirmedDc = 0;
-    if ((!onDc && (!okAc || !readAc(confirmedAc) || confirmedAc != ac)) ||
-        (!onAc && (!okDc || !readDc(confirmedDc) || confirmedDc != dc)))
-        return SgSleepMode::Unknown;
+    if ((!onDc && !okAc) || (!onAc && !okDc)) return SgSleepMode::Unknown;
     // A stored plan index is not evidence of the user's configured action
     // when Windows policy controls it. Never use such a plan to admit a retry.
     if ((!onDc && PowerSettingAccessCheck(ACCESS_AC_POWER_SETTING_INDEX, &GUID_POWERBUTTON_ACTION) != ERROR_SUCCESS) ||
         (!onAc && PowerSettingAccessCheck(ACCESS_DC_POWER_SETTING_INDEX, &GUID_POWERBUTTON_ACTION) != ERROR_SUCCESS))
         return SgSleepMode::ButtonPolicyUnconfirmed;
+    // An in-place edit need not change the active GUID or the coordinator's
+    // power receipt. Compare the original indexes after both applicable policy
+    // checks, so the policy calls cannot hide a newer user-selected action.
+    ULONG confirmedAc = 0, confirmedDc = 0;
+    if ((!onDc && (!readAc(confirmedAc) || confirmedAc != ac)) ||
+        (!onAc && (!readDc(confirmedDc) || confirmedDc != dc)))
+        return SgSleepMode::Unknown;
     // Do not authorize a retry using settings from a plan that was replaced
     // while the action and applicable power source were being read.
     GUID* current = nullptr;
@@ -78003,7 +78702,7 @@ static SgSleepMode sgPowerButtonSleepMode() {
 
 static void sgQueueWork(SgWork work, unsigned long long generation, ULONGLONG suspendOriginalFileTime,
                         const SgWorkItem* originalS4,
-                        const ymcc::sleeppower::Dispatch::Receipt* suspendReceipt) {
+                        const ymcc::sleeppower::Dispatch::Receipt* suspendReceipt,bool gameReadyOnly) {
     SgWorkItem item=originalS4 ? *originalS4 : SgWorkItem{work,generation};
     if (originalS4 && (work!=SgWork::WakeHibernate || item.kind!=work || item.generation!=generation ||
         !item.wakeOriginal107)) return;
@@ -78012,7 +78711,9 @@ static void sgQueueWork(SgWork work, unsigned long long generation, ULONGLONG su
         item.wakeSuspendSerial=g_sharedPowerSuspendSerial.load(std::memory_order_acquire);
     }
     if (work==SgWork::WakeSuspend) {
+        item.wakeGameReadyOnly=gameReadyOnly;
         item.wakeManualPauseFence=g_sgManualPauseSerial.load(std::memory_order_acquire);
+        item.wakeGameQueuedFileTime=sgNowFileTime();
     }
     if (work==SgWork::Suspend) {
         item.pauseOrdinaryWitness=true;
@@ -78035,7 +78736,8 @@ static void sgQueueWork(SgWork work, unsigned long long generation, ULONGLONG su
         generation!=currentPowerGeneration() || g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire)>item.wakeOriginal107)) ||
         !item.wakeBoundaryMatches(g_sleepPowerDispatch.observedSleepBoundarySequence(),
         g_sharedPowerSuspendSerial.load(std::memory_order_acquire))) return;
-    const bool currentGameWake=work==SgWork::WakeSuspend&&generation==currentPowerGeneration();
+    if(work==SgWork::WakeSuspend)item.wakeGameKnownEntry=sgLatestKernelControlSuspendEntryFileTime();
+    const bool currentGameWake=work==SgWork::WakeSuspend&&!item.wakeGameReadyOnly&&generation==currentPowerGeneration();
     if(currentGameWake&&g_sgLastQueuedGameWake.generation==generation&&
         g_sgLastQueuedGameWake.wakeBoundaryMatches(item.wakeSleepSequence,item.wakeSuspendSerial))
         item.wakeManualPauseFence=g_sgLastQueuedGameWake.wakeManualPauseFence;
@@ -78426,7 +79128,7 @@ static void sgWorkLoop() {
                              item.generation);
                     continue;
                 }
-                publishPowerResumeReady(item.generation,boundary);
+                publishPowerResumeReady(item.generation,boundary,PowerResumeReadyReceipt::Origin::Automatic);
             } else if (item.kind == SgWork::WakeHibernate) {
                 const auto current = [&] {
                     return currentPowerGeneration() == item.generation &&
@@ -78449,7 +79151,7 @@ static void sgWorkLoop() {
                 traceLog("sleep game resume source=kernel-s4-107 generation=%llu",
                          item.generation);
                 if (current()) publishPowerResumeReady(item.generation,
-                    {item.wakeSleepSequence,item.wakeSuspendSerial,item.wakeOriginal107});
+                    {item.wakeSleepSequence,item.wakeSuspendSerial,item.wakeOriginal107},PowerResumeReadyReceipt::Origin::KernelS4);
             } else if (item.kind == SgWork::WakeSuspend) {
                 const auto wakeBoundaryCurrent=[&] {
                     return item.wakeBoundaryMatches(g_sleepPowerDispatch.observedSleepBoundarySequence(),
@@ -78462,6 +79164,13 @@ static void sgWorkLoop() {
                         g_sgLastPowerButtonWakeEventFileTime.load(std::memory_order_acquire))))continue;
                 if (currentPowerGeneration() != item.generation &&
                     !sgSleepLeaseOwnedByGeneration(item.generation)) continue;
+                if(item.wakeGameReadyOnly){
+                    // Finish the existing Ready delivery without consuming the game task or lease.
+                    if(!sgSleepRetryActive()&&wakeBoundaryCurrent()&&item.gameWakeKernelCurrent(sgLatestKernelControlSuspendEntryFileTime()))
+                        publishPowerResumeReady(item.generation,{item.wakeSleepSequence,item.wakeSuspendSerial},
+                            PowerResumeReadyReceipt::Origin::Automatic);
+                    continue;
+                }
                 sgApplyLongSleepResumeGrace(item.generation);
                 {
                     std::lock_guard<std::mutex> opLock(g_sgOpMtx);
@@ -78490,7 +79199,8 @@ static void sgWorkLoop() {
                 sgRealWake("resume_suspend", item.generation,&item);
                 if(!wakeBoundaryCurrent())continue;
                 traceLog("sleep game resume source=resume-user generation=%llu", item.generation);
-                publishPowerResumeReady(item.generation,{item.wakeSleepSequence,item.wakeSuspendSerial});
+                publishPowerResumeReady(item.generation,{item.wakeSleepSequence,item.wakeSuspendSerial},
+                    PowerResumeReadyReceipt::Origin::Interactive);
             }
         } catch (...) {
             if (item.generation != 0 && item.kind == SgWork::Suspend) {
@@ -78877,7 +79587,7 @@ static void steamStartupLaunchWindowFact(ymcc::steamsession::WindowProcessCache&
     trace.reached("main-name-excluded");if(!white&&(nativeMonitorExcluded(name)||sgNameExcludedBy(name,rules->excludes)))return;
     if(mouse){
         if(white||nativeIsConfiguredGameExe(name,rules->configured))desktopMouseGameStartupHint(ruleEpoch,true);
-        else desktopMouseOfferAutomaticGame(cache,pid,rules,ruleEpoch);
+        else desktopMouseOfferAutomaticGame(cache,pid,name,rules,ruleEpoch);
     }
     if(!recovery||!expected)return;
     // Same name prefilter as nativeScanGameOnePid: ordinary automatic candidates
@@ -79708,7 +80418,7 @@ static void enableWindowTransitions(HWND hwnd);
 static void showSplash(HINSTANCE hi, int w, int h);
 static void closeSplash();
 static void showWindowAnimated(HWND hwnd, int showCmd, bool activate = true,
-    const std::function<bool()>* presentationCurrent, bool* committed);
+    const std::function<bool()>* presentationCurrent, bool* committed, std::uint64_t mouseSummonTicket);
 static void hideWindowAnimated(HWND hwnd, bool preserveRestoreIntent, const char* overlayEntrypoint);
 // Force a taskbar button for this window (WS_EX_APPWINDOW alone is sometimes
 // ignored by the shell for WebView2 / frameless hosts — without it the window
@@ -81574,6 +82284,19 @@ static void appendFanLifecycleLog(const char* event, json detail) {
             if(inserted&&!out.good())ymcc::logging::fanLifecycleLogFailureEvidence().record(Failure::flushFailure,event);
         } else ymcc::logging::fanLifecycleLogFailureEvidence().record(Failure::openFailure,event);
     } catch (...) {ymcc::logging::fanLifecycleLogFailureEvidence().record(failureKind,event);}
+}
+
+static json fanPrepareFormalSessionLogged(const std::function<json()>& prepare) {
+    try {
+        return prepare();
+    } catch (const ymcc::fan_session_acl::AclRefusal& refusal) {
+        // Keep this bounded by the existing rotating Fan lifecycle log and
+        // preserve the original IPC rejection even if diagnostics fail.
+        try {
+            appendFanLifecycleLog("fan-session-acl-refused", {{"object", refusal.objectName()}, {"reason", refusal.what()}, {"ownerClass", refusal.ownerClass}});
+        } catch (...) {}
+        throw;
+    }
 }
 
 static std::wstring currentExecutablePath() {
@@ -84686,7 +85409,7 @@ static IpcFn bindUpdateInstall(const json& args);
 static IpcFn bindUpdateAccelGet(const json& args);
 static IpcFn bindLosslessRuntimeRead(bool detect);
 static IpcFn bindLosslessControl(const std::string& cmd);
-static IpcFn bindFxSoundRead();
+static IpcFn bindFxSoundRead(const json& args);
 static IpcFn bindFxSoundWrite(const json& args);
 static IpcFn bindGameDetection(const json& args);
 static IpcFn bindNetworkAccelerationBootTask(const json& args);
@@ -85232,13 +85955,14 @@ static ComPtr<ICoreWebView2> ipc_view_for_child(int childId) {
 // renderer at the original delivery point; cache only successful conversion.
 template<class MakeUtf8>
 static void ipc_broadcast_controller_snapshot_generated(MakeUtf8&& makeUtf8, const std::string* validatedUtf8 = nullptr,
-    bool* mainPostSucceeded = nullptr) {
+    bool* mainPostSucceeded = nullptr, const void* deliveryContext = nullptr,
+    bool (*deliveryCurrent)(const void*) noexcept = nullptr) {
     if (mainPostSucceeded) *mainPostSucceeded = false;
     std::optional<std::wstring> wire;
     bool wireReady = false;
     const auto post = [&](int childId) {
         auto target = ipc_view_for_child(childId);
-        if (!target) return;
+        if (!target) return true;
         if (!wireReady) {
             std::optional<std::string> generatedUtf8;
             const std::string& utf8 = validatedUtf8 ? *validatedUtf8 : generatedUtf8.emplace(makeUtf8());
@@ -85252,12 +85976,16 @@ static void ipc_broadcast_controller_snapshot_generated(MakeUtf8&& makeUtf8, con
                 wireReady = n > 0 && written == n;
             }
         }
+        // Encoding and an earlier renderer post can cross a power boundary.
+        // Stop this fanout at the first denial; do not recapture a newer Ready.
+        if (deliveryCurrent && !deliveryCurrent(deliveryContext)) return false;
         const HRESULT sent = target->PostWebMessageAsJson(wire->c_str());
         if (childId == 0 && mainPostSucceeded) *mainPostSucceeded = SUCCEEDED(sent);
+        return true;
     };
-    post(0);
+    if (!post(0)) return;
     for (const auto& [id, cw] : g_children) {
-        if (cw && cw->view) post(id);
+        if (cw && cw->view && !post(id)) break;
     }
 }
 
@@ -85272,7 +86000,8 @@ static void logGamepadMainTargetUnavailable(const json& data) noexcept {
 }
 
 static bool ipc_post_json(int childId, const json& message, const std::string& command = {},
-    std::optional<std::wstring>* preparedEventWire = nullptr) noexcept {
+    std::optional<std::wstring>* preparedEventWire = nullptr,
+    const std::function<bool()>& deliveryCurrent = {}) noexcept {
     const auto failureEvidence=[&]() {
         const auto id=message.find("id"),event=message.find("event");
         const bool response=id!=message.end()&&id->is_number_integer();
@@ -85327,6 +86056,9 @@ static bool ipc_post_json(int childId, const json& message, const std::string& c
             wire = U2W(json{{"id", *id}, {"error", "NATIVE_RESPONSE_SERIALIZATION_FAILED"}}.dump());
             deliveryWire = &wire;
         }
+        // An owned event can lose its lease while preparing the wire. A
+        // skipped delivery is not a transport failure.
+        if (deliveryCurrent && !deliveryCurrent()) return false;
         const HRESULT hr = target->PostWebMessageAsJson(deliveryWire->c_str());
         if (FAILED(hr)) {
             try { auto evidence=failureEvidence();evidence["hresult"]=static_cast<long>(hr);
@@ -85367,6 +86099,31 @@ static void ipc_broadcast_json_event(const json& message) {
 }
 
 static bool sharedPowerFanRecoveryRevoked(const ymcc::sleeppower::SharedPowerV1& latest, const json& state);
+static bool radialShortcutFeedbackDocumentCurrent(const json& data);
+static void ipc_emit_shortcut_feedback(const json& data,unsigned long long revision) noexcept {
+    try {
+        UiCostIpcScope ipcCost("input.shortcutFeedback");
+        bool retired=false;
+        const std::function<bool()> current=[&]{
+            if(!retired)retired=g_exitRequested.load(std::memory_order_acquire) ||
+                !GamepadSerialEvent::currentRevision(revision) ||
+                !radialShortcutFeedbackDocumentCurrent(data) ||
+                !ymcc::shortcutActionDeliveryCurrent("input.shortcutFeedback",data,&readSharedSystemPower);
+            return !retired;
+        };
+        if(!current())return;
+        const json message={{"event","input.shortcutFeedback"},{"data",data}};
+        std::vector<int> receivers;
+        receivers.reserve(g_children.size()+1);
+        if(g_view)receivers.push_back(0);
+        for(const auto& [id,cw]:g_children)if(cw&&cw->view)receivers.push_back(id);
+        std::optional<std::wstring> wire;
+        for(const auto id:receivers){
+            if(!current())break;
+            (void)ipc_post_json(id,message,{},&wire,current);
+        }
+    } catch(...) {} // Revoking presentation must not replay the shortcut.
+}
 static bool fanWakeDeliveryIntent(unsigned long long generation,std::uint64_t& intent) noexcept;
 
 static bool ipc_emit_shared_power_fact(const json& state, bool retryOnly, bool& superseded, std::vector<int>& refused,
@@ -85414,8 +86171,13 @@ static bool ipc_emit_shared_power_fact(const json& state, bool retryOnly, bool& 
     auto owed=refused.begin();
     for(const auto id:refused){
         if(!factCurrent())return false;
-        if(ipc_view_for_child(id)&&!ipc_post_json(id,message,{},&preparedWire)&&ipc_view_for_child(id))
-            *owed++=id;
+        if(!ipc_view_for_child(id))continue;
+        // The wire may still be under construction when a notification or
+        // Fan-only intent revokes this fact. Skipping a superseded fact is
+        // not refusal by this receiver; the replacement owns fresh fanout.
+        if(ipc_post_json(id,message,{},&preparedWire,factCurrent))continue;
+        if(superseded)return false;
+        if(ipc_view_for_child(id))*owed++=id;
     }
     refused.erase(owed,refused.end());
     return factCurrent()&&refused.empty();
@@ -85423,6 +86185,7 @@ static bool ipc_emit_shared_power_fact(const json& state, bool retryOnly, bool& 
 
 template<class Payload>
 static void ipc_emit_payload(const std::string& ev, Payload&& data) {
+    if(ev=="input.shortcutFeedback") {ipc_emit_shortcut_feedback(data,0);return;}
     // R3（二批需求单）：按事件名 1Hz 耗时（门控；gyro.telemetry 大包直接可见）。
     UiCostIpcScope ipcCost(ev.c_str());
     if (!g_view && g_children.empty()) {
@@ -85436,6 +86199,7 @@ static void ipc_emit_payload(const std::string& ev, Payload&& data) {
         if (!enriched.contains("source"))
             enriched["source"] = std::string("native.") + ev.substr(6);
     }
+    std::optional<ymcc::sleeppower::SharedPowerV1> readbackPower;
     if (ev == "power.suspending" || ev == "power.resuming" || ev == "power.resumed") {
         ymcc::sleeppower::SharedPowerV1 power;
         if (readSharedSystemPower(&power, sizeof(power)) == 1 && enriched["generation"] == power.generation) {
@@ -85446,9 +86210,36 @@ static void ipc_emit_payload(const std::string& ev, Payload&& data) {
                 // This hint can request a read, but cannot carry admission.
                 enriched["readbackScope"] = {{"suspendSerial", power.suspendSerial},
                     {"notificationSequence", power.observedNotificationSequence}};
+                readbackPower=power;
             }
         }
     }
+    bool scopeRetired=false;
+    const auto broadcast=[&](const json& message){
+        if (!readbackPower) {ipc_broadcast_json_event(message);return;}
+        if (scopeRetired) return;
+        const auto current=[&]{
+            using namespace ymcc::sleeppower;
+            SharedPowerV1 latest;
+            const auto& source=*readbackPower;
+            scopeRetired=readSharedSystemPower(&latest,sizeof(latest))!=1 ||
+                latest.generation!=source.generation || latest.suspendSerial!=source.suspendSerial ||
+                latest.observedNotificationSequence!=source.observedNotificationSequence ||
+                latest.phase!=source.phase || ((latest.flags^source.flags)&kNotificationPending)!=0;
+            return !scopeRetired;
+        };
+        // Do not downgrade: an unscoped legacy phase can still affect renderer
+        // reconciliation. The current fact (or its own hint) owns replacement.
+        std::optional<std::wstring> wire;
+        std::vector<int> receivers;
+        receivers.reserve(g_children.size()+1);
+        if (g_view) receivers.push_back(0);
+        for (const auto& [id,cw]:g_children) if (cw && cw->view) receivers.push_back(id);
+        for (const auto id:receivers) {
+            (void)ipc_post_json(id,message,{},&wire,current);
+            if (scopeRetired) break;
+        }
+    };
     if (ev == "gamepad.brightness" || ev == "gamepad.mouse-toggle") nativeShortcutFeedbackFromResult(ev, enriched);
     json m = json::object();
     m["event"] = ev;
@@ -85459,18 +86250,18 @@ static void ipc_emit_payload(const std::string& ev, Payload&& data) {
     if (ev == "gamepad.state") {
         ipc_broadcast_controller_snapshot(m);
     } else {
-        ipc_broadcast_json_event(m);
+        broadcast(m);
     }
     // Restore this call's owned payload for the original derived power events.
     enriched = std::move(m["data"]);
     if (ev == "power.suspending" || ev == "power.resuming") {
         enriched["eventType"] = "PowerPending";
         json pending = {{"event", "power.pending"}, {"data", enriched}};
-        ipc_broadcast_json_event(pending);
+        broadcast(pending);
     } else if (ev == "power.resumed") {
         enriched["eventType"] = "PowerReady";
         json ready = {{"event", "power.ready"}, {"data", enriched}};
-        ipc_broadcast_json_event(ready);
+        broadcast(ready);
     } else if (ev == "power.sourceChanged" || ev == "power.acChanged" || ev == "power.schemeChanged") {
         enriched["eventType"] = "AcDcChanged";
         json acdc = {{"event", "power.acDcChanged"}, {"data", enriched}};
@@ -85487,17 +86278,42 @@ static void ipc_emit(const std::string& ev, json&& data) {
 }
 
 static void ipc_emit_power_resume_ready(unsigned long long generation, uint64_t suspendSerial,
-                                        uint64_t notificationSequence, bool hibernateAvailable) {
-    json hint={{"generation",generation},{"hibernateAvailable",hibernateAvailable}};
-    ymcc::sleeppower::SharedPowerV1 power;
-    if(readSharedSystemPower(&power,sizeof(power))==1 && power.generation==generation &&
-       power.suspendSerial==suspendSerial && power.observedNotificationSequence==notificationSequence &&
-       power.phase==static_cast<uint32_t>(PowerLifecycle::Ready) &&
-       !(power.flags&ymcc::sleeppower::kNotificationPending)) {
-        // Scope is a readback hint, never an F5 receipt or write permission.
-        hint["readbackScope"]={{"suspendSerial",suspendSerial},{"notificationSequence",notificationSequence}};
+                                        uint64_t notificationSequence, bool hibernateAvailable, uint64_t ticket) {
+    UiCostIpcScope ipcCost("power.resume-ready");
+    if (!g_view && g_children.empty()) return;
+    const json passive={{"event","power.resume-ready"},{"data",{{"generation",generation},
+        {"hibernateAvailable",hibernateAvailable},{"source","native.resume-ready"}}}};
+    const auto scopeCurrent=[&]{
+        ymcc::sleeppower::SharedPowerV1 power;
+        return ticket && readSharedSystemPower(&power,sizeof(power))==1 && power.generation==generation &&
+            power.suspendSerial==suspendSerial && power.observedNotificationSequence==notificationSequence &&
+            power.phase==static_cast<uint32_t>(PowerLifecycle::Ready) &&
+            !(power.flags&ymcc::sleeppower::kNotificationPending) &&
+            readPowerResumeReady(generation,ticket).worker;
+    };
+    bool scopedCurrent=scopeCurrent();
+    json scoped;
+    if (scopedCurrent) {
+        scoped=passive;
+        // Scope may fence renderer readback; it never grants write permission.
+        scoped["data"]["readbackScope"]={{"suspendSerial",suspendSerial},{"notificationSequence",notificationSequence}};
     }
-    ipc_emit("power.resume-ready",std::move(hint));
+    std::optional<std::wstring> scopedWire,passiveWire;
+    const auto deliverScope=[&]{return scopedCurrent=scopedCurrent && scopeCurrent();};
+    // COM can reenter and mutate the window map; retain logical IDs only.
+    std::vector<int> receivers;
+    receivers.reserve(g_children.size()+1);
+    if (g_view) receivers.push_back(0);
+    for (const auto& [id,cw]:g_children) if (cw && cw->view) receivers.push_back(id);
+    for (const auto id:receivers) {
+        if (scopedCurrent) {
+            (void)ipc_post_json(id,scoped,{},&scopedWire,deliverScope);
+            // A transport failure is not revocation and is never retried here.
+            if (scopedCurrent) continue;
+        }
+        // Old hints without a scope retain only passive readback semantics.
+        (void)ipc_post_json(id,passive,{},&passiveWire);
+    }
 }
 
 // Fixed controller-state snapshots already own their payload. Preserve generic event enrichment.
@@ -85514,25 +86330,27 @@ static void ipc_emit_owned_gamepad_state(json data) {
 // HUD pulses own their local envelope and have no power-event enrichment.
 // Keep the generic broadcast's recipients/order, but move the tree once and
 // serialize/convert lazily at the first live renderer, then reuse those bytes.
-static void ipc_emit_monitor_hud_pulse(json data) {
+static void ipc_emit_monitor_hud_pulse(json data, const std::function<bool()>& deliveryCurrent = {}) {
     UiCostIpcScope ipcCost("monitor.hudPulse");
-    if (!g_view && g_children.empty()) return;
+    if ((!g_view && g_children.empty()) || (deliveryCurrent && !deliveryCurrent())) return;
     if (!data.is_object()) data = json::object();
     json message = json::object();
     message["event"] = "monitor.hudPulse";
     message["data"] = std::move(data);
     std::wstring wire;
-    const auto post = [&message, &wire](int childId) {
+    const auto post = [&message, &wire, &deliveryCurrent](int childId) {
         auto target = ipc_view_for_child(childId);
-        if (!target) return;
+        if (!target) return true;
         // Do not serialize when all entries lack a live target: preserve the
         // old strict JSON error boundary and avoid work for closed renderers.
         if (wire.empty()) wire = U2W(message.dump());
+        if (deliveryCurrent && !deliveryCurrent()) return false;
         target->PostWebMessageAsJson(wire.c_str());
+        return true;
     };
-    post(0);
+    if (!post(0)) return;
     for (const auto& [id, cw] : g_children) {
-        if (cw && cw->view) post(id);
+        if (cw && cw->view && !post(id)) return;
     }
 }
 
@@ -85562,40 +86380,8 @@ static bool hidHideRawInputNegativeCacheHit(HANDLE hDevice) {
 // 已拥有的 payload 原树直接移动到 envelope，跳过 enriched 和 envelope.data
 // 的两次深拷贝；键和值、广播顺序以及每个 renderer 的最终 dump 字节保持与
 // ipc_emit() 相同。gamepad.state 等事件仍严格走旧路径。
-static void ipc_emit_owned_gyro_telemetry(std::string ev, json data) {
-    UiCostIpcScope ipcCost(ev.c_str());
-    if (!g_view && g_children.empty()) return;
-    if (tickCostEnabled()) g_c17aOwnedEvents.fetch_add(1, std::memory_order_relaxed);
-    if (!data.is_object()) data = json::object();
-    // The old path is reconstructed only while diagnostics are enabled.  This
-    // keeps the production path move-only while giving the short-screen run a
-    // direct byte-for-byte guard over the complete WebView envelope.
-    std::string referenceWire;
-    if (tickCostEnabled()) {
-        json reference = data;
-        json oldEnvelope = {{"event", ev}, {"data", reference}};
-        referenceWire = oldEnvelope.dump();
-    }
-    json m = {{"event", std::move(ev)}, {"data", std::move(data)}};
-    std::optional<std::string> validatedWire;
-    if (tickCostEnabled()) {
-        if (referenceWire.empty()) {
-            // The gate reopened without a reference. Preserve dump validation
-            // and its exception point, but there is no parity comparison to count.
-            validatedWire = m.dump();
-        } else {
-            g_c17aParityChecks.fetch_add(1, std::memory_order_relaxed);
-            validatedWire = m.dump();
-            if (*validatedWire != referenceWire) {
-                g_c17aParityFailures.fetch_add(1, std::memory_order_relaxed);
-                appendNativeLifecycleLog("c17a-gyro-wire-parity-mismatch", {});
-            }
-        }
-    }
-    ipc_broadcast_controller_snapshot(m, validatedWire ? &*validatedWire : nullptr);
-}
-
 static void ipc_emit_owned_gyro_record(ymcc::gyro_telemetry::Record data) {
+    if(!sharedPowerLifecycleCurrent(data.sourcePower))return;
     UiCostIpcScope ipcCost("gyro.telemetry");
     if (g_gyroTelemetryUnobserved.load(std::memory_order_acquire) && !tickCostEnabled()) return;
     if (!g_view && g_children.empty()) return;
@@ -85631,12 +86417,16 @@ static void ipc_emit_owned_gyro_record(ymcc::gyro_telemetry::Record data) {
         deliveryEpoch = g_gyroTelemetryDeliveryEpoch;
         emptyDelivery.clear();
     }
+    if(!sharedPowerLifecycleCurrent(data.sourcePower))return;
     const auto deliveryAttempt = emptyDelivery.begin();
+    const auto deliveryCurrent = [](const void* source) noexcept {
+        return sharedPowerLifecycleCurrent(*static_cast<const ymcc::sleeppower::SharedPowerV1*>(source));
+    };
     if (!g_emptyTelemetryHiddenHint.load(std::memory_order_relaxed) || !g_webviewReady ||
         !g_children.empty() || ownedCostOn || !referenceWire.empty() || validatedWire.has_value() || tickCostEnabled()) {
         emptyDelivery.clear();
         ipc_broadcast_controller_snapshot_generated([&] { return data.envelope(); },
-            validatedWire ? &*validatedWire : nullptr);
+            validatedWire ? &*validatedWire : nullptr, nullptr, &data.sourcePower, deliveryCurrent);
         return;
     }
     const bool hiddenNow = g_hwnd && (!IsWindowVisible(g_hwnd) || IsIconic(g_hwnd));
@@ -85649,7 +86439,7 @@ static void ipc_emit_owned_gyro_record(ymcc::gyro_telemetry::Record data) {
     if (!emptyDelivery.shouldPost(data, delivery)) return;
     bool mainPostSucceeded = false;
     ipc_broadcast_controller_snapshot_generated([&] { return data.envelope(); },
-        validatedWire ? &*validatedWire : nullptr, &mainPostSucceeded);
+        validatedWire ? &*validatedWire : nullptr, &mainPostSucceeded, &data.sourcePower, deliveryCurrent);
     emptyDelivery.posted(std::move(data), delivery, mainPostSucceeded, deliveryAttempt);
 }
 
@@ -85828,12 +86618,15 @@ static json rtssReloadRequest(const json& a,const PowerPolicyWriteScope* power) 
     power->check();
     const auto bootOwner=rtssBootOwnerCheck(a);
     const bool refreshFrameLimitUi=a.value("refreshFrameLimitUi",false);
+    const bool requireFrameLimitUi=refreshFrameLimitUi&&a.value("requireFrameLimitUi",false);
     auto reply=nativeRtssReloadProfiles(dllPath,[&]{
         return !g_exitRequested.load(std::memory_order_acquire)&&(!bootOwner||bootOwner())&&power->current();
-    },refreshFrameLimitUi,refreshFrameLimitUi&&a.value("requireFrameLimitUi",false),power->revocation());
-    // This is a terminal SDK receipt, not a new permission to apply more work.
+    },refreshFrameLimitUi,requireFrameLimitUi,power->revocation());
+    // Keep the native outcome even when the following check rejects the IPC.
+    ymcc::rtssconfigevidence::replies().note(ymcc::rtssconfigevidence::Stage::ProfileReload,reply,GetTickCount64(),{},
+        requireFrameLimitUi?"frame-limit-explicit":refreshFrameLimitUi?"frame-limit":"profile-only",
+        a.contains("requestedFrameLimitFps")?&a.at("requestedFrameLimitFps"):nullptr);
     if(!reply.value("profileDispatchCompleted",false))power->check();
-    ymcc::rtssconfigevidence::replies().note(ymcc::rtssconfigevidence::Stage::ProfileReload,reply,GetTickCount64());
     return reply;
 }
 static IpcFn bindRtssReloadRequest(const json& args) {
@@ -86054,7 +86847,7 @@ static void ipc_dispatch(ICoreWebView2* sourceView, LPCWSTR raw) {
         }
         if ((!sourceView||sourceView!=g_view.Get())&&(cmd=="radial.configure"||cmd=="radial.testing.configure"||
             cmd=="radial.request"||cmd=="radial.create"||cmd=="radial.frame"||cmd=="radial.keepAlive"||
-            cmd=="radial.result"||cmd=="radial.close"||cmd=="radial.openWindowsTarget")) {
+            cmd=="radial.result"||cmd=="radial.close"||cmd=="radial.openWindowsTarget"||cmd=="radial.level")) {
             resp["result"]={{"ok",false},{"reason","radial-owner-mismatch"}};
             ipc_post_json(targetChildId,resp);return;
         }
@@ -86460,7 +87253,7 @@ static void ipc_dispatch(ICoreWebView2* sourceView, LPCWSTR raw) {
                 catch(const std::exception& e){resp["error"]=e.what();ipc_post_json(targetChildId,resp);return;}
             }
             if(cmd=="fxsound.getState"||cmd=="fxsound.setEnabled"){
-                try{fn=ipc_withIsolationGuard(cmd,cmd=="fxsound.getState"?bindFxSoundRead():bindFxSoundWrite(args));}
+                try{fn=ipc_withIsolationGuard(cmd,cmd=="fxsound.getState"?bindFxSoundRead(args):bindFxSoundWrite(args));}
                 catch(const std::exception& e){resp["error"]=e.what();ipc_post_json(targetChildId,resp);return;}
             }
             if(cmd=="lossless.ensureRunning"||cmd=="lossless.ensureScaling"){
@@ -86708,7 +87501,8 @@ static bool readMainWebViewBounds(HWND hwnd, RECT& bounds) {
 }
 
 static void showWindowAnimated(HWND hwnd, int showCmd, bool activate,
-    const std::function<bool()>* presentationCurrent, bool* committed) {
+    const std::function<bool()>* presentationCurrent, bool* committed, std::uint64_t mouseSummonTicket) {
+    const auto mouseSuspend=mouseSummonTicket?g_sharedPowerSuspendSerial.load(std::memory_order_acquire):0;
     const auto current = [&] { return !presentationCurrent || (*presentationCurrent)(); };
     if (!current()) return;
     if(hwnd==g_hwnd&&g_gameOverlay.active()){g_gameOverlay.requestCheck();return;}
@@ -86804,6 +87598,7 @@ static void showWindowAnimated(HWND hwnd, int showCmd, bool activate,
         // Every hidden/minimized -> visible path gets one compositor refresh.
         // This covers tray/taskbar restore, gamepad summon, Steam Big Picture
         // display transitions, and a second-launch activation request.
+        if(mouseSummonTicket)desktopMouseOrdinarySummonPresented(hwnd,mouseSummonTicket,mouseSuspend);
         g_webviewNeedsShowNudge = true;
         scheduleWebViewPostShowNudge(60);
     }
@@ -87269,8 +88064,14 @@ static void reg_gyro() {
     ipc_on("gyro.windowsSourceEligibility.get", [](const json&) -> json {
         return inputCaptureWindowsSourceEligibilityStatus();
     });
-    ipc_on("gyro.windowsSourceSelection.request", [](const json& args) -> json {return inputCaptureWindowsSourceSelectionRequest(args);});
-    ipc_on("gyro.windowsSourceSelection.returnDefault", [](const json& args) -> json {return inputCaptureWindowsSourceSelectionRequest(args,true);});
+    ipc_on("gyro.windowsSourceSelection.request", [](const json& args) -> json {
+        if(!args.contains("powerScope")||!args.contains("powerPublicationRevision"))return {{"ok",false},{"reason","power-transition"}};
+        return inputCaptureWindowsSourceSelectionRequest(args);
+    });
+    ipc_on("gyro.windowsSourceSelection.returnDefault", [](const json& args) -> json {
+        if(!args.contains("powerScope")||!args.contains("powerPublicationRevision"))return {{"ok",false},{"reason","power-transition"}};
+        return inputCaptureWindowsSourceSelectionRequest(args,true);
+    });
     ipc_on("gyro.windowsSourceSelection.cancel", [](const json& args) -> json {return inputCaptureWindowsSourceSelectionCancel(args);});
     ipc_on("gyro.windowsSourceSelection.get", [](const json&) -> json {return inputCaptureWindowsSourceSelectionStatus();});
     ipc_on("gyro.controllerSensor.get", [](const json&) -> json {
@@ -89032,27 +89833,34 @@ static bool writeWindowsConfigTextAtomic(const std::wstring& path, const std::st
     const std::function<bool()>& current = {}) {
     if (!expected.is_string() && !expected.is_null()) throw std::runtime_error("CONFIG_TEXT_EXPECTED_SOURCE_REQUIRED");
     std::string encoded;
-    return sgWriteFileAtomicFlags(path, encoded, true, [&] {
+    std::optional<std::string> original;
+    const auto readSource = [&]() -> std::optional<std::string> {
         std::ifstream input(path, std::ios::binary | std::ios::ate);
-        std::string original;
         if (!input) {
             const DWORD attributes = GetFileAttributesW(path.c_str()), error = GetLastError();
             if (attributes != INVALID_FILE_ATTRIBUTES || (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND))
                 throw std::runtime_error("CONFIG_TEXT_SOURCE_UNREADABLE");
-            if (!expected.is_null()) throw std::runtime_error("CONFIG_TEXT_SOURCE_MISSING");
-        } else {
-            if (expected.is_null()) throw std::runtime_error("CONFIG_TEXT_CHANGED");
-            const auto size = input.tellg();
-            if (size < 0 || size > (1LL << 20)) throw std::runtime_error("CONFIG_TEXT_SIZE_LIMIT_EXCEEDED");
-            original.resize(static_cast<size_t>(size));input.seekg(0);
-            if (size > 0) input.read(original.data(), static_cast<std::streamsize>(size));
-            if ((size > 0 && input.gcount() != size) || input.bad() || input.peek() != std::char_traits<char>::eof())
-                throw std::runtime_error("CONFIG_TEXT_READ_INCOMPLETE");
-            input.close();
-            if (decodeWindowsConfigText(original) != expected.get_ref<const std::string&>()) throw std::runtime_error("CONFIG_TEXT_CHANGED");
+            return std::nullopt;
         }
-        encoded = encodeWindowsConfigText(text, original);
-    }, current);
+        const auto size = input.tellg();
+        if (size < 0 || size > (1LL << 20)) throw std::runtime_error("CONFIG_TEXT_SIZE_LIMIT_EXCEEDED");
+        std::string bytes(static_cast<size_t>(size), '\0');
+        input.seekg(0);
+        if (size > 0) input.read(bytes.data(), static_cast<std::streamsize>(size));
+        if ((size > 0 && input.gcount() != size) || input.bad() || input.peek() != std::char_traits<char>::eof())
+            throw std::runtime_error("CONFIG_TEXT_READ_INCOMPLETE");
+        return bytes;
+    };
+    return sgWriteFileAtomicFlags(path, encoded, true, [&] {
+        original = readSource();
+        if (!original && !expected.is_null()) throw std::runtime_error("CONFIG_TEXT_SOURCE_MISSING");
+        if (original && (expected.is_null() || decodeWindowsConfigText(*original) != expected.get_ref<const std::string&>()))
+            throw std::runtime_error("CONFIG_TEXT_CHANGED");
+        encoded = encodeWindowsConfigText(text, original ? *original : std::string{});
+    }, current, nullptr, [&] {
+        // Detect external saves during staging or retry. Missing destinations also get a no-replace move.
+        if (readSource() != original) throw std::runtime_error("CONFIG_TEXT_CHANGED");
+    }, !expected.is_null());
 }
 
 static void reg_fs() {
@@ -89954,8 +90762,14 @@ static void reg_fs() {
     ipc_on("fs.stat", [](const json& a) -> json {
         auto path = a.value("path", std::string{});
         WIN32_FILE_ATTRIBUTE_DATA d;
-        if (!GetFileAttributesExW(U2W(path).c_str(), GetFileExInfoStandard, &d))
+        if (!GetFileAttributesExW(U2W(path).c_str(), GetFileExInfoStandard, &d)) {
+            const auto error = GetLastError();
+            if (a.value("allowMissing", false)) {
+                if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return nullptr;
+                throw std::runtime_error("Cannot read file attributes (Win32 " + std::to_string(error) + "): " + path);
+            }
             throw std::runtime_error("Not found: " + path);
+        }
         ULARGE_INTEGER sz; sz.HighPart = d.nFileSizeHigh; sz.LowPart = d.nFileSizeLow;
         ULARGE_INTEGER ft; ft.HighPart = d.ftLastWriteTime.dwHighDateTime;
         ft.LowPart = d.ftLastWriteTime.dwLowDateTime;
@@ -91279,7 +92093,10 @@ static void reg_fs() {
                     manifest << "--- host log ledger (derived from packing list) ---\n";
                     manifest << "hostFaultLedger=" << W2U(faultLedger) << "\n";
                     std::error_code ledgerExistsEc;
-                    if (!fspath::exists(faultLedger, ledgerExistsEc)) {
+                    const bool ledgerExists = fspath::exists(faultLedger, ledgerExistsEc);
+                    if (ledgerExistsEc) {
+                        manifest << "hostFaultLedgerStatus=error:" << ledgerExistsEc.value() << "\n";
+                    } else if (!ledgerExists) {
                         manifest << "hostFaultLedgerStatus=missing"
                                     " (file absent; NOT proof that no fault occurred)\n";
                     } else {
@@ -92081,11 +92898,15 @@ static bool backgroundStaticParseSelector(const std::string& raw, json& document
     } catch(...) { return false; }
 }
 static bool backgroundStaticSelector(const std::wstring& path, json& document, bool& missing) {
-    const auto snapshot=ymSettingsReadSnapshot("",path);
+    // Reserve and confirm already own SettingsFileGuard. The public snapshot
+    // reader takes that non-recursive lock again and cannot be called here.
+    // Parse the exact file bytes: migration must not hide an ambiguous selector.
     missing=false;
-    if(!snapshot.is_object()||snapshot.contains("readFault")||!snapshot.contains("content")||!snapshot["content"].is_string())return false;
-    const auto& raw=snapshot["content"].get_ref<const std::string&>();
-    if(snapshot.value("stamp",std::string{})=="missing"){missing=raw.empty();return missing;}
+    std::string raw;
+    bool exists=true;
+    try { ymSettingsReadRawInto(path, raw, &exists); }
+    catch (...) { return false; }
+    if(!exists){missing=true;return true;}
     return backgroundStaticParseSelector(raw,document);
 }
 // Win32 selectors can differ only in case while selecting the same media.
@@ -93438,15 +94259,12 @@ struct FxSoundComScope {
     HRESULT status=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     ~FxSoundComScope(){if(SUCCEEDED(status))CoUninitialize();}
 };
-static IpcFn bindFxSoundRead() {
-    using namespace ymcc::sleeppower;
-    SharedPowerV1 power;
-    std::shared_ptr<const RevocationMirrors::Registration> cancellation;
-    if(captureSharedPowerLifecycle(power))
-        cancellation=std::make_shared<const RevocationMirrors::Registration>(observeSharedPowerRevocation(power));
-    return [power,cancellation](const json& args)->json {
-        if(!args.is_object()||!args.empty())throw std::runtime_error("FXSOUND_INVALID_REQUEST");
-        const auto current=[&]{return cancellation&&*cancellation&&!cancellation->cancelled()&&sharedPowerLifecycleCurrent(power);};
+static IpcFn bindFxSoundRead(const json& args) {
+    if(!args.is_object()||args.size()!=2||!args.contains("powerScope")||!args.contains("powerPublicationRevision"))
+        throw std::runtime_error("FXSOUND_INVALID_REQUEST");
+    const PowerPolicyWriteScope permit(args);
+    return [permit](const json&)->json {
+        const auto current=[&]{return !g_exitRequested.load(std::memory_order_acquire)&&permit.publicationCurrent();};
         if(!current())return fxSoundStateJson({});
         const FxSoundComScope com;
         const auto result=ymcc::fxsound::observe(250,current);
@@ -94726,14 +95544,17 @@ static void reg_shell_app() {
             ymcc::fan_session_acl::prepare(application, a.contains("token") ? &token : nullptr, [&] { power.check(); });
             return W2U(application + L"\\fan-host");
         };
-        if (!owner) return prepare();
-        SettingsFileGuard guard;
-        const auto current = ymcc::settingsBaseline::parseDocument(ymSettingsReadRaw(YM_SETTINGS_FILE));
-        const auto& expected = a.at("bootContext");
-        if (g_exitRequested.load(std::memory_order_acquire) || !ymcc::settingsBaseline::supported(current) ||
-            !ymSettingsBootWriteMatches(current, &expected, expected, false, true))
-            throw std::runtime_error("BOOT_STARTUP_REQUEST_EXPIRED");
-        return prepare();
+        // Diagnose after the boot-owner guard unwinds, not while holding it.
+        return fanPrepareFormalSessionLogged([&]() -> json {
+            if (!owner) return prepare();
+            SettingsFileGuard guard;
+            const auto current = ymcc::settingsBaseline::parseDocument(ymSettingsReadRaw(YM_SETTINGS_FILE));
+            const auto& expected = a.at("bootContext");
+            if (g_exitRequested.load(std::memory_order_acquire) || !ymcc::settingsBaseline::supported(current) ||
+                !ymSettingsBootWriteMatches(current, &expected, expected, false, true))
+                throw std::runtime_error("BOOT_STARTUP_REQUEST_EXPIRED");
+            return prepare();
+        });
     });
     // FAN-927 §3/§5：当前 run 责任 / Fan 活动记录的只读快照。渲染器重建后本地 JS 为空，
     // 只有这里仍能回答"本 run 是否已确认活动控制意图"以及崩溃前记录是否仍有效。
@@ -95185,6 +96006,15 @@ static void reg_shell_app() {
         if (a.contains("origin") && a["origin"] != "ordinary" && a["origin"] != "boot-mode" && a["origin"] != "runtime")
             throw std::runtime_error("Invalid sleep preference origin");
         if(a.contains("bootContext")&&(!a.contains("origin")||a["origin"]!="boot-mode"))throw std::runtime_error("INVALID_BOOT_SLEEP_GUARD_ORIGIN");
+        std::optional<PowerPolicyWriteScope> permit;
+        std::function<bool()> commitCurrent;
+        if(a.contains("powerScope")||a.contains("powerPublicationRevision")){
+            if(!a.contains("powerScope")||!a.contains("powerPublicationRevision")||a.contains("bootContext")||
+               (a.contains("origin")&&a["origin"]!="ordinary"))throw std::runtime_error("INVALID_SLEEP_GUARD_POWER_ORIGIN");
+            permit.emplace(a);
+            commitCurrent=[&]{return !g_exitRequested.load(std::memory_order_acquire)&&permit->publicationCurrent();};
+            if(!commitCurrent())throw std::runtime_error("SLEEP_GUARD_POWER_EXPIRED");
+        }
         const auto contextOwner=mouseModeBootOwnerCheck(a);
         const std::function<bool()> bootOwner=contextOwner?std::function<bool()>{[contextOwner]{return !g_exitRequested.load(std::memory_order_acquire)&&contextOwner()&&!g_exitRequested.load(std::memory_order_acquire);}}:std::function<bool()>{};
         const auto requireOwner=[&]{if(bootOwner&&!bootOwner())throw std::runtime_error("BOOT_SLEEP_GUARD_REQUEST_EXPIRED");};
@@ -95202,7 +96032,7 @@ static void reg_shell_app() {
         json preferenceIntent = a;
         if (!a.contains("pauseGameOnSleep") && a.contains("pauseResume")) preferenceIntent["pauseGameOnSleep"] = a["pauseResume"];
         sgSaveConfig(!a.contains("origin") || a["origin"] == "ordinary",preferenceIntent,&staged,
-            bootOwner?&a.at("bootContext"):nullptr,bootOwner);
+            bootOwner?&a.at("bootContext"):nullptr,bootOwner,commitCurrent);
         const auto owned=[&](const auto& operation){requireOwner();operation();requireOwner();};
         requireOwner();
         g_guardEnabled = sgConfigWantsGuard();
@@ -100067,6 +100897,17 @@ static void reg_registry() {
         auto root = a.value("root", std::string{"HKCU"});
         auto path = a.value("path", std::string{});
         auto name = a.value("name", std::string{});
+        if (a.value("strictDword", false)) {
+            DWORD value = 0;
+            DWORD size = sizeof(value);
+            const auto result = RegGetValueW(parseRootKey(root), U2W(path).c_str(), U2W(name).c_str(),
+                RRF_RT_REG_DWORD, nullptr, &value, &size);
+            if (result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND)
+                return {{"value", nullptr}};
+            if (result != ERROR_SUCCESS || size != sizeof(value))
+                throw std::runtime_error("Registry DWORD read failed: " + std::to_string(result));
+            return {{"value", value}};
+        }
         HKEY hKey;
         if (RegOpenKeyExW(parseRootKey(root), U2W(path).c_str(), 0, KEY_READ, &hKey) != ERROR_SUCCESS)
             return nullptr;
@@ -104349,13 +105190,15 @@ struct KeyFeedbackStartThrottle {
 static ymcc::touchhaptic::Receipt nativePhysicalFeedbackStart(int strength,int durationMs,bool touch,
     const ymcc::touchhaptic::SourceToken* expected=nullptr,const std::array<BYTE,2>* gameMotors=nullptr,
     const ymcc::game_feedback::SourceBoundCommand* gameCommand=nullptr,const char* requestSource=nullptr,
-    const KeyFeedbackConfirm* keyConfirm=nullptr,const PowerPolicyWriteScope* manualPower=nullptr) {
+    const KeyFeedbackConfirm* keyConfirm=nullptr,const PowerPolicyWriteScope* manualPower=nullptr,
+    const ymcc::sleeppower::SharedPowerV1* touchPower=nullptr) {
     using namespace ymcc::touchhaptic;Receipt receipt;receipt.strength=std::clamp(strength,0,100);
     receipt.durationMs=std::clamp(durationMs,10,1000);
     std::lock_guard<std::mutex> lock(g_feedbackPulseMx);
     ymcc::game_feedback::WriteObservation<> gameCost(g_gameMotorExecutionStats,receipt,gameMotors!=nullptr,gameMotors&&tickCostEnabled());
     if(g_exitRequested.load(std::memory_order_acquire)){receipt.reason=Reason::Cancelled;return receipt;}
-    if(!hardwareWriteAllowed()||(manualPower&&!manualPower->publicationCurrent())){
+    if(!hardwareWriteAllowed()||(manualPower&&!manualPower->publicationCurrent())||
+        (touchPower&&!sharedPowerLifecycleCurrent(*touchPower))){
         receipt.reason=Reason::PowerTransition;return receipt;}
     const bool game=gameMotors!=nullptr;
     unsigned long long reservedKeyStop=0,reservedKeyStartTick=0;
@@ -104430,7 +105273,7 @@ static ymcc::touchhaptic::Receipt nativePhysicalFeedbackStart(int strength,int d
         const BYTE left=game?(a1m?((*gameMotors)[0]?193:0):(*gameMotors)[0]):(BYTE)receipt.motor;
         const BYTE right=game?(a1m?((*gameMotors)[1]?193:0):(*gameMotors)[1]):(BYTE)receipt.motor;
         if(!reserveKeyStop())return receipt;
-        const auto fb=msiDinputFeedbackWrite(right,left,a1m,keyConfirm?"key-feedback":game?"game-feedback":touch?"touch-feedback":"vibrate",&record,touch||game,&token,gameCommand,keyConfirm,manualPower);
+        const auto fb=msiDinputFeedbackWrite(right,left,a1m,keyConfirm?"key-feedback":game?"game-feedback":touch?"touch-feedback":"vibrate",&record,touch||game,&token,gameCommand,keyConfirm,manualPower,touchPower);
         receipt.ok=fb.ok;receipt.attempted=fb.attempted;receipt.written=fb.written;receipt.error=fb.lastError;
         if(!fb.ok)receipt.reason=fb.reason;
         if(!fb.attempted)return receipt;
@@ -104468,6 +105311,7 @@ static ymcc::touchhaptic::Receipt nativePhysicalFeedbackStart(int strength,int d
         const SourceToken outputSource{Backend::XInput,target.sourceGeneration,target.identityEpoch,
             target.powerGeneration,target.slot,target.sourceTopology};
         if(touch&&!keyConfirm&&receipt.strength>0&&touchOutputBaseline!=outputSource){
+            if(touchPower&&!sharedPowerLifecycleCurrent(*touchPower)){receipt.reason=Reason::PowerTransition;return receipt;}
             XINPUT_VIBRATION zero{};receipt.outputBaselineAttempted=true;receipt.attempted=true;
             const DWORD rc=g_feedbackSetState(target.slot,&zero);
             receipt.outputBaselineAccepted=rc==ERROR_SUCCESS;
@@ -104500,7 +105344,8 @@ static ymcc::touchhaptic::Receipt nativePhysicalFeedbackStart(int strength,int d
             receipt.reason=Reason::Cancelled;return receipt;
         }
         if(!reserveKeyStop())return receipt;
-        if(manualPower&&!manualPower->publicationCurrent()){receipt.reason=Reason::PowerTransition;return receipt;}
+        if((manualPower&&!manualPower->publicationCurrent())||
+            (touchPower&&!sharedPowerLifecycleCurrent(*touchPower))){receipt.reason=Reason::PowerTransition;return receipt;}
         const DWORD rc=g_feedbackSetState(target.slot,&pulse);receipt.ok=rc==ERROR_SUCCESS;receipt.attempted=true;
         receipt.error=rc;receipt.motor=level;if(!receipt.ok)receipt.reason=Reason::WriteFailed;
         if(touch&&!keyConfirm&&receipt.ok&&receipt.strength>0)touchOutputBaseline=outputSource;
@@ -104921,8 +105766,10 @@ static json nativeFeedbackReceiptJson(const ymcc::touchhaptic::Receipt& r) {
         result["lastError"]=r.error;result["fieldRumbleVerified"]=false;}
     else{result["slot"]=r.slot;result["rc"]=r.error;}return result;
 }
-static ymcc::touchhaptic::Receipt nativeScheduleTouchFeedback(int strength,const ymcc::touchhaptic::SourceToken* expected=nullptr) {
-    auto receipt=nativePhysicalFeedbackStart(strength,ymcc::touchhaptic::kDurationMs,true,expected);
+static ymcc::touchhaptic::Receipt nativeScheduleTouchFeedback(int strength,const ymcc::touchhaptic::SourceToken* expected=nullptr,
+    const ymcc::sleeppower::SharedPowerV1* touchPower=nullptr) {
+    auto receipt=nativePhysicalFeedbackStart(strength,ymcc::touchhaptic::kDurationMs,true,expected,
+        nullptr,nullptr,nullptr,nullptr,nullptr,touchPower);
     if(receipt.pulseGeneration&&!gamepadSerialScheduleFeedbackStop(receipt.pulseGeneration,receipt.durationMs)){
         physicalFeedbackFinish(receipt.pulseGeneration);receipt.ok=false;receipt.reason=ymcc::touchhaptic::Reason::StopUnavailable;
     }return receipt;
@@ -105005,23 +105852,37 @@ static void nativeRunTouchHapticTicket(const ymcc::touchhaptic::Dispatch::Ticket
     using namespace ymcc::touchhaptic;
     struct Finish{Dispatch::Ticket ticket;~Finish(){g_touchHapticDispatch.finish(ticket);}}finish{t};
     if(stopping){g_touchHapticSummary.failure(Reason::Cancelled,true);return;}
+    ymcc::sleeppower::SharedPowerV1 powerScope;
+    if(t.ready){
+        powerScope.generation=t.power;powerScope.publicationRevision=t.ready->publication;
+        powerScope.observedNotificationSequence=t.ready->notification;
+        powerScope.suspendSerial=t.ready->suspend;powerScope.flags=t.ready->flags;
+    }
     const auto reason=g_touchHapticDispatch.admitReason(t,GetTickCount64(),currentPowerGeneration(),
-        hardwareWriteAllowed()&&!g_exitRequested.load(std::memory_order_acquire));
+        sharedPowerLifecycleCurrent(powerScope)&&!g_exitRequested.load(std::memory_order_acquire));
     if(reason!=Reason::None){g_touchHapticSummary.failure(reason,true);return;}
     const auto current=nativePhysicalFeedbackReady();
     if(!current.ready()){g_touchHapticSummary.failure(Reason::SourcePending,false,FailureAttempt::NotAttempted);return;}
     if(current!=t.source){g_touchHapticSummary.failure(Reason::SourceChanged,false,FailureAttempt::NotAttempted);return;}
-    g_touchHapticSummary.record(nativeScheduleTouchFeedback(t.strength,&t.source));
+    g_touchHapticSummary.record(nativeScheduleTouchFeedback(t.strength,&t.source,&powerScope));
 }
 static void nativeScreenTouchpadHapticPulse(unsigned contacts,bool pulse,int strength) {
     using namespace ymcc::touchhaptic;
-    const auto now=GetTickCount64(),power=currentPowerGeneration();SourceToken source;
-    if(contacts&&pulse){source=nativePhysicalFeedbackReady();if(!source.ready()){
-        const auto reason=hardwareWriteAllowed()?Reason::SourcePending:Reason::PowerTransition;
-        g_touchHapticIngressFailures[(size_t)reason].fetch_add(1,std::memory_order_relaxed);pulse=false;
-    }}
-    const auto ticket=g_touchHapticDispatch.request(contacts,pulse,now,power,strength,source);
+    const auto now=GetTickCount64();SourceToken source;
+    ymcc::sleeppower::SharedPowerV1 powerScope;
+    if(contacts&&pulse){
+        const bool captured=captureSharedPowerLifecycle(powerScope);
+        if(captured)source=nativePhysicalFeedbackReady();
+        const bool current=captured&&sharedPowerLifecycleCurrent(powerScope);
+        if(!current||!source.ready()||source.power!=powerScope.generation){
+            const auto reason=current&&!source.ready()?Reason::SourcePending:Reason::PowerTransition;
+            g_touchHapticIngressFailures[(size_t)reason].fetch_add(1,std::memory_order_relaxed);pulse=false;
+        }
+    }
+    auto ticket=g_touchHapticDispatch.request(contacts,pulse,now,powerScope.generation,strength,source);
     if(!contacts){nativeTouchHapticSummaryEnd();return;}
+    if(ticket)ticket->ready=Dispatch::Ticket::ReadyWitness{powerScope.publicationRevision,
+        powerScope.observedNotificationSequence,powerScope.suspendSerial,powerScope.flags};
     if(ticket&&!gamepadSerialSubmitHaptic(*ticket)){
         g_touchHapticIngressFailures[(size_t)Reason::QueueFull].fetch_add(1,std::memory_order_relaxed);g_touchHapticDispatch.finish(*ticket);
     }
@@ -106945,13 +107806,6 @@ static void sgDispatchSameModeRetry() {
         }
     }
 
-    // Charge before the OS call, including rejected requests. This survives
-    // successful suspend/resume cycles and all per-transaction resets.
-    if (!g_sgAutomaticSleepBudget.consume()) {
-        sgFinishSleepRetryFailure("automatic-sleep-chain-limit");
-        return;
-    }
-    g_sgRetryDueTick = 0;
     const SgRetryKind kind = g_sgTask.retryKind;
     const auto retryEntryAtDispatch = g_sgTask.retryEntryFileTime;
     const auto retryNotificationAtDispatch = g_sleepPowerDispatch.observedSequence();
@@ -106959,6 +107813,24 @@ static void sgDispatchSameModeRetry() {
     // The ordinary wake guard may clear its own marker while the timeout still owns the original 506.
     const auto retryHumanIntent = kind==SgRetryKind::SleepTimeout ? sgSleepTimeoutOriginalIntent() :
         g_sgLastPowerButtonSleepIntentFileTime.load(std::memory_order_acquire);
+    if (retryHumanIntent && g_sgClosedSleepIntentFileTime.load(std::memory_order_acquire)>=retryHumanIntent) {
+        constexpr auto reason="sleep-retry-original-closed-before-budget";
+        const bool successorOwnsRecovery=g_sleepPowerDispatch.pendingSuspend() ||
+            g_sgLatestUserSleepEntryFileTime.load(std::memory_order_acquire)>retryEntryAtDispatch ||
+            g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire)>retryEntryAtDispatch ||
+            sgKernelPowerWakePredatesLatestEntry(0,retryEntryAtDispatch,nullptr);
+        sgCancelEntryFailureRetry(reason,kind,successorOwnsRecovery);
+        if (retryGeneration==currentPowerGeneration() && sgSleepTimeoutOriginalIntent()==retryHumanIntent)
+            sgSleepTimeoutStop(reason);
+        return;
+    }
+    // Charge before the OS call, including rejected requests. This survives
+    // successful suspend/resume cycles and all per-transaction resets.
+    if (!g_sgAutomaticSleepBudget.consume()) {
+        sgFinishSleepRetryFailure("automatic-sleep-chain-limit");
+        return;
+    }
+    g_sgRetryDueTick = 0;
     const unsigned int attempt = ++g_sgTask.retryAttempt;
 
     // Each actual request owns its bounded interrupted-entry window. Duplicate
@@ -110071,10 +110943,20 @@ static bool monitorControlAck(const json& a) {
 }
 static void monitorControlDeliver() noexcept {
     g_monitorControlQueued.store(false, std::memory_order_release);
+    auto& own = g_monitorControlLease;
+    const auto power = own.power;
     try {
         if (!monitorControlCurrent()) { monitorControlClose(); return; }
-        auto& own = g_monitorControlLease;
         const auto pending = own.pending;
+        const auto acknowledged = own.acknowledged;
+        // The strong reference identifies this registration even after a
+        // close/reopen reuses the nonce in the same document.
+        const auto ownsSlot = [&](unsigned long long expected) {
+            return own.power == power && own.pending == expected && own.acknowledged == acknowledged;
+        };
+        const auto slotCurrent = [&](unsigned long long expected) {
+            return ownsSlot(expected) && monitorControlCurrent();
+        };
         const auto tick = GetTickCount64();
         bool replacePending = false;
         if (pending) {
@@ -110082,10 +110964,11 @@ static void monitorControlDeliver() noexcept {
             const auto age = tick - own.pendingSince;
             if (!own.ackPrompted && age >= 6000) {
                 const auto nonce = own.nonce;
-                if(!monitorControlCurrent()){monitorControlClose();return;}
+                if (!slotCurrent(pending)) return;
                 own.ackPrompted = true;
                 ipc_post_json(0, {{"event", "monitor.controlFeed.sample"}, {"data", {
-                    {"nonce", nonce}, {"observedAt", pending}, {"snapshot", nullptr}}}});
+                    {"nonce", nonce}, {"observedAt", pending}, {"snapshot", nullptr}}}}, {}, nullptr,
+                    [&] { return slotCurrent(pending); });
                 return;
             }
             // Permit one newer sample after a lost sample and prompt. Require
@@ -110099,30 +110982,33 @@ static void monitorControlDeliver() noexcept {
             sample = g_monitorControlWitness;
         }
         const auto now = static_cast<unsigned long long>(sgNowEpoch() * 1000.0);
-        if (sample.demand.lock()!=own.power || !sample.observedAt || sample.observedAt > now || now - sample.observedAt >= 6000 ||
-            sample.observedAt <= std::max(own.acknowledged, pending) || !sharedPowerLifecycleCurrent(sample.power)) return;
-        const auto nonce = g_monitorControlLease.nonce;
+        if (sample.demand.lock() != power || !sample.observedAt || sample.observedAt > now || now - sample.observedAt >= 6000 ||
+            sample.observedAt <= std::max(acknowledged, pending) || !sharedPowerLifecycleCurrent(sample.power)) return;
+        const auto nonce = own.nonce;
+        const auto sampleCurrent = [&](unsigned long long expected) {
+            return slotCurrent(expected) && sharedPowerLifecycleCurrent(sample.power);
+        };
         auto snapshot = monitorSnapshotServeFn();
         if (!snapshot.value("available", false) || !snapshot.value("topActive", false) || !snapshot.contains("top") ||
             snapshot.value("generation", 0ULL) != sample.generation || snapshot.value("hwinfoOkAt", 0LL) != sample.collectedAt ||
-            !monitorControlCurrent() || !sharedPowerLifecycleCurrent(sample.power) || own.nonce != nonce ||
-            own.pending != pending) return;
+            !sampleCurrent(pending)) return;
         const json message = {{"event", "monitor.controlFeed.sample"}, {"data", {
             {"nonce", nonce}, {"observedAt", sample.observedAt}, {"snapshot", std::move(snapshot)}}}};
-        if(!monitorControlCurrent()||!sharedPowerLifecycleCurrent(sample.power))return;
+        if (!sampleCurrent(pending)) return;
         const auto previousSince = own.pendingSince;
         const bool previousPrompted = own.ackPrompted;
         own.pending = sample.observedAt;
         own.pendingSince = tick;
         own.ackPrompted = false;
         own.replacedUnacknowledged = replacePending;
-        if (!ipc_post_json(0, message) && own.nonce == nonce && own.pending == sample.observedAt) {
+        if (!ipc_post_json(0, message, {}, nullptr, [&] { return sampleCurrent(sample.observedAt); }) &&
+            ownsSlot(sample.observedAt)) {
             own.pending = pending;
             own.pendingSince = previousSince;
             own.ackPrompted = previousPrompted;
             own.replacedUnacknowledged = false;
         }
-    } catch (...) { monitorControlClose(); }
+    } catch (...) { if (own.power == power) monitorControlClose(); }
 }
 static std::string g_monitorHudPulseNonce;
 static ULONGLONG g_monitorHudPulseDeadline = 0;
@@ -110131,10 +111017,12 @@ static ULONGLONG g_monitorHudPulseDeadline = 0;
 static std::shared_ptr<const PowerPolicyWriteScope> g_monitorHudPulsePower;
 static void monitorHudPulseRetire(bool expired=false) {
     auto nonce=std::exchange(g_monitorHudPulseNonce,{});
-    g_monitorHudPulsePower.reset();
+    const auto demand=std::exchange(g_monitorHudPulsePower,{});
     g_monitorHudPulseDeadline=0;
     KillTimer(g_hwnd,MONITOR_HUD_PULSE_TIMER_ID);
-    if(expired&&!nonce.empty())ipc_emit_monitor_hud_pulse({{"nonce",nonce},{"expired",true},{"snapshot",nullptr}});
+    if(expired&&demand&&!nonce.empty())ipc_emit_monitor_hud_pulse({{"nonce",nonce},{"expired",true},{"snapshot",nullptr}},[&]{
+        return !g_monitorHudPulsePower&&demand->current();
+    });
 }
 static bool monitorHudPulseCurrent() {
     if(g_monitorHudPulseNonce.empty())return false;
@@ -110148,7 +111036,9 @@ static void monitorHudPulseTick() {
     json snapshot=monitorSnapshotServeFn();
     if(demand!=g_monitorHudPulsePower||!monitorHudPulseCurrent())return;
     json event;event["nonce"]=g_monitorHudPulseNonce;event["snapshot"]=std::move(snapshot);
-    ipc_emit_monitor_hud_pulse(std::move(event));
+    ipc_emit_monitor_hud_pulse(std::move(event),[&]{
+        return demand==g_monitorHudPulsePower&&demand->current()&&GetTickCount64()<g_monitorHudPulseDeadline;
+    });
 }
 #include "radial_touch_hold.h"
 static ymcc::radial::PromotedTouchObserver g_radialTouchObserver;
@@ -110267,6 +111157,40 @@ static json radialRequestForPower(const json& a){
     }
     return {{"ok",false},{"reason","当前无法提交轮盘请求，请在唤醒后重试"}};
 }
+// One observation at summon and one explicit apply; drag/hold never call an OS API.
+static json radialSystemLevelForPower(const json& a) {
+    const auto denied=[] {return json{{"ok",false}};};
+    if(!ymcc::radial::userAvailable()||g_exitRequested.load(std::memory_order_acquire)||
+       !a.contains("powerScope")||!a.contains("powerPublicationRevision"))return denied();
+    const auto action=a.value("action",std::string{});
+    if(action!="system.volume"&&action!="display.brightness")return denied();
+    const auto wheel=a.value("wheelId",0);
+    const auto nonce=a.value("nonce",std::string{});
+    const bool write=a.contains("value");
+    ULONGLONG expires=0;
+    if(write){
+        const auto percent=[](const json& value){return value.is_number_integer()&&value>=0&&value<=100;};
+        if(!percent(a.at("value"))||!a.contains("expected")||!percent(a.at("expected"))||
+           a.value("source",std::string{}).empty()||!a.contains("expiresAt")||!a.at("expiresAt").is_number_integer())return denied();
+        const auto now=ymcc::desktophud::wallNow();
+        if(a.at("expiresAt")<=now||a.at("expiresAt")>now+5500)return denied();
+        expires=a.at("expiresAt").get<ULONGLONG>();
+    }
+    const auto document=g_radialReadyDocument.load(std::memory_order_acquire);
+    try{
+        const PowerPolicyWriteScope permit(a);
+        const auto current=[&]{return document&&document==g_radialReadyDocument.load(std::memory_order_acquire)&&
+            g_radialEnabled&&g_inputReady.load(std::memory_order_acquire)&&!g_exitRequested.load(std::memory_order_acquire)&&
+            (!write||expires>ymcc::desktophud::wallNow())&&
+            g_radialOverlay.admitsSystemLevel(wheel,nonce,write)&&permit.publicationCurrent();};
+        if(!current())return denied();
+        std::optional<HardwareWriteLease> lease;
+        if(write)lease.emplace("radial.level");
+        if(!current())return denied();
+        if(action=="system.volume")return ymcc::radial::playbackLevel(a,write,current,[](const wchar_t* id){return W2U(id);});
+        return ymcc::radial::brightnessLevel(a,write,current,YM_GUID_YEMAN_SCHEME,YM_GUID_VIDEO_SUBGROUP,YM_GUID_VIDEO_BRIGHTNESS);
+    }catch(const PowerWriteAdmissionRejected&){return denied();}
+}
 static bool radialCloseForPower(const json& a) {
     const auto wheelId=a.value("wheelId",0);
     const auto nonce=a.value("nonce",std::string{});
@@ -110356,6 +111280,7 @@ static void monitorSharedPowerChanged(){
     if(g_gamepadStatusOverlay.enabled())g_gamepadStatusOverlay.reconcilePower(g_hwnd,admitted
         ? ymcc::monitorgamepad::PowerScope{power.generation,power.suspendSerial,power.observedNotificationSequence}
         : ymcc::monitorgamepad::PowerScope{},seedGamepadStatusFrame,power.publicationRevision);
+    if(changed&&g_gamepadStatusOverlay.enabled())gamepadStatusRefreshAccessories(g_hwnd,admitted?gamepadStatusScope(power):StatusScope{});
     // The collector may have parked on a transient UNKNOWN after this
     // Ready was delivered. Wake that waiter without replaying presentation.
     if(!changed&&(!admitted||!g_nativeMonitorPowerWaiting.load(std::memory_order_acquire)))return;
@@ -110394,11 +111319,45 @@ static json radialTouchSourceStatus(){return {
   {"rawRegistered",g_radialRawTouchObserver.installed()},{"rawObservedDevices",g_radialRawTouchObserver.observedDevices()},
   {"rawObservedPackets",g_radialRawTouchObserver.observedReports()},{"rawState",g_radialRawTouchObserver.reason()}};}
 
+static json radialTouchStatusForPower(const json& a){
+    if(!ymcc::radial::userAvailable())return ymcc::radial::unavailableResponse<json>();
+    const auto denied=[] {return json{{"ok",false},{"reason","radial-power-transition"}};};
+    if(!a.contains("powerScope")||!a.contains("powerPublicationRevision")||g_exitRequested.load(std::memory_order_acquire))return denied();
+    try{
+        const PowerPolicyWriteScope permit(a);
+        if(!permit.publicationCurrent())return denied();
+        auto status=radialTouchSourceStatus();
+        // Physical teardown can lag a new Ready publication. Its old observer
+        // cannot report installed or observed contact under the successor.
+        if(!radialTouchObserversCurrent()){
+            status["fullScreenInstalled"]=false;
+            status["rawRegistered"]=false;
+            status["rawObservedDevices"]=0;
+            status["rawObservedPackets"]=0;
+        }
+        if(!permit.publicationCurrent())return denied();
+        status["ok"]=true;
+        appendNativeLifecycleLog("radial-fullscreen-status",status);
+        return status;
+    }catch(const PowerWriteAdmissionRejected&){return denied();}
+}
+
 static void reg_desktop_monitor_hud() {
     ipc_on("radial.testing.configure", [](const json& a)->json {
-      if(!a.is_object() || a.size()!=1 || !a.contains("enabled") || !a["enabled"].is_boolean())
+      if(!a.is_object() || !a.contains("enabled") || !a["enabled"].is_boolean())
         throw std::runtime_error("Invalid wheel testing preference");
-      const bool enabled=ymcc::radial::kUserAvailable && a["enabled"].get<bool>();
+      const bool requested=a["enabled"].get<bool>();
+      const bool cleanup=!requested&&a.size()==1;
+      if(!cleanup&&(a.size()!=3||!a.contains("powerScope")||!a.contains("powerPublicationRevision")))
+        throw std::runtime_error("Invalid wheel testing preference");
+      const auto denied=[] {return json{{"ok",false},{"reason","radial-power-transition"}};};
+      std::optional<PowerPolicyWriteScope> permit;
+      if(!cleanup){
+        try{permit.emplace(a);}catch(const PowerWriteAdmissionRejected&){return denied();}
+        if(g_exitRequested.load(std::memory_order_acquire)||!permit->publicationCurrent())return denied();
+      }
+      const bool enabled=ymcc::radial::kUserAvailable&&requested;
+      const bool wasEnabled=ymcc::radial::userAvailable();
       ymcc::radial::setTestingEnabled(enabled);
       bool stopped=true;
       if(!enabled){
@@ -110406,6 +111365,10 @@ static void reg_desktop_monitor_hud() {
         stopped=radialRetireTouchObservers();
         radialInputIsolationInvalidate();
         g_radialOverlay.shutdown();
+      }
+      if(permit&&!permit->publicationCurrent()){
+        if(enabled&&!wasEnabled)ymcc::radial::setTestingEnabled(false);
+        return denied();
       }
       return {{"ok",stopped},{"enabled",enabled},{"available",enabled},
         {"reason",stopped?"":"触摸监听关闭未确认，请重试"}};
@@ -110471,8 +111434,9 @@ static void reg_desktop_monitor_hud() {
       g_radialEnabled=enabled;g_radialMonitorHold=monitorHold;g_radialFullScreenRequested=requested;g_radialHoldMs=holdMs;
       auto state=radialTouchSourceStatus();state["ok"]=requested?state["fullScreenInstalled"].get<bool>():(rawOk&&promotedOk);
       appendNativeLifecycleLog("radial-fullscreen-configure",state);ipc_emit("radial.source-status",state);return state;});
-    ipc_on("radial.status",[](const json&)->json{if(!ymcc::radial::userAvailable())return ymcc::radial::unavailableResponse<json>();auto state=radialTouchSourceStatus();appendNativeLifecycleLog("radial-fullscreen-status",state);return state;});
+    ipc_on("radial.status",radialTouchStatusForPower);
     ipc_on("radial.request",radialRequestForPower);
+    ipc_on("radial.level",radialSystemLevelForPower);
     ipc_on("radial.create",[radialInitialize](const json&a)->json{return radialCreateForPower(a,radialInitialize);});
     ipc_on("radial.frame",[](const json&a)->json{if(!ymcc::radial::userAvailable())return ymcc::radial::unavailableResponse<json>();return g_radialOverlay.update(a.value("wheelId",0),a.value("nonce",std::string{}),a.at("frame"));});
     ipc_on("radial.keepAlive",[](const json&a)->json{if(!ymcc::radial::userAvailable())return ymcc::radial::unavailableResponse<json>();return g_radialOverlay.renew(a.value("wheelId",0),a.value("nonce",std::string{}));});
@@ -110502,8 +111466,8 @@ static void reg_desktop_monitor_hud() {
                 return {{"powerScope",json::array({power.generation,power.suspendSerial,power.observedNotificationSequence})},
                     {"powerPublicationRevision",power.publicationRevision}};
             },
-            []() noexcept {
-                if(g_gamepadStatusOverlay.enabled())g_gamepadStatusOverlay.checkDesktopStack(true);
+            [](HWND monitor) noexcept {
+                if(g_gamepadStatusOverlay.enabled())g_gamepadStatusOverlay.checkDesktopStack(monitor);
             },&readSharedSystemPower
         });
     };
@@ -110546,11 +111510,23 @@ static void reg_desktop_monitor_hud() {
         g_gamepadStatusOverlay.useDesktopStack();
         g_gamepadStatusOverlay.configure(g_hwnd,true,placement,[](const ymcc::huddrag::Position& p,uint64_t prior,const ymcc::monitorgamepad::PowerScope& scope,
             const ymcc::monitorgamepad::DragPowerPermit& dragPermit){
-            ymcc::sleeppower::SharedPowerV1 power;
-            if(!captureSharedPowerLifecycle(power)||scope!=ymcc::monitorgamepad::PowerScope{
-                power.generation,power.suspendSerial,power.observedNotificationSequence}||!dragPermit.currentFor(power.publicationRevision))return false;
-            try{ipc_emit("monitor.gamepadStatus.placement",{{"x",p.x},{"y",p.y},{"revision",p.revision},
-                {"priorRevision",prior},{"powerScope",scope},{"powerPublicationRevision",dragPermit.publicationRevision}});return true;}
+            const auto owner=g_view.Get();
+            const auto generation=g_webviewGeneration.load(std::memory_order_acquire);
+            const auto navigation=g_webviewNavigationId;
+            const auto current=[&]{
+                if(!owner||g_view.Get()!=owner||!navigation||g_webviewNavigationId!=navigation||
+                    g_webviewGeneration.load(std::memory_order_acquire)!=generation)return false;
+                ymcc::sleeppower::SharedPowerV1 power;
+                if(!captureSharedPowerLifecycle(power)||scope!=ymcc::monitorgamepad::PowerScope{
+                    power.generation,power.suspendSerial,power.observedNotificationSequence}||!dragPermit.currentFor(power.publicationRevision))return false;
+                return true;
+            };
+            if(!current())return false;
+            // This receipt is consumed by the main settings owner only. A
+            // skipped or failed post is not an optimistic placement commit.
+            try{return ipc_post_json(0,{{"event","monitor.gamepadStatus.placement"},{"data",{
+                {"x",p.x},{"y",p.y},{"revision",p.revision},{"priorRevision",prior},
+                {"powerScope",scope},{"powerPublicationRevision",dragPermit.publicationRevision}}}}, {}, nullptr, current);}
             catch(...){return false;}
         },gamepadStatusPowerCurrent,rejectedRevision,scale,appearance);
         if(!rejectedRevision){
@@ -110626,9 +111602,23 @@ static void reg_desktop_monitor_hud() {
         std::optional<PowerPolicyWriteScope> power;
         try{power.emplace(a);}catch(const PowerWriteAdmissionRejected&){return false;}
         auto frame=a.value("frame",json::object());
+        if(!frame.is_object())return false;
+        const auto feedback=frame.find("feedback");
+        if(feedback==frame.end()||!feedback->is_object())return false;
+        bool exactFeedback=false;
+        if(feedback->contains("origin")&&(*feedback)["origin"]=="controller-shortcut"){
+            const auto submittedScope=feedback->find("powerScope"),submittedRevision=feedback->find("powerPublicationRevision");
+            exactFeedback=submittedRevision!=feedback->end();
+            if(submittedScope==feedback->end()||*submittedScope!=a.at("powerScope")||
+               (exactFeedback&&*submittedRevision!=a.at("powerPublicationRevision"))||
+               (!exactFeedback&&feedback->contains("actionId")&&(*feedback)["actionId"]=="power.tdpAdjust")||
+               !ymcc::shortcutActionDeliveryCurrent("input.shortcutFeedback",*feedback,&readSharedSystemPower))return false;
+        }
         frame["occupied"]=g_desktopMonitorHud.occupied(g_monitorNoticeCarrier.display());
         if(!power->publicationCurrent())return false;
-        return g_monitorNoticeCarrier.noticeFrame(a.value("hudId",0),a.value("nonce",std::string{}),frame,[permit=*power]{return permit.current();});
+        return g_monitorNoticeCarrier.noticeFrame(a.value("hudId",0),a.value("nonce",std::string{}),frame,[permit=*power,exactFeedback]{
+            return exactFeedback?permit.publicationCurrent():permit.current();
+        });
     });
     ipc_on("monitorNotice.hide",[](const json&a)->json{return g_monitorNoticeCarrier.noticeHide(a.value("hudId",0),a.value("nonce",std::string{}),a.value("seq",0ULL));});
     ipc_on("monitorNotice.close",[](const json&a)->json{const auto closed=g_monitorNoticeCarrier.close(a.value("hudId",0),a.value("nonce",std::string{}));
@@ -111144,7 +112134,12 @@ static void reg_extras() {
     // Read-only presentation of the SAME capability-bound OEM catalog. No probe,
     // mode/remap write, service action, or virtual-target request is permitted here.
     // Keep oem.keys.get's recording/validation contract unchanged.
-    ipc_on("oem.keys.status", [](const json&) -> json {
+    ipc_on("oem.keys.status", [](const json& args) -> json {
+        const auto denied=[] {return json{{"ok",false},{"reason","oem-status-power-transition"}};};
+        if(!args.contains("powerScope")||!args.contains("powerPublicationRevision"))return denied();
+        std::optional<PowerPolicyWriteScope> permit;
+        try{permit.emplace(args);}catch(const PowerWriteAdmissionRejected&){return denied();}
+        if(!permit->publicationCurrent())return denied();
         const auto& binding = oemUnifiedInputBindingFor(g_machineIdentity.family, g_machineIdentity.deviceClass);
         const std::string captureClass = binding.model ? std::string(binding.model->consumerClass) : g_machineIdentity.deviceClass;
         const OemCatalogRef ref = binding.catalog;
@@ -111196,6 +112191,7 @@ static void reg_extras() {
             {"file","model-adaptation.log"},{"vkScope","current-profile-F10-F24-only"},
             {"paths",json::array({"low-level-non-injected","low-level-injected","raw-input"})},
             {"deviceOriginVerified",false},{"emptyIsAbsenceProof",false},{"inputPolicyChanged",false}};
+        if(!permit->publicationCurrent())return denied();
         appendNativeLifecycleLog("oem-key-usage-query",result);
         return result;
     });
@@ -111205,12 +112201,18 @@ static void reg_extras() {
     // physical-controller dependency (MSI Foundation Service), disables only exact MSI startup
     // tasks/official bridges, and leaves YMCC/InputHost/HidHide untouched.
     // This is not proof that all physical or OEM-key input paths still work.
-    ipc_on("msiControllerShield.get", [](const json&) -> json {
+    ipc_on("msiControllerShield.get", [](const json& args) -> json {
+        const auto expired=[] {return json{{"ok",false},{"reason","shield-power-expired"}};};
+        ymcc::sleeppower::SharedPowerV1 power;
+        if(!captureTdpPowerPublication(args,power))return expired();
+        auto cancellation=observeSharedPowerRevocation(power);
         ymccResolveMachineIdentityOnce();
         const auto input = ymSettingsSection("input");
         const bool requested = msiControllerShieldRequested(input);
         const bool supported = msiClawKnownBoardAuthority() && oemVendorStackMachineSupported();
         const auto runtime = oemVendorStackShieldRuntimeSnapshot();
+        ymcc::sleeppower::SharedPowerV1 live;
+        if(!cancellation||cancellation.cancelled()||!captureTdpPowerPublication(args,live))return expired();
         return {
             {"ok", true},
             {"supported", supported},
@@ -111258,10 +112260,12 @@ static void reg_extras() {
         const auto expired = [&] { return json{{"ok", false}, {"supported", supported},
             {"enabled", msiControllerShieldRequested(ymSettingsSection("input"))}, {"reason", "shield-power-expired"}}; };
         ymcc::sleeppower::SharedPowerV1 power;
-        const auto scope = a.find("powerScope");
-        if (scope == a.end() || !captureTdpPowerScope(*scope, power)) return expired();
+        if (!captureTdpPowerPublication(a, power)) return expired();
         auto cancellation = observeSharedPowerRevocation(power);
-        const auto current = [&] { return cancellation && !cancellation.cancelled() && sharedPowerLifecycleCurrent(power); };
+        const auto current = [&] {
+            ymcc::sleeppower::SharedPowerV1 live;
+            return cancellation && !cancellation.cancelled() && captureTdpPowerPublication(a, live);
+        };
         if (!current()) return expired();
         bool revisionConflict = false;
         if (!ymSettingsSetInputBooleanCas("msiControllerShieldEnabled", enabled, &revisionConflict, current)) {
@@ -111279,6 +112283,7 @@ static void reg_extras() {
             {"mode", "msi-controller-only"}, {"protectedService", "MSI Foundation Service"},
             {"physicalControllerVerified", false}});
         const auto runtime = oemVendorStackShieldRuntimeSnapshot();
+        if (!current()) return expired();
         return {
             {"ok", true}, {"supported", supported}, {"enabled", enabled},
             {"effective", runtime.value("effective", false)},
@@ -112122,11 +113127,16 @@ static void reg_extras() {
     // ── cpu.setCcdMode：全局进程亲和性，0=全核，1..N=仅第 N-1 个 L3 域。
     //    返回可审计的回执：接受、首轮逐进程读回结果与后台刷新分开呈现。──
     ipc_on("cpu.setCcdMode", [](const json& a) -> json {
-        if (!hardwareWriteAllowed())
-            throw std::runtime_error("hardware writes are blocked during power transition");
-        int mode = a.value("mode", 0);
-        if (mode < 0) throw std::runtime_error("mode must be >= 0");
-        CcdTopology t = detectCcdTopology();
+        if (!a.contains("powerScope") || !a.contains("powerPublicationRevision"))
+            throw PowerWriteAdmissionRejected("CCD write requires the originating power publication");
+        const PowerPolicyWriteScope permit(a);
+        const std::function<bool()> current = [&] { return permit.current(); };
+        const auto& modeArg = a.at("mode");
+        if (!modeArg.is_number_integer() || modeArg < 0 || modeArg > 64)
+            throw std::runtime_error("invalid CCD mode");
+        const int mode = modeArg.get<int>();
+        CcdTopology t = detectCcdTopology(current);
+        permit.check();
         if (!ccdTopologySupported(t))
             throw std::runtime_error("CCD topology is not a supported single-group L3 domain set");
         if (mode > (int)t.ccdMasks.size())
@@ -112138,18 +113148,18 @@ static void reg_extras() {
             // One write serialization: the new generation/mask and its first sweep
             // cannot interleave with an older worker sweep.
             std::lock_guard<std::mutex> writeLock(g_ccdWriteMutex);
+            std::vector<ULONG_PTR> masks;
+            for (const auto& s : t.ccdMasks) {
+                ULONG_PTR mask = 0;
+                try { mask = std::stoull(s, nullptr, 16); } catch (...) {}
+                if (mask) masks.push_back(mask);
+            }
+            if (masks.size() != t.ccdMasks.size() || masks.empty())
+                throw std::runtime_error("no usable L3 affinity mask");
             {
                 std::lock_guard<std::mutex> lk(g_ccdMutex);
-                g_ccdMasks.clear();
-                for (auto& s : t.ccdMasks) {
-                    ULONG_PTR m = 0;
-                    try {
-                        m = std::stoull(s, nullptr, 16);
-                    } catch (...) {}
-                    if (m) g_ccdMasks.push_back(m);
-                }
-                if (g_ccdMasks.empty())
-                    throw std::runtime_error("no usable L3 affinity mask");
+                permit.check(); // No mutation of the old policy until the new intent commits.
+                g_ccdMasks = std::move(masks);
                 ++g_ccdLease.generation;
                 g_ccdLease.active = true;
                 g_ccdLease.mode = mode;
@@ -112158,7 +113168,8 @@ static void reg_extras() {
             g_ccdMode.store(mode);
             if (!ccdTakeSnapshot(mode, generation, targetMask))
                 throw std::runtime_error("CCD generation snapshot unavailable");
-            sweep = ccdApplyMode(mode, generation, targetMask);
+            sweep = ccdApplyMode(mode, generation, targetMask, current);
+            g_ccdNeedsFull.store(sweep.staleAborted != 0 || !current());
         }
         // Background refresh is claimed only if the worker actually exists.
         const bool backgroundRefresh = ccdStartWorker();
@@ -112208,6 +113219,7 @@ static void reg_extras() {
         r["lease"] = {{"owner", "native.ccd"}, {"generation", generation},
                       {"mode", mode}, {"active", true}};
         if (!reason.empty()) r["reason"] = reason;
+        permit.check(); // A retired request never publishes a successful receipt.
         return r;
     });
 
@@ -115307,7 +116319,7 @@ static void sgHandheldResumeInputOnWake(const char* reason) {
     });
 }
 
-static void handlePowerResumeNotification(SgWork work, const char* reason, SgWorkItem* originalS4=nullptr) {
+static void handlePowerResumeNotification(SgWork work, const char* reason, SgWorkItem* originalS4=nullptr,bool gameReadyOnly=false) {
     const auto s4Current=[&]{return !originalS4 ||
         (!g_exitRequested.load(std::memory_order_acquire) && originalS4->generation==currentPowerGeneration() &&
          !sgKernelPowerWakePredatesLatestEntry(0,originalS4->wakeOriginal107,nullptr) &&
@@ -115339,7 +116351,7 @@ static void handlePowerResumeNotification(SgWork work, const char* reason, SgWor
     // Any repair retry owns the one PID lease. Automatic signals may not
     // resume it; an explicit user wake cancels the retry and restores it.
     if (sgSleepRetryActive()) {
-        if (work != SgWork::WakeSuspend) {
+        if (work != SgWork::WakeSuspend || gameReadyOnly) {
             stopPowerResumeWatchdog();
             traceLog("sleep retry signal queued reason=%s generation=%llu",
                      reason ? reason : "unknown", generation);
@@ -115392,7 +116404,7 @@ static void handlePowerResumeNotification(SgWork work, const char* reason, SgWor
         // A user-confirmed wake must still cancel the automatic re-sleep
         // observation even when native/frontend recovery already committed.
         if (originalS4) deliverS4();
-        else if (work != SgWork::WakeAutomatic)
+        else if (work != SgWork::WakeAutomatic && !gameReadyOnly)
             sgQueueWork(work, generation);
         return;
     }
@@ -115446,7 +116458,7 @@ static void handlePowerResumeNotification(SgWork work, const char* reason, SgWor
     // commit, retaining the earlier broadcast receipt for S0 early-return paths.
     consume("msi-resolved-wake-observation",[&]{msiVisibilityObserverNoteResume(generation);});
     if(originalS4)deliverS4();
-    else sgQueueWork(work, generation);
+    else sgQueueWork(work, generation,0,nullptr,nullptr,gameReadyOnly);
 }
 
 static bool sgIgnoreSupersededModernStandbyIntent(ULONGLONG eventFileTime,const char* stage) {
@@ -115832,7 +116844,7 @@ struct SgSuspendAdmission {
     ULONGLONG receiptTick=0;
     std::optional<ULONGLONG> duplicateAgeMs;
     bool receiptClock=false;
-    bool repeatsConfirmedSuspending=false;
+    bool repeatsConfirmedSuspend=false;
     bool ignored() const {
         return kind==SgSuspendAdmissionKind::Duplicate || kind==SgSuspendAdmissionKind::QueryResuming;
     }
@@ -115865,15 +116877,17 @@ static SgSuspendAdmission sgAdmitSuspendNotification(const ymcc::sleeppower::Dis
         (phase==PowerLifecycle::Suspending || phase==PowerLifecycle::Resuming))
         admission.kind=phase==PowerLifecycle::Suspending ?
             SgSuspendAdmissionKind::QuerySuspending : SgSuspendAdmissionKind::QueryResuming;
-    else if(phase==PowerLifecycle::Suspending && g_sgConfirmedSuspendGeneration==currentPowerGeneration() &&
+    else if((phase==PowerLifecycle::Suspending || phase==PowerLifecycle::Suspended) &&
+        g_sgConfirmedSuspendGeneration==currentPowerGeneration() &&
         g_sgConfirmedSuspendReceiptSequence && admission.receiptTick &&
         receipt.sequence>g_sgConfirmedSuspendReceiptSequence &&
         receipt.precedingResumeSequence<g_sgConfirmedSuspendReceiptSequence){
         // A second transport delivery must not advance a still-confirmed
-        // generation merely because UI work took longer than the age window.
+        // generation merely because delivery exceeded the age window. A bare
+        // suspend may already be Suspended without an associated SleepTask.
         // A wake observed before this receipt (even unclaimed) vetoes this
         // rule; a wake observed afterwards is not evidence between the two.
-        admission.repeatsConfirmedSuspending=true;
+        admission.repeatsConfirmedSuspend=true;
         admission.kind=SgSuspendAdmissionKind::Duplicate;
     }
     else if((phase==PowerLifecycle::Suspended && g_sgTask.generation==currentPowerGeneration()) ||
@@ -115901,7 +116915,7 @@ static bool sgIgnoreLateSuspendNotification(const SgSuspendAdmission& admission)
     }
     if(admission.kind==SgSuspendAdmissionKind::Duplicate){
         sgRecordFact("power-suspend-ignored", {
-            {"reason", admission.repeatsConfirmedSuspending ? "confirmed-suspending-no-intervening-resume" : "shared-suspend-duplicate"},
+            {"reason", admission.repeatsConfirmedSuspend ? "confirmed-suspend-no-intervening-resume" : "shared-suspend-duplicate"},
             {"ageMs", admission.duplicateAgeMs ? json(*admission.duplicateAgeMs) : json(nullptr)},
             {"ageClock", admission.receiptClock ? "process-receipt" : "ui-dispatch"},
             {"generation", currentPowerGeneration()},
@@ -117064,9 +118078,13 @@ static void sgPostKernelWake(HWND window,unsigned long long generation,ULONGLONG
            !originalWake||originalWake>sgNowFileTime())return;
         const auto entry=g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire);
         const auto boundary=g_sleepPowerDispatch.latestSleepBoundary();
-        const auto superseded=[&](ULONGLONG at){
+        const auto superseded=[&](ULONGLONG at,WPARAM reason){
             if(intent)return entry>at||at<=g_sgClosedSleepIntentFileTime.load(std::memory_order_acquire);
-            return (fanEntry ? !sgKernelControlSuspendEntryCurrent(generation,at) : entry>=at) ||
+            // Windows can stamp the S0-to-S4 handoff and its entry in the same tick.
+            // Preserve the direct handler's equality rule only for this veto, not a wake.
+            const bool handoff=message==WM_SG_S0_WAKE&&reason==20;
+            return (fanEntry ? !sgKernelControlSuspendEntryCurrent(generation,at) :
+                    (entry>at||(!handoff&&entry==at))) ||
                 (boundary && boundary.fileTime100ns>at);
         };
         // A late PBT suspend can belong to the retry that produced this manual
@@ -117076,11 +118094,11 @@ static void sgPostKernelWake(HWND window,unsigned long long generation,ULONGLONG
             return message==WM_SG_S0_WAKE&&reason==1&&entry&&entry<at&&
                 boundary.type==PBT_APMSUSPEND&&boundary.fileTime100ns>at;
         };
-        const bool behindBoundary=superseded(originalWake);
+        const bool behindBoundary=superseded(originalWake,argument);
         if(behindBoundary&&!mayBeLateRetry(originalWake,argument))return;
         // A manual exit wins only within its own sleep cycle.
         if(pending.generation==generation&&!matchesRetainedReceipt){
-            const bool pendingBehindBoundary=superseded(pending.originalWake);
+            const bool pendingBehindBoundary=superseded(pending.originalWake,pending.argument);
             if(behindBoundary&&!pendingBehindBoundary)return;
             if(behindBoundary==pendingBehindBoundary&&
                (!pendingBehindBoundary||mayBeLateRetry(pending.originalWake,pending.argument))){
@@ -117142,8 +118160,9 @@ static void sgRedeliverS4Wake(HWND window) {
         if(!wake.generation||wake.generation!=currentPowerGeneration()||g_exitRequested.load(std::memory_order_acquire))return;
         const auto boundary=g_sleepPowerDispatch.latestSleepBoundary();
         const auto entry=g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire);
+        const bool handoff=wake.message==WM_SG_S0_WAKE&&wake.argument==20;
         if(wake.message==WM_FAN_KERNEL_POWER_FACT ? !sgKernelControlSuspendEntryCurrent(wake.generation,wake.originalWake) :
-            entry>=wake.originalWake)return;
+            (entry>wake.originalWake||(!handoff&&entry==wake.originalWake)))return;
         if(wake.message==WM_SG_S0_WAKE&&sgKernelEventSupersededByS4(wake.generation,wake.originalWake))return;
         if(boundary&&(!boundary.fileTime100ns||boundary.fileTime100ns>wake.originalWake)){
             if(wake.message!=WM_SG_S0_WAKE||wake.argument!=1||!entry||!boundary.fileTime100ns||
@@ -117594,7 +118613,15 @@ static DWORD WINAPI sgKernelPowerEventCallback(EVT_SUBSCRIBE_NOTIFY_ACTION actio
     const bool entryAuthority=entering&&callbackGeneration==publicationGeneration&&
         !ymcc::sleeppower::isKernelDisplayIdleEntry(reason);
     // A hibernate handoff vetoes repair but only the later 107 completes recovery.
-    const bool publishWakeFact=originalTimeValid&&(entryAuthority||(s0Exit&&reason>=0&&reason!=20)||hibernateWake);
+    const auto s0AfterNativeBoundary=[&]{
+        const auto boundary=g_sleepPowerDispatch.latestSleepBoundary();
+        // A successor may already have a Native Suspend receipt but no 506.
+        // An untimed receipt cannot qualify an exit, unlike no receipt at all.
+        return boundary.sequence==g_sleepPowerDispatch.observedSleepBoundarySequence()&&
+            (!boundary||(boundary.fileTime100ns&&eventFileTime>boundary.fileTime100ns));
+    };
+    const bool publishWakeFact=originalTimeValid&&(entryAuthority||
+        (s0Exit&&reason>=0&&reason!=20&&s0AfterNativeBoundary())||hibernateWake);
     if (publishWakeFact && (!entering||callbackGeneration==currentPowerGeneration()) &&
         ymcc::sleeppower::nativeWakeFacts.kernel(callbackGeneration,
             eventId,reason,targetState,eventFileTime,observedAt))
@@ -117608,7 +118635,7 @@ static DWORD WINAPI sgKernelPowerEventCallback(EVT_SUBSCRIBE_NOTIFY_ACTION actio
     // Steam receives a notification; it creates no second native event store.
     // Its worker is armed only by the subsequent UI-thread final wake handling.
     if (publishWakeFact) observe("steam-wake", [&] {
-        if(callbackGeneration!=currentPowerGeneration())return;
+        if(callbackGeneration!=currentPowerGeneration()||(s0Exit&&!s0AfterNativeBoundary()))return;
         sleepRecoveryAutoRecordKernelWake(callbackGeneration, eventId, reason,
             targetState, eventFileTime);
     });
@@ -117629,8 +118656,15 @@ static DWORD WINAPI sgKernelPowerEventCallback(EVT_SUBSCRIBE_NOTIFY_ACTION actio
 
 // UI hints only request an off-thread read. The original event is still the
 // only input that reaches the shared wake handlers.
-static void sgProbeMissingKernelWake() noexcept {
-    struct Request {SgOriginalWakeDelivery delivery;ULONGLONG due;bool followup;std::optional<ULONGLONG> queuedHint{};};
+static void sgProbeMissingKernelWake(ULONGLONG releasedSuspendSequence=0,bool displayHint=false) noexcept {
+    struct HeldDisplayHint {ULONGLONG entry,sequence,fileTime,tick;};
+    struct Request {
+        SgOriginalWakeDelivery delivery;
+        ULONGLONG due;
+        bool followup;
+        std::optional<ULONGLONG> queuedHint{};
+        ULONGLONG deferredDisplaySuspendSequence=0;
+    };
     static constexpr auto hasCompletedHibernate=[](const SgOriginalWakeDelivery& delivery){
         const auto completed=ymcc::sleeppower::nativeWakeFacts.snapshot().completedResume;
         return completed.generation==delivery.generation&&completed.eventId==107&&
@@ -117638,6 +118672,7 @@ static void sgProbeMissingKernelWake() noexcept {
     };
     static std::mutex probeMutex;
     static std::optional<Request> pending;
+    static std::optional<HeldDisplayHint> heldDisplay;
     static std::array<ULONGLONG,4> lastScope{};
     static ULONGLONG lastAttemptTick=0;
     static std::optional<ULONGLONG> hintDuringPrimaryRead;
@@ -117646,16 +118681,33 @@ static void sgProbeMissingKernelWake() noexcept {
     static bool reading=false;
     try {
         const auto entry=g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire);
-        if(!entry||g_exitRequested.load(std::memory_order_acquire)||g_sleepPowerDispatch.pendingSuspend())return;
+        if(!entry||g_exitRequested.load(std::memory_order_acquire))return;
         const auto boundary=g_sleepPowerDispatch.latestSleepBoundary();
         if(boundary&&!boundary.fileTime100ns)return;
-        const auto tick=GetTickCount64();
+        auto tick=GetTickCount64();
+        std::lock_guard lock(probeMutex);
+        if(boundary.sequence!=g_sleepPowerDispatch.observedSleepBoundarySequence())return;
+        if(g_sleepPowerDispatch.pendingSuspend()){
+            // Keep the display edge that would otherwise be lost while the
+            // ordered Suspend receipt owns the gate. No read or wake yet.
+            if(displayHint&&!releasedSuspendSequence&&boundary.type==PBT_APMSUSPEND&&boundary.fileTime100ns&&
+               (!heldDisplay||heldDisplay->sequence!=boundary.sequence||heldDisplay->entry!=entry))
+                heldDisplay.emplace(HeldDisplayHint{entry,boundary.sequence,boundary.fileTime100ns,tick});
+            return;
+        }
+        if(releasedSuspendSequence){
+            const auto hint=std::exchange(heldDisplay,std::nullopt);
+            if(!hint||hint->sequence!=releasedSuspendSequence||hint->sequence!=boundary.sequence||
+               hint->fileTime!=boundary.fileTime100ns||hint->entry!=entry||tick<hint->tick||tick-hint->tick>=2000)return;
+            // The exact accepted Suspend may advance generation/serial. Bind
+            // to its now-current scope, but keep the original hint deadline.
+            tick=hint->tick;
+        } else heldDisplay.reset();
         SgOriginalWakeDelivery delivery{currentPowerGeneration(),entry,boundary.sequence,boundary.fileTime100ns,
             g_sharedPowerSuspendSerial.load(std::memory_order_acquire)};
         // A recorded S0 exit can precede a later S4 restore in the same scope.
         if(hasCompletedHibernate(delivery))return;
         const std::array scope{delivery.generation,entry,boundary.sequence,delivery.suspendSerial};
-        std::lock_guard lock(probeMutex);
         const bool followup=scope==lastScope&&tick>=lastAttemptTick&&tick-lastAttemptTick<2000;
         if(!sgOriginalWakeDeliveryCurrent(delivery))return;
         if(followup&&!readCanFollowup){
@@ -117735,12 +118787,13 @@ static void sgProbeMissingKernelWake() noexcept {
                         {"outcome",delivery.admission==Admission::Accepted?"original-wake-found":
                             classicEvidence?(result.fact.target==-1?"unclassified-classic-resume-veto":"classic-resume-evidence-only"):duplicate?"duplicate-s0-exit":
                             recovered?"original-wake-rejected":result.error?"read-failed":"no-matching-original-wake"},
-                        {"callbackGeneration",delivery.generation},{"detailLogsRequired",false},{"mandatoryEvidence",true}});
+                        {"callbackGeneration",delivery.generation},{"deferredDisplaySuspendSequence",request->deferredDisplaySuspendSequence},
+                        {"detailLogsRequired",false},{"mandatoryEvidence",true}});
                 } catch (...) {}
             }
         }))return;
         reading=true;
-        pending.emplace(Request{std::move(delivery),tick+2000,followup});
+        pending.emplace(Request{std::move(delivery),tick+2000,followup,{},releasedSuspendSequence});
         lastScope=scope;
         lastAttemptTick=tick;
         readCanFollowup=false;
@@ -117936,6 +118989,7 @@ static bool commitPowerResume(unsigned long long generation, const char* source,
         {"generation",generation},{"suspendSerial",suspendSerial},{"notificationSequence",notification},
         {"sleepBoundarySequence",receipt.boundary.sequence},{"readyTicket",receipt.ticket},
         {"originalWakeFileTime100ns",receipt.boundary.originalWakeFileTime},
+        {"readyReceiptOrigin",receipt.originName()},
         {"source",source?source:"unknown"},{"wakeClassificationGateOpenBeforeCommit",wakeClassificationGateOpenBeforeCommit},
         {"inputRestartRequested",restartInput},{"fanOnly",fanOnly},{"mandatoryEvidence",true}
     });}catch(...){}
@@ -118130,23 +119184,30 @@ static LRESULT gamepadDispatchRawInput(HWND h, WPARAM w, LPARAM l) {
 
 // Windows events, existing monitor samples and bounded recovery share one owner.
 // TDP dispatch never queries the supply or creates a second polling loop.
-static bool ipc_emit_power_source_edge(const char* event,json receipt,const ymcc::sleeppower::SharedPowerV1& scope) {
+static bool ipc_emit_power_source_wire(const char* event,json receipt,const ymcc::sleeppower::SharedPowerV1& scope,bool sourceEdge) {
     const auto current=[&]{return ymcc::sleeppower::powerObservationCurrent(&readSharedSystemPower,scope);};
-    if(!ipc_view_for_child(0)||!current())return false;
+    if((sourceEdge&&!ipc_view_for_child(0))||!current())return false;
     const json message={{"event",event},{"data",receipt}};
-    receipt["eventType"]="AcDcChanged";
-    const json compatibility={{"event","power.acDcChanged"},{"data",receipt}};
+    json compatibility;
+    if(sourceEdge){
+        receipt["eventType"]="AcDcChanged";
+        compatibility={{"event","power.acDcChanged"},{"data",std::move(receipt)}};
+    }
     std::vector<int> children;
     children.reserve(g_children.size());
     for(const auto& [id,cw]:g_children)if(cw&&cw->view)children.push_back(id);
-    if(!ipc_post_json(0,message,{},nullptr)||!current())return false;
-    (void)ipc_post_json(0,compatibility,{},nullptr);
+    // The original observation must survive serialization and UTF-16 conversion
+    // for each receiver, including the compatibility event and heartbeat.
+    std::optional<std::wstring> primaryWire,compatibilityWire;
+    if(!ipc_post_json(0,message,{},&primaryWire,current)&&sourceEdge)return false;
+    if(!current())return false;
+    if(sourceEdge)(void)ipc_post_json(0,compatibility,{},&compatibilityWire,current);
     for(const int id:children){
         if(!current())return false;
         if(!ipc_view_for_child(id))continue;
-        (void)ipc_post_json(id,message,{},nullptr);
+        (void)ipc_post_json(id,message,{},&primaryWire,current);
         if(!current())return false;
-        if(ipc_view_for_child(id))(void)ipc_post_json(id,compatibility,{},nullptr);
+        if(sourceEdge&&ipc_view_for_child(id))(void)ipc_post_json(id,compatibility,{},&compatibilityWire,current);
     }
     return current();
 }
@@ -118158,9 +119219,9 @@ static bool emitScopedPowerSource(const char* event,json receipt,const ymcc::sle
     receipt["generation"]=scope.generation;
     receipt["suspendSerial"]=scope.suspendSerial;
     receipt["observedNotificationSequence"]=scope.observedNotificationSequence;
-    if(std::string_view(event)!="power.sourceHeartbeat")return ipc_emit_power_source_edge(event,std::move(receipt),scope);
-    ipc_emit(event,receipt);
-    return true;
+    if(std::string_view(event)!="power.sourceHeartbeat")return ipc_emit_power_source_wire(event,std::move(receipt),scope,true);
+    UiCostIpcScope ipcCost(event);
+    return ipc_emit_power_source_wire(event,std::move(receipt),scope,false);
 }
 
 static bool acceptAcDcSource(HWND h, const ymcc::powerSource::Snapshot& state, const char* source,
@@ -118940,12 +120001,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             } catch (...) {}
         }
         return 0;
-    case ymcc::screenpads::kSummonMessage:
+    case ymcc::screenpads::kSummonMessage: {
+        ymcc::sleeppower::SharedPowerV1 power;
+        if(!ymcc::screenpads::takeSummonClick(static_cast<UINT_PTR>(w),power))return 0;
         ymcc::screenpads::release();
         // Match LB+RB's default restore/reflow path. Forcing SW_MAXIMIZE here
         // overrides full-height right docking and desynchronizes the layout.
-        nativeYmccShortcutEmit("window.summon",0);
+        if(!g_exitRequested.load()&&!g_shortcutRecordingActive.load()&&!radialHasInputOwner()&&
+           ymcc::screenpads::summonPowerCurrent(power))
+            nativeYmccShortcutSummon(focusCaptureForegroundTarget(),false,nullptr,{},nullptr,&power,true);
         return 0;
+    }
     case ymcc::screenpads::kRefreshMessage: {
         const ymcc::screenpads::ProfileBank bank(ymSettingsSection("screenTouchpads"));
         const int profile=ymcc::screenpads::activeProfile.load();
@@ -118986,8 +120052,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         const bool edge = h == g_hwnd && std::exchange(presented,visible)!=visible && !g_gameOverlaySurface;
         const bool admitted = edge && !g_customTouchEditorWindowTransfer && g_webviewReady &&
             !g_webviewRecoveryInProgress && captureSharedPowerLifecycle(power);
+        const auto shown = edge && !visible ? g_desktopMouseOrdinarySummon : DesktopMouseOrdinarySummon{};
         const auto result = DefWindowProcW(h, m, w, l);
-        if (edge && visible == (IsWindowVisible(h) && !IsIconic(h))) keyFeedbackOrdinaryWindowChanged(visible,power,admitted);
+        if (edge && visible == (IsWindowVisible(h) && !IsIconic(h))) {
+            // The ordinary surface can disappear without a useful foreground
+            // hook edge. Reuse the confirmed visibility and the existing worker;
+            // do not claim input or bypass a still-current overlay or summon.
+            if (!visible && h == g_hwnd && !g_gameOverlaySurface) desktopMouseOrdinaryPresentationHidden(h,shown);
+            keyFeedbackOrdinaryWindowChanged(visible,power,admitted);
+        }
         return result;
     }
 
@@ -119553,9 +120626,20 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     if(identity&&identity->presence==1&&!g_exitRequested.load(std::memory_order_acquire)&&
                         !g_aiFanMockSession.isolated&&captureSharedPowerLifecycle(power)) {
                         auto state=g_steamModeObserver.tryMediaNoticeState(identity->session,power);
-                        if(state.is_object()&&sharedPowerLifecycleCurrent(power)&&
-                            identity==view.identitySnapshot()&&!g_exitRequested.load(std::memory_order_acquire))
-                            packet.at("data").emplace("mediaStateV1",std::move(state));
+                        if(state.is_object()) {
+                            bool retired=false;
+                            const std::function<bool()> current=[&]() noexcept {
+                                retired=g_exitRequested.load(std::memory_order_acquire)||g_aiFanMockSession.isolated||
+                                    !sharedPowerLifecycleCurrent(power)||identity!=view.identitySnapshot();
+                                return !retired;
+                            };
+                            auto& detail=packet.at("data");
+                            if(current()&&detail.emplace("mediaStateV1",std::move(state)).second) {
+                                (void)ipc_post_json(0,packet,{},nullptr,current);
+                                if(!retired)continue; // No fallback for actual transport refusal.
+                                detail.erase("mediaStateV1"); // Preserve the original passive readback notice.
+                            }
+                        }
                     }
                 } catch (...) {} // Still deliver the original notice on a miss.
             }
@@ -119679,7 +120763,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (!sgShouldKeepInputDuringStandby())
             ipc_emit("gamepad.restart", {{"generation", generation}});
             if (readyCurrent())
-                ipc_emit_power_resume_ready(generation,receipt.boundary.suspendSerial,notification,sgHibernateAvailable());
+                ipc_emit_power_resume_ready(generation,receipt.boundary.suspendSerial,notification,sgHibernateAvailable(),ticket);
         }
         return 0;
     }
@@ -120208,8 +121292,23 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             ipc_emit("game.rules.changed", snapshot);
         }
-        if (!receipt->cancellation->cancelled() && summonRegistrationCurrent(receipt->generation, receipt->power))
-            ipc_emit("gamepad.summon.result", receipt->result);
+        const std::function<bool()> current=[&]{
+            return !receipt->cancellation->cancelled() && summonRegistrationCurrent(receipt->generation,receipt->power);
+        };
+        if (!current()) return 0;
+        UiCostIpcScope ipcCost("gamepad.summon.result");
+        const json message={{"event","gamepad.summon.result"},{"data",std::move(receipt->result)}};
+        // Keep the committed rules notification above independent. The summon
+        // receipt is transient and must retain its own lease through WebView delivery.
+        std::vector<int> receivers;
+        receivers.reserve(g_children.size()+1);
+        if (g_view) receivers.push_back(0);
+        for (const auto& [id,cw]:g_children) if (cw && cw->view) receivers.push_back(id);
+        std::optional<std::wstring> wire;
+        for (const auto id:receivers) {
+            if (!current()) break;
+            (void)ipc_post_json(id,message,{},&wire,current);
+        }
         return 0;
     }
     case WM_GAMEPAD_SERIAL_EVENT: {
@@ -120232,16 +121331,43 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 (!event->actionPower || event->actionPower==currentPowerGeneration()) &&
                 GamepadSerialEvent::currentRevision(event->actionRevision) &&
                 ymcc::shortcutActionDeliveryCurrent(event->event,event->data,&readSharedSystemPower) &&
+                (event->event!="controller.axisCalibration.changed"||axisCalibrationRuntime::watchDeliveryCurrent(event->data)) &&
                 (event->event!="input.shortcutFeedback"||radialShortcutFeedbackDocumentCurrent(event->data))) {
                 if (event->event == "gyro.telemetry") {
                     if (event->gyroTelemetry) {
                         ipc_emit_owned_gyro_record(std::move(*event->gyroTelemetry));
-                    } else {
-                        ipc_emit_owned_gyro_telemetry(std::move(event->event), std::move(event->data));
-                    }
+                    } // An unscoped JSON frame cannot borrow the current sleep publication.
                 } else if(event->event=="radial.summon-request"){
-                    if(radialSummonDeliveryCurrent(event->data))
-                        ipc_post_json(0,{{"event",event->event},{"data",std::move(event->data)}});
+                    if(radialSummonDeliveryCurrent(event->data)) {
+                        const json message={{"event",event->event},{"data",std::move(event->data)}};
+                        // Conversion may outlive the original sleep scope or document.
+                        (void)ipc_post_json(0,message,{},nullptr,[&]{
+                            return !g_exitRequested.load(std::memory_order_acquire) &&
+                                radialSummonDeliveryCurrent(message.at("data"));
+                        });
+                    }
+                } else if(event->event=="input.shortcutFeedback"){
+                    ipc_emit_shortcut_feedback(event->data,event->actionRevision);
+                } else if(event->event=="controller.axisCalibration.changed"&&event->data.contains("observerId")) {
+                    UiCostIpcScope ipcCost("controller.axisCalibration.changed");
+                    const json message={{"event",event->event},{"data",std::move(event->data)}};
+                    const std::function<bool()> current=[&]{
+                        return !g_exitRequested.load(std::memory_order_acquire) &&
+                            (!event->actionPower||event->actionPower==currentPowerGeneration()) &&
+                            GamepadSerialEvent::currentRevision(event->actionRevision) &&
+                            axisCalibrationRuntime::watchDeliveryCurrent(message.at("data"));
+                    };
+                    // Only transient watch frames use this gate; Center / Apply
+                    // still settle their own receipts. No observer lock spans COM.
+                    std::vector<int> receivers;
+                    receivers.reserve(g_children.size()+1);
+                    if(g_view)receivers.push_back(0);
+                    for(const auto& [id,cw]:g_children)if(cw&&cw->view)receivers.push_back(id);
+                    std::optional<std::wstring> wire;
+                    for(const auto id:receivers){
+                        if(!current())break;
+                        (void)ipc_post_json(id,message,{},&wire,current);
+                    }
                 } else {
                     ipc_emit(event->event, std::move(event->data));
                 }
@@ -120950,6 +122076,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if(!resumeSuperseded&&(receipt.type==PBT_APMRESUMEAUTOMATIC||receipt.type==PBT_APMRESUMESUSPEND||
                    receipt.type==PBT_APMRESUMECRITICAL))
                     sgProbeMissingKernelWake();
+                else if(releasedSuspend&&receipt.type==PBT_APMSUSPEND&&
+                        suspendDisposition==ymcc::sleeppower::Dispatch::SuspendDisposition::Accepted)
+                    sgProbeMissingKernelWake(receipt.sequence);
             }
         } sharedPowerDeliveryCompletion{h,powerReceipt};
         const auto suspendAdmission = w==PBT_APMSUSPEND ?
@@ -121081,7 +122210,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 inputCaptureSessionDisplayPowerChanged(state);
                 sgAbnormalDisplay(state);
                 sgObserveEntryFailureDisplay(state,"session-display");
-                if(state==1&&before!=1)sgProbeMissingKernelWake();
+                if(state==1&&before!=1)sgProbeMissingKernelWake(0,true);
             }
             else if (IsEqualGUID(pbs->PowerSetting, YM_GUID_ACDC_POWER_SOURCE) &&
                 pbs->DataLength >= sizeof(DWORD)) {
@@ -121116,7 +122245,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (g_idleSessionDisplayState.load(std::memory_order_acquire)<0){
                     if(on==1)desktopMouseNoteDisplayRelit(previous,on);
                     sgObserveEntryFailureDisplay(on?1:0,"legacy-monitor");
-                    if(on&&previous!=1)sgProbeMissingKernelWake();
+                    if(on&&previous!=1)sgProbeMissingKernelWake(0,true);
                 }
             }
         }
@@ -127170,20 +128299,25 @@ static json screenTouchpadsWireSelfTest() {
     for(const char* persona:{"steamdeck","dualsense-edge","elite"}) {
         inputHostBeginBuildPersona(persona);const int profile=ymcc::screenpads::profileIndex(persona);
         auto cfg=ymcc::screenpads::profileDefault(profile);cfg.specialEnabled=cfg.rearEnabled=true;cfg.enabled=false;
+        const bool steamDeck=profile==1;
+        // Steam Deck menu touches take the direct route; select native report keys for the other personas.
+        if(!steamDeck)cfg.standaloneSpecialMode=ymcc::screenpads::StandaloneSpecialMode::Off;
         ymcc::screenpads::setContext(persona,true);ymcc::screenpads::configure(cfg,profile);
         const int count=ymcc::controllerPersona::motionTouchOutput(persona)?64:2;
         for(int mask=0;mask<count;mask++) {
             ymcc::screenpads::buttonsRelease();
             for(int bit=0;bit<6;bit++)if(mask&(1<<bit))ymcc::screenpads::buttonEvent(bit+1,100+bit,0,30,20,100,54);
             FocusFrameContent c;c.screenButtons=ymcc::screenpads::buttonSnapshot();
-            if(c.screenButtons!=(unsigned)mask)return {{"ok",false},{"reason","native-button-state"}};
+            const unsigned wireMask=steamDeck?unsigned(mask)&~3u:unsigned(mask);
+            if(c.screenButtons!=wireMask)return {{"ok",false},{"reason","native-button-state"},
+                {"persona",persona},{"requestedMask",mask},{"expectedMask",wireMask},{"observedMask",c.screenButtons}};
             if(profile!=3 && (mask&1)){c.touchpads.present=true;c.touchpads.left={true,true,-12345,23456,32767};}
             const auto frame=focusIsolationAssembleFrame(c);
             const auto text=inputHostBuildSubmitFrameText(frame,"screen-button-fixture-"+std::to_string(mask),mask+1,mask+1,mask+1,
                 inputHostCanonicalFrameHash(0,0.f,0.f,0.f,0.f,0.f,0.f),"pair-unproven-safe-zero");
             const auto parsed=json::parse(text);if(parsed.dump()!=text)return {{"ok",false},{"reason","screen-buttons-optimized-json-parity"}};
-            if(mask==0 && parsed.contains("screenButtons"))return {{"ok",false},{"reason","button-idle-added-field"}};
-            screenButtonMessages.push_back({{"persona",persona},{"mask",mask},{"message",text}});
+            if(wireMask==0 && parsed.contains("screenButtons"))return {{"ok",false},{"reason","button-idle-added-field"}};
+            screenButtonMessages.push_back({{"persona",persona},{"requestedMask",mask},{"mask",wireMask},{"message",text}});
         }
         ymcc::screenpads::buttonsRelease();inputHostEndBuildPersona();
     }
@@ -127962,6 +129096,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int ns) {
         const int profile=ymcc::screenpads::activeProfile.load();
         ymcc::screenpads::quickAccessCapture=nativeScreenQuickAccessCapture;
         ymcc::screenpads::standaloneSubmit=nativeScreenStandaloneSubmit;
+        ymcc::screenpads::specialVisualEdge=gamepadStatusScreenSpecial;
         ymcc::screenpads::ownerPowerCapture=&captureSharedPowerLifecycle;
         ymcc::screenpads::ownerPowerCurrent=&sharedPowerLifecycleCurrent;
         ymcc::screenpads::inputPowerAllowed=[] {

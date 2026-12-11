@@ -18,7 +18,8 @@ static bool nativeKeyboardSequenceOwnsKey(WORD key) {
 class NativeKeyboardSequenceOwner {
     struct Slot {
         ymcc::keyboardSequence::Engine engine;std::function<bool()> current;
-        unsigned long long power=0,revision=0;
+        ymcc::sleeppower::SharedPowerV1 power;
+        unsigned long long revision=0;
         bool looping=false,stopRequested=false,sentDown=false,reportedStart=false,reportedFailure=false;
     };
     std::mutex mutex_;std::condition_variable cv_;std::thread worker_;
@@ -43,10 +44,11 @@ class NativeKeyboardSequenceOwner {
             const auto now=GetTickCount64();if(stopping_&&!stopAt)stopAt=now;
             for(auto it=slots_.begin();it!=slots_.end();) {
                 auto& slot=it->second;bool allowed=false;
-                try {allowed=!stopping_&&!releaseBlocked()&&slot.current&&slot.current();}catch(...){}
+                try {allowed=!stopping_&&!releaseBlocked()&&slot.current&&slot.current()&&sharedPowerLifecycleCurrent(slot.power);}catch(...){}
                 const bool wasActive=slot.engine.active();
                 bool sendFailed=false;
                 slot.engine.tick(now,allowed,[&](auto key,bool up){
+                    if(!up&&!sharedPowerLifecycleCurrent(slot.power))return false;
                     const bool shared=!up&&owners_.count({static_cast<WORD>(key.vk),key.extended});
                     const bool ok=send(key,up);
                     sendFailed|=!ok;
@@ -56,7 +58,10 @@ class NativeKeyboardSequenceOwner {
                 const bool done=!slot.engine.active()&&!slot.engine.pending();
                 const auto feedback=[&](const char* state,const char* message){
                     try {
-                        if(slot.current&&slot.current())nativeShortcutFeedback("keyboard.sequence",state,"键盘动作",message,json::object(),slot.power,slot.revision);
+                        if(slot.current&&slot.current()){
+                            const auto scope=json::array({slot.power.generation,slot.power.suspendSerial,slot.power.observedNotificationSequence});
+                            nativeShortcutFeedback("keyboard.sequence",state,"键盘动作",message,json::object(),slot.power.generation,slot.revision,&scope);
+                        }
                     } catch (...) {} // Feedback cannot interfere with key release.
                 };
                 if(allowed&&!slot.reportedFailure) {
@@ -85,8 +90,8 @@ class NativeKeyboardSequenceOwner {
 public:
     ~NativeKeyboardSequenceOwner(){stop();}
     bool submit(const std::string& id,const ymcc::keyboardSequence::Plan& plan,std::function<bool()> current,
-        unsigned long long power,unsigned long long revision) {
-        std::lock_guard<std::mutex> lock(mutex_);if(stopping_||releaseBlocked())return false;
+        const ymcc::sleeppower::SharedPowerV1& power,unsigned long long revision) {
+        std::lock_guard<std::mutex> lock(mutex_);if(stopping_||releaseBlocked()||!sharedPowerLifecycleCurrent(power))return false;
         auto it=slots_.find(id);if(it==slots_.end()){if(slots_.size()>=16)return false;it=slots_.emplace(id,Slot{}).first;}
         auto& slot=it->second;
         const bool stoppingLoop=slot.engine.active()&&plan.toggle;
@@ -136,7 +141,11 @@ static bool nativeKeyboardSequenceDispatch(const NativeKeyboardShortcutRule& rul
     };
     const bool queued=nativeYmccShortcutSubmit([id,plan,current,receipt,power,actionRevision]() mutable {
         if(!current()){receipt("keyboard-worker-context",false);return;}
-        const bool accepted=g_nativeKeyboardSequenceOwner.submit(id,plan,current,power,actionRevision);
+        const auto source=g_gamepadSerialReady;
+        if(source.generation!=power||!sharedPowerLifecycleCurrent(source)){
+            receipt("keyboard-worker-context",false);return;
+        }
+        const bool accepted=g_nativeKeyboardSequenceOwner.submit(id,plan,current,source,actionRevision);
         receipt("keyboard-worker-submit",accepted);
         if(!accepted)nativeShortcutFeedback("keyboard.sequence","failed","键盘动作","键盘动作未能提交。",json::object(),power,actionRevision);
     },

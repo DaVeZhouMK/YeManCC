@@ -1,15 +1,18 @@
 #define NOMINMAX
 #include <windows.h>
+#include <knownfolders.h>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <string>
 #include <functional>
 #include <optional>
+#include <iterator>
 #include "json.hpp"
 #include "sleep_power_native_task.h"
 #include "process_efficiency.h"
 #include "rtss/profile_power.h"
+#include "monitor_rtss_config_evidence.h"
 using json=nlohmann::json;
 using IpcFn=std::function<json(const json&)>;
 namespace fspath=std::filesystem;
@@ -21,22 +24,49 @@ static std::string W2U(const std::wstring& w){return {w.begin(),w.end()};}
 static std::wstring U2W(const std::string& s){return {s.begin(),s.end()};}
 static std::string ascii_lower(std::string s){for(char& c:s)if(c>='A'&&c<='Z')c=c-'A'+'a';return s;}
 namespace ymcc::monitorrtss {static void registerDirectory(const std::wstring&){} }
-namespace ymcc::rtssconfigevidence {
-enum class Stage { ProfileReload };struct Evidence {void note(Stage,const json&,ULONGLONG){} };
-static Evidence& replies(){static Evidence ledger;return ledger;}
-}
 static std::atomic<bool> g_exitRequested=false;
 static std::function<bool()> rtssBootOwnerCheck(const json&){return {};}
 static ymcc::sleeppower::RevocationMirrors reg;
 static ymcc::sleeppower::SharedPowerV1 fact;
-static int __cdecl readPower(ymcc::sleeppower::SharedPowerV1* p,std::uint32_t n){if(n!=sizeof(*p))return 0;*p=fact;return 1;}
+static void (*beforePowerRead)()=nullptr;
+static int __cdecl readPower(ymcc::sleeppower::SharedPowerV1* p,std::uint32_t n){if(n!=sizeof(*p))return 0;if(beforePowerRead)beforePowerRead();*p=fact;return 1;}
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& p){return ymcc::sleeppower::capturePower(readPower,p);}
 static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& p){return ymcc::sleeppower::powerCurrent(readPower,p);}
 static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& p){return reg.observe(readPower,p);}
 // ACTUAL_POLICY
+// ACTUAL_ATOMIC_WRITE
+// ACTUAL_CONFIG_TEXT
 // ACTUAL_RUNNER
 // ACTUAL_CLIENT
 // ACTUAL_INGRESS
+
+#if FIXTURE_SCOPED
+// Unrelated ticket and boot/settings dependencies fail closed in this fixture.
+struct UnusedReceipt {
+    template<class... T> bool start(T&&...){throw std::logic_error("unexpected write ticket");}
+    void finish(std::uint64_t,bool){std::terminate();}
+};
+static UnusedReceipt g_losslessSettingsWriteReceipt,g_gameCustomWriteReceipt;
+static const std::wstring GAME_CUSTOM_CONFIG_JSON,POWER_CONTROL_DIR,YM_SETTINGS_FILE;
+static std::wstring getKnownFolder(const GUID&){throw std::logic_error("unexpected folder lookup");}
+static bool sameWindowsPath(const std::wstring&,const std::wstring&){throw std::logic_error("unexpected ticket path");}
+static void gamepadSerialPostOwnedEvent(const char*,const json&){std::terminate();}
+struct SettingsFileGuard { SettingsFileGuard(){throw std::logic_error("unexpected boot settings lock");} };
+static json ymSettingsReadRaw(const std::wstring&){std::terminate();}
+namespace ymcc::settingsBaseline {
+    static json parseDocument(const json&){std::terminate();}
+    static bool supported(const json&){std::terminate();}
+}
+static bool ymSettingsBootWriteMatches(const json&,const json*,const json&,bool,bool){std::terminate();}
+static IpcFn captureAtomicWriteHandler(){
+    IpcFn handler;
+    const auto ipc_on=[&](std::string_view command,IpcFn fn){if(command!="fs.writeTextFileAtomic"||handler)std::terminate();handler=std::move(fn);};
+    const auto gameCustomWriteScope=[](const json&)->int{throw std::logic_error("unexpected game custom scope");};
+// ACTUAL_FILE_INGRESS
+    return handler;
+}
+static const std::function<void()>* fixturePowerMutation=nullptr;
+#endif
 
 #if !FIXTURE_SCOPED
 static IpcFn registered;
@@ -55,7 +85,57 @@ static json callClient(const std::wstring& sdk,const Scope& original,bool refres
     return nativeRtssReloadProfiles(sdk,[]{return true;},refresh,require);
 #endif
 }
+#if FIXTURE_SCOPED
+static LRESULT CALLBACK profileFixtureWindow(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
+    if(msg==WM_COPYDATA) {
+        const auto* data=reinterpret_cast<const COPYDATASTRUCT*>(lp);
+        if(data&&data->dwData==0x50534156u&&data->cbData==1&&data->lpData&&
+           *static_cast<const char*>(data->lpData)=='\0') {
+            SetEvent(reinterpret_cast<HANDLE>(GetWindowLongPtrW(hwnd,GWLP_USERDATA)));
+            if(GetPropW(hwnd,L"YMCC.Fixture.SlowReply"))Sleep(1100);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    return DefWindowProcW(hwnd,msg,wp,lp);
+}
+static int runProfileFixtureWindow(wchar_t** argv) {
+    Handle ready(OpenEventW(EVENT_MODIFY_STATE,FALSE,argv[2])),
+           received(OpenEventW(EVENT_MODIFY_STATE,FALSE,argv[3])),
+           stop(OpenEventW(SYNCHRONIZE,FALSE,argv[4]));
+    if(!ready||!received||!stop)return 2;
+    WNDCLASSW klass{};
+    klass.lpfnWndProc=profileFixtureWindow;
+    klass.hInstance=GetModuleHandleW(nullptr);
+    klass.lpszClassName=L"YMCC.ProfileFixture.OwnedWindow";
+    if(!RegisterClassW(&klass))return 3;
+    const auto hwnd=CreateWindowW(klass.lpszClassName,L"RTSS",WS_POPUP,0,0,1,1,nullptr,nullptr,klass.hInstance,nullptr);
+    if(!hwnd)return 4;
+    SetWindowLongPtrW(hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(received.get()));
+    if(!std::wcscmp(argv[1],L"--owned-slow-notification-window")&&
+       !SetPropW(hwnd,L"YMCC.Fixture.SlowReply",received.get())) {DestroyWindow(hwnd);return 6;}
+    SetEvent(ready.get());
+    const auto deadline=GetTickCount64()+7000;
+    const auto stopEvent=stop.get();
+    int code=5;
+    while(GetTickCount64()<deadline) {
+        const auto wait=MsgWaitForMultipleObjects(1,&stopEvent,FALSE,100,QS_ALLINPUT);
+        if(wait==WAIT_OBJECT_0){code=0;break;}
+        if(wait==WAIT_FAILED)break;
+        MSG msg{};
+        while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE))DispatchMessageW(&msg);
+    }
+    RemovePropW(hwnd,L"YMCC.Fixture.SlowReply");
+    DestroyWindow(hwnd);
+    UnregisterClassW(klass.lpszClassName,klass.hInstance);
+    return code;
+}
+#endif
 int wmain(int argc,wchar_t** argv){
+#if FIXTURE_SCOPED
+    if(argc==5&&(!std::wcscmp(argv[1],L"--owned-notification-window")||
+                 !std::wcscmp(argv[1],L"--owned-slow-notification-window")))return runProfileFixtureWindow(argv);
+#endif
     if(argc!=3)return 2;
     binaryDir=argv[1];const auto sdk=binaryDir+L"\\RTSSHooks64.dll";
     fact.generation=1;fact.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;fact.publicationRevision=1;
@@ -91,6 +171,14 @@ int wmain(int argc,wchar_t** argv){
     const auto unknownHost=callClient(sdk,freshScope,true,true);
     check("unsupported UI protocol cannot turn an SDK dispatch into failure",unknownHost.value("ok",false)&&
           unknownHost.value("profileDispatchCompleted",false)&&WaitForSingleObject(c.get(),0)==WAIT_OBJECT_0);
+    for (const auto* stage : {L"fault-unsupported",L"fault-retired",L"fault-send-incomplete"}) {
+        ResetEvent(c.get());
+        if(!SetEnvironmentVariableW(L"YMCC_RTSS_PROFILE_TEST_STAGE",stage))return 4;
+        const auto faulted=callClient(sdk,freshScope,true,true);
+        check(W2U(stage).c_str(),!faulted.value("ok",true)&&!faulted.contains("profileDispatchCompleted")&&
+              faulted.value("win32Error",0u)==ERROR_UNHANDLED_EXCEPTION&&WaitForSingleObject(c.get(),0)==WAIT_TIMEOUT);
+    }
+    if(!SetEnvironmentVariableW(L"YMCC_RTSS_PROFILE_TEST_STAGE",nullptr))return 4;
 #endif
     ResetEvent(c.get());
     const auto standalone=nativeRtssReloadProfiles(sdk);
@@ -123,16 +211,298 @@ int wmain(int argc,wchar_t** argv){
     check("IPC queued before sleep cannot borrow the new Ready",denied&&WaitForSingleObject(c.get(),0)==WAIT_TIMEOUT);
 #if FIXTURE_SCOPED
     withProof(args);
+    const PowerPolicyWriteScope exactWrite(args);
+    const bool exactBefore=exactWrite.publicationCurrent();
 #endif
     auto present=bindRtssReloadRequest(args);++fact.publicationRevision;
 #if FIXTURE_SCOPED
     check("stale exact publication at ingress cannot borrow the next publication with identical scope",expectDenied(args));
+    auto freshWriteArgs=args;withProof(freshWriteArgs);
+    const PowerPolicyWriteScope freshWrite(freshWriteArgs);
+    check("atomic write exact gate retires on a same-scope publication while ordinary reload remains admitted",
+          exactBefore&&exactWrite.current()&&!exactWrite.publicationCurrent()&&freshWrite.publicationCurrent());
+    const auto config=fspath::path(binaryDir)/L"fixture-global.ini";
+    const std::string oldText="[Framerate]\r\nLimit=70\r\n", newText="[Framerate]\r\nLimit=71\r\n", bom="\xef\xbb\xbf";
+    {std::ofstream file(config,std::ios::binary);file<<bom<<oldText;}
+    const auto configBytes=[&]{std::ifstream file(config,std::ios::binary);return std::string(std::istreambuf_iterator<char>(file),{});};
+    const auto hasTemp=[&]{
+        for(const auto& item:fspath::directory_iterator(config.parent_path()))
+            if(item.path().filename().wstring().starts_with(L"fixture-global.ini.ymcc."))return true;
+        return false;
+    };
+    bool revokedAtReplace=false;
+    const bool retired=writeWindowsConfigTextAtomic(config.wstring(),newText,oldText,[&]{
+        if(hasTemp()&&!revokedAtReplace){revokedAtReplace=true;++fact.publicationRevision;}
+        return freshWrite.publicationCurrent();
+    });
+    check("exact publication retirement at replacement preserves original bytes and removes temp",
+          revokedAtReplace&&!retired&&configBytes()==bom+oldText&&!hasTemp());
+    withProof(freshWriteArgs);
+    const PowerPolicyWriteScope replacementWrite(freshWriteArgs);
+    const auto replacementCurrent=[&]{return replacementWrite.publicationCurrent();};
+    bool casRejected=false;
+    try{(void)writeWindowsConfigTextAtomic(config.wstring(),newText,newText,replacementCurrent);}
+    catch(const std::runtime_error& e){casRejected=std::string(e.what())=="CONFIG_TEXT_CHANGED";}
+    check("current publication still rejects stale expected content",casRejected&&configBytes()==bom+oldText&&!hasTemp());
+    const bool installed=writeWindowsConfigTextAtomic(config.wstring(),newText,oldText,replacementCurrent);
+    check("fresh exact publication replaces the fixture profile and preserves its BOM",
+          installed&&configBytes()==bom+newText&&!hasTemp());
+    auto atomicWrite=captureAtomicWriteHandler();
+    json wire={{"path",W2U(config.wstring())},{"content",oldText},{"expectedContent",newText},
+               {"textEncoding","windows-config"},{"requireExactPowerPublication",true}};
+    const auto fileRejected=[&](const char* reason){
+        try{(void)atomicWrite(wire);return false;}catch(const std::exception& e){return std::string(e.what())==reason;}
+    };
+    check("file IPC exact option rejects missing scope and publication",
+          fileRejected("power policy publication required")&&configBytes()==bom+newText&&!hasTemp());
+    withProof(wire);
+    bool filePublicationChanged=false;
+    const std::function<void()> advance=[&]{
+        if(hasTemp()&&!filePublicationChanged){filePublicationChanged=true;++fact.publicationRevision;}
+    };
+    fixturePowerMutation=&advance;
+    beforePowerRead=[] {(*fixturePowerMutation)();};
+    const bool expiredFileReply=fileRejected("power policy write scope expired");
+    beforePowerRead=nullptr;
+    fixturePowerMutation=nullptr;
+    check("file IPC reports expired exact publication after temp creation and preserves destination",
+          expiredFileReply&&filePublicationChanged&&configBytes()==bom+newText&&!hasTemp());
+    withProof(wire);
+    check("file IPC routes a fresh exact publication through the real config writer",
+          atomicWrite(wire)==true&&configBytes()==bom+oldText&&!hasTemp());
+    wire["content"]=newText;
+    wire["expectedContent"]=oldText;
+    const std::string externalText="[Framerate]\r\nLimit=65\r\n";
+    bool externalSaved=false;
+    const std::function<void()> saveExternal=[&]{
+        if(hasTemp()&&!externalSaved){
+            std::ofstream file(config,std::ios::binary|std::ios::trunc);
+            file<<bom<<externalText;
+            file.close();
+            externalSaved=!!file;
+        }
+    };
+    fixturePowerMutation=&saveExternal;
+    beforePowerRead=[] {(*fixturePowerMutation)();};
+    const bool driftRejected=fileRejected("CONFIG_TEXT_CHANGED");
+    beforePowerRead=nullptr;
+    fixturePowerMutation=nullptr;
+    check("file IPC preserves an external save made after staging its replacement",
+          driftRejected&&externalSaved&&configBytes()==bom+externalText&&!hasTemp());
+
+    // Block the first rename, but allow a separate writer to update the target.
+    Handle openProfile(CreateFileW(config.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+                                   nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));
+    wire["expectedContent"]=externalText;
+    unsigned stagedPowerChecks=0;
+    bool retrySaveSucceeded=false;
+    const std::string retryText="[Framerate]\r\nLimit=66\r\n";
+    const std::function<void()> saveBetweenAttempts=[&]{
+        // Each attempt checks power before and after comparing the destination.
+        if(!hasTemp()||++stagedPowerChecks!=3)return;
+        openProfile.reset();
+        std::ofstream file(config,std::ios::binary|std::ios::trunc);
+        file<<bom<<retryText;
+        file.close();
+        retrySaveSucceeded=!!file;
+    };
+    const bool blocked=openProfile.get()!=INVALID_HANDLE_VALUE;
+    fixturePowerMutation=&saveBetweenAttempts;
+    beforePowerRead=[] {(*fixturePowerMutation)();};
+    const bool retryRejected=blocked&&fileRejected("CONFIG_TEXT_CHANGED");
+    beforePowerRead=nullptr;
+    fixturePowerMutation=nullptr;
+    check("file IPC revalidates the destination after a sharing violation blocks the first rename",
+          retryRejected&&retrySaveSucceeded&&configBytes()==bom+retryText&&!hasTemp());
+
+    fspath::remove(config);
+    wire["expectedContent"]=nullptr;
+    stagedPowerChecks=0;
+    bool concurrentCreate=false;
+    const std::function<void()> createDuringCommit=[&]{
+        // The second power check runs after the last missing-file observation.
+        if(!hasTemp()||++stagedPowerChecks!=2)return;
+        std::ofstream file(config,std::ios::binary);
+        file<<bom<<retryText;
+        file.close();
+        concurrentCreate=!!file;
+    };
+    fixturePowerMutation=&createDuringCommit;
+    beforePowerRead=[] {(*fixturePowerMutation)();};
+    const bool createRejected=fileRejected("CONFIG_TEXT_CHANGED");
+    beforePowerRead=nullptr;
+    fixturePowerMutation=nullptr;
+    check("file IPC create-only write does not replace a concurrently created destination",
+          createRejected&&concurrentCreate&&configBytes()==bom+retryText&&!hasTemp());
+    fspath::remove(config);
+    check("file IPC create-only write creates a still missing destination",
+          atomicWrite(wire)==true&&decodeWindowsConfigText(configBytes())==newText&&!hasTemp());
+#endif
+#if FIXTURE_SCOPED
+    args["requestedFrameLimitFps"]=80;
 #endif
     auto fresh=present(args);
     check("fresh IPC survives a diagnostic-only publication advance",fresh.value("ok",false));
+#if FIXTURE_SCOPED
+    const auto ordinary=ymcc::rtssconfigevidence::replies().snapshot();
+    withProof(args);
+    args["refreshFrameLimitUi"]=true;
+    args["requireFrameLimitUi"]=true;
+    const auto limit=bindRtssReloadRequest(args)(args);
+    const auto explicitLimit=ymcc::rtssconfigevidence::replies().snapshot();
+    check("last reload receipt records skipped unsupported UI notification without failing the SDK dispatch",
+          limit.value("ok",false)&&ordinary.size()==1&&explicitLimit.size()==1&&
+          ordinary.at(0).value("profileReloadRequest", "") == std::string("profile-only")&&
+          ordinary.at(0).value("profileDispatchCompleted",false)&&
+          !ordinary.at(0).contains("requestedFrameLimitFps")&&
+          !ordinary.at(0).contains("frameLimitUiRefreshed")&&
+          explicitLimit.at(0).value("profileReloadRequest", "") == std::string("frame-limit-explicit")&&
+          explicitLimit.at(0).value("profileDispatchCompleted",false)&&
+          explicitLimit.at(0).value("requestedFrameLimitFps",-1)==80&&
+          !explicitLimit.at(0).value("frameLimitUiRefreshed",true));
+    ymcc::rtssconfigevidence::ReplyEvidence fpsEvidence;
+    const auto projectFps=[&](const json& requested){
+        fpsEvidence.note(ymcc::rtssconfigevidence::Stage::ProfileReload,limit,1,{},"frame-limit",&requested);
+        return fpsEvidence.snapshot().at(0);
+    };
+    bool badFpsDropped=true;
+    for(const auto& invalid:json::array({true,-1,1.5,"80",2147483648ull,nullptr}))
+        badFpsDropped=badFpsDropped&&!projectFps(invalid).contains("requestedFrameLimitFps");
+    check("request-only FPS evidence keeps zero and rejects invalid values",badFpsDropped&&
+          projectFps(0).value("requestedFrameLimitFps",-1)==0);
+    auto& receipts=ymcc::rtssconfigevidence::replies();
+    const auto explicitTick=explicitLimit.at(0).at("observedAtMonotonicMs").get<std::uint64_t>();
+    // Same-tick updates are allowed; a future tick would mask the next real IPC receipt.
+    receipts.note(ymcc::rtssconfigevidence::Stage::ProfileReload,limit,explicitTick,{},"profile-only");
+    const json staleFps=65;
+    receipts.note(ymcc::rtssconfigevidence::Stage::ProfileReload,limit,explicitTick-1,{},"frame-limit",&staleFps);
+    const auto exported=ymcc::rtssconfigevidence::capture(L"",GetTickCount64(),
+        [](const std::string& bytes){return decodeWindowsConfigText(bytes);});
+    check("manual export retains one latest frame-limit reply across ordinary reloads",
+          exported.at("nativeReplies").at(0).value("profileReloadRequest", "")==std::string("profile-only")&&
+          exported.value("latestFrameLimitReply",json{})==explicitLimit.at(0));
+    auto retiringArgs=args;
+    withProof(retiringArgs);
+    retiringArgs["requestedFrameLimitFps"]=65;
+    const auto retiring=bindRtssReloadRequest(retiringArgs);
+    ResetEvent(a.get());ResetEvent(b.get());ResetEvent(c.get());
+    if(!SetEnvironmentVariableW(L"YMCC_RTSS_PROFILE_TEST_STAGE",L"load"))return 4;
+    auto retiredAttempt=std::async(std::launch::async,[&]{
+        try{(void)retiring(retiringArgs);}
+        catch(const PowerWriteAdmissionRejected&){return true;}
+        return false;
+    });
+    const bool enteredLoad=WaitForSingleObject(a.get(),2000)==WAIT_OBJECT_0;
+    reg.revoke();
+    SetEvent(b.get());
+    const bool retiredDenied=retiredAttempt.get();
+    SetEnvironmentVariableW(L"YMCC_RTSS_PROFILE_TEST_STAGE",nullptr);
+    json retiredEvidence;
+    const auto retiredStages=receipts.snapshot(&retiredEvidence);
+    check("retired frame request preserves failed diagnostic without dispatch or IPC success",
+          enteredLoad&&retiredDenied&&WaitForSingleObject(c.get(),0)==WAIT_TIMEOUT&&
+          retiredStages.at(0)==retiredEvidence&&!retiredEvidence.value("ok",true)&&
+          !retiredEvidence.value("profileDispatchCompleted",false)&&
+          retiredEvidence.value("profileReloadRequest", "")==std::string("frame-limit-explicit")&&
+          retiredEvidence.value("requestedFrameLimitFps",-1)==65);
+    const auto visibility=[](std::string_view text){return std::string_view(ymcc::rtssconfigevidence::sharedVisibility(text));};
+    check("malformed section boundaries cannot certify exported Shared visibility",
+          visibility("[Shared]\n[Other\nFlags=1\n")=="invalid"&&
+          visibility("[Shared]\nFlags=1\n[Other] trailing text\n")=="invalid"&&
+          visibility("[Shared]\n[]\nFlags=0\n")=="invalid"&&
+          visibility("[Broken\n[Shared]\nFlags=0\n")=="invalid");
+    check("exported Shared visibility rejects duplicate Flags even when the first value is valid",
+          visibility("[Shared]\r\nFlags=1\r\nfLaGs=0\r\n")=="invalid"&&
+          visibility("[Shared]\nFlags=0\n[Other]\nFlags=1\n[sHaReD]\nFlags=0\n")=="invalid");
+    check("exported Shared visibility preserves unique, malformed and missing Flags states",
+          visibility("[Other]\nFlags=0\n[Shared]\n Flags = 80000001 \n")=="enabled"&&
+          visibility("[Shared]\nFlags=0\n[Other]\nFlags=1\n")=="disabled"&&
+          visibility("[Shared]\nFlags=not-hex\n")=="invalid"&&
+          visibility("[Shared]\n;Flags=1\n[Other]\nFlags=0\n")=="missing");
+    const auto evidenceProfiles=fspath::path(binaryDir)/L"Profiles";
+    const auto evidenceConfig=evidenceProfiles/L"Config";
+    bool configRedacted=false;
+    if(CreateDirectoryW(evidenceProfiles.c_str(),nullptr)){
+        const auto verifyCapture=[&](const std::string& bytes,const char* visibility){
+            std::ofstream file(evidenceConfig,std::ios::binary|std::ios::trunc);
+            file.write(bytes.data(),static_cast<std::streamsize>(bytes.size()));
+            file.close();
+            if(!file)return false;
+            const auto exportView=ymcc::rtssconfigevidence::capture((evidenceProfiles/L"Global").wstring(),GetTickCount64(),
+                [](const std::string& input){return decodeWindowsConfigText(input);});
+            std::ifstream after(evidenceConfig,std::ios::binary);
+            if(!after||std::string(std::istreambuf_iterator<char>(after),{})!=bytes)return false;
+            if(exportView.value("status", "")!=std::string("observed"))return false;
+            const auto& row=exportView.at("files").at(2);
+            return row.value("entry", "")==std::string("Profiles/Config")&&
+                row.value("status", "")==std::string("captured")&&row.value("captureComplete",false)&&
+                row.value("metadataStable",false)&&row.value("capturedBytes",std::size_t(0))==bytes.size()&&
+                row.value("encoding", "")==std::string("redacted-shared-visibility-only")&&
+                row.value("sharedOsdVisibility", "")==std::string(visibility)&&!row.contains("bytesBase64")&&
+                exportView.dump().find("fixture-private-marker")==std::string::npos;
+        };
+        try {
+            configRedacted=verifyCapture("\xef\xbb\xbf[Shared]\r\nFlags=1\r\nPrivate=fixture-private-marker\r\n","enabled");
+            configRedacted=verifyCapture("[Shared]\r\n[Other\r\nFlags=1\r\nPrivate=fixture-private-marker\r\n","invalid")&&configRedacted;
+            configRedacted=verifyCapture(std::string("\xff\xfe[",3),"decode-error")&&configRedacted;
+            configRedacted=verifyCapture("","missing")&&configRedacted;
+        }catch(...){configRedacted=false;}
+        const bool fileRemoved=DeleteFileW(evidenceConfig.c_str())!=FALSE;
+        const bool directoryRemoved=RemoveDirectoryW(evidenceProfiles.c_str())!=FALSE;
+        configRedacted=configRedacted&&fileRemoved&&directoryRemoved;
+    }
+    check("actual Config capture redacts bytes when visibility is known, malformed, undecodable, or missing",configRedacted);
+#endif
     auto bad=args;bad["powerScope"]=json::array({fact.generation,0,0});bad["powerPublicationRevision"]=fact.publicationRevision+1;
     bool forged=false;try{auto fn=bindRtssReloadRequest(bad);(void)fn;}catch(const PowerWriteAdmissionRejected&){forged=true;}
     check("unmatched exact renderer stamp is rejected before the pool",forged);
+#if FIXTURE_SCOPED
+    // Use the fixture's version resource without ever launching it as RTSS.
+    fspath::copy_file(fspath::path(binaryDir)/L"fixture.exe",fspath::path(binaryDir)/L"RTSS.exe",fspath::copy_options::overwrite_existing);
+    ResetEvent(c.get());
+    const auto noWindow=callClient(sdk,observeSharedPowerRevocation(fact),true,true);
+    check("supported version with no eligible window records skipped notification",
+          noWindow.value("ok",false)&&noWindow.value("profileDispatchCompleted",false)&&
+          !noWindow.value("frameLimitUiRefreshed",true)&&WaitForSingleObject(c.get(),0)==WAIT_OBJECT_0);
+    const auto windowReady=prefix+L".WindowReady",windowReceived=prefix+L".WindowReceived",windowStop=prefix+L".WindowStop";
+    Handle ready(CreateEventW(nullptr,TRUE,FALSE,windowReady.c_str())),
+           received(CreateEventW(nullptr,TRUE,FALSE,windowReceived.c_str())),
+           stop(CreateEventW(nullptr,TRUE,FALSE,windowStop.c_str()));
+    const auto exe=binaryDir+L"\\RTSS.exe";
+    for(const bool slow : {false,true}) {
+    ResetEvent(ready.get());ResetEvent(received.get());ResetEvent(stop.get());
+    auto cmd=L"\""+exe+L"\" "+(slow?L"--owned-slow-notification-window ":L"--owned-notification-window ")+windowReady+L" "+windowReceived+L" "+windowStop;
+    STARTUPINFOW startup{};
+    startup.cb=sizeof(startup);
+    PROCESS_INFORMATION child{};
+    const bool launched=ready&&received&&stop&&CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,
+        CREATE_NO_WINDOW,nullptr,nullptr,&startup,&child);
+    bool delivered=false,cleanExit=false;
+    if(launched) {
+        Handle process(child.hProcess),thread(child.hThread);
+        if(WaitForSingleObject(ready.get(),2000)==WAIT_OBJECT_0) {
+            ResetEvent(c.get());
+            withProof(args);
+            const auto notified=bindRtssReloadRequest(args)(args);
+            const auto evidence=ymcc::rtssconfigevidence::replies().snapshot().at(0);
+            delivered=notified.value("ok",false)&&notified.value("profileDispatchCompleted",false)&&
+                !notified.contains("frameLimitUiRefreshed")&&WaitForSingleObject(c.get(),0)==WAIT_OBJECT_0&&
+                WaitForSingleObject(received.get(),0)==WAIT_OBJECT_0&&
+                (slow ? !notified.value("frameLimitUiNotificationCompleted",true)&&!evidence.value("frameLimitUiNotificationCompleted",true)
+                      : !notified.contains("frameLimitUiNotificationCompleted")&&!evidence.contains("frameLimitUiNotificationCompleted"));
+        }
+        SetEvent(stop.get());
+        DWORD exitCode=STILL_ACTIVE;
+        cleanExit=WaitForSingleObject(process.get(),4000)==WAIT_OBJECT_0&&GetExitCodeProcess(process.get(),&exitCode)&&exitCode==0;
+        if(!cleanExit&&WaitForSingleObject(process.get(),0)==WAIT_TIMEOUT) {
+            TerminateProcess(process.get(),ERROR_TIMEOUT);
+            WaitForSingleObject(process.get(),1000);
+        }
+    }
+    check(slow?"slow window reply is recorded separately without failing the SDK dispatch":
+               "owned matching window receives the exact packet without claiming refreshed UI",delivered&&cleanExit);
+    }
+#endif
     std::ofstream(fspath::path(argv[2]))<<json({{"ok",ok},{"checks",checks},{"scope","Actual native runner/IPC and profile helper; owned mock SDK DLL and waitable handles. No RTSS process, live profiles or devices."}}).dump(2);
     return ok?0:1;
 }

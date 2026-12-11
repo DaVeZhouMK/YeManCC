@@ -54,11 +54,13 @@ export function checkProcessInventoryBoundaries({recovery,control,mainBefore,mai
  const port=extractFunction(recovery,'Snapshot read(std::optional<ProcessState>');
  ensure(/read\(std::optional<ProcessState> observedProcess\s*=\s*std::nullopt\) const/.test(port),'PORT_DEFAULT_OPTIONAL_MISSING');
  ensure(occurrences(port,'processState(')===1&&/observedProcess\s*\?\s*\*observedProcess\s*:\s*processState\(\)/.test(port),'PORT_MUST_LAZILY_FALL_BACK_TO_FRESH0');
- const bound=mainAfter.includes('static IpcFn bindFxSoundRead() {');
+ const bound=mainAfter.includes('static IpcFn bindFxSoundRead(');
  const original=bound?'const auto result=ymcc::fxsound::observe(0,current);':'const auto result=fxSoundStateJson(ymcc::fxsound::observe());';
  const updated=bound?'const auto result=ymcc::fxsound::observe(250,current);':'const auto result=fxSoundStateJson(ymcc::fxsound::observe(250));';
  ensure(occurrences(mainBefore,original)===1&&occurrences(mainAfter,updated)===1,'MAIN_GETSTATE_HUNK_NOT_UNIQUE');
- const callback=extractFunction(mainAfter,bound?'static IpcFn bindFxSoundRead() {':'ipc_on("fxsound.getState",');
+ const readDefinition=mainAfter.includes('static IpcFn bindFxSoundRead(const json& args) {')
+  ?'static IpcFn bindFxSoundRead(const json& args) {':'static IpcFn bindFxSoundRead() {';
+ const callback=extractFunction(mainAfter,bound?readDefinition:'ipc_on("fxsound.getState",');
  ensure(callback.includes(updated),'250_CALL_NOT_INSIDE_GETSTATE');
  ensure((mainAfter.match(/ymcc::fxsound::observe\(250[),]/g)||[]).length===1,'PASSIVE_250_NOT_EXCLUSIVE');
  ensure(mainAfter.replace(updated,original)===mainBefore,'MAIN_INVERSE_DIFFERS');
@@ -80,7 +82,7 @@ export async function prepareProcessInventory({repoRoot,ownedPrivateRoot,sourceO
  const recoveryFile=path.join(selected,'native/fxsound_recovery.h'),controlFile=path.join(selected,'native/fxsound_control.h');
  if(sourceOverride){privatePath(ownedPrivateRoot,recoveryFile);privatePath(ownedPrivateRoot,controlFile);}
  const recovery=text(recoveryFile),control=text(controlFile),mainFile=path.join(repoRoot,'native/main.cpp'),mainRaw=fs.readFileSync(mainFile),mainBefore=mainRaw.toString('utf8');
- const bound=mainBefore.includes('static IpcFn bindFxSoundRead() {');
+ const bound=mainBefore.includes('static IpcFn bindFxSoundRead(');
  const original=bound?'const auto result=ymcc::fxsound::observe(0,current);':'const auto result=fxSoundStateJson(ymcc::fxsound::observe());';
  const updated=bound?'const auto result=ymcc::fxsound::observe(250,current);':'const auto result=fxSoundStateJson(ymcc::fxsound::observe(250));';
  // Private candidate receives only this exact in-memory main hunk. It is never written to product.

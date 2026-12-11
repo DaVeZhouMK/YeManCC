@@ -54,6 +54,8 @@ export async function bridgeRun(source=actualGpuBridge()){
  await check('readback permission rejection propagates',async()=>{readError=true;await assert.rejects(b.writeHardwareGpuSchedule(false));assert.equal(reads,1);assert.equal(osQueries.length,0);});
  await check('power not ready does not dispatch',async()=>{ready=false;await assert.rejects(b.writeHardwareGpuSchedule(false),/GPU power retired/);assert.equal(writes.length,0);});
  await check('late committed ACK is not confirmed or replayed',async()=>{revokeOnAck=true;await assert.rejects(b.writeHardwareGpuSchedule(false),/GPU power retired/);assert.deepEqual(writes,[1]);assert.equal(value,1);assert.equal(reads,0);});
+ await check('publication-only revocation in write readback cannot confirm success',async()=>{retireAtRead=true;await assert.rejects(b.writeHardwareGpuSchedule(false),/电源状态已变化/);assert.deepEqual(writes,[1]);assert.equal(reads,1);});
+ await check('explicit stale write permit is rejected before Native submission',async()=>{const power=captureTaskBatchPower();publication++;await assert.rejects(b.writeHardwareGpuSchedule(false,power),/电源状态已变化/);assert.equal(writes.length,0);assert.equal(reads,0);});
  return {cases,passed:cases.filter(c=>c.ok).length,failed:cases.filter(c=>!c.ok).length,actualProductionBridgeExtracted:true,realRegistryWrites:0};
 }
 export async function runGpuScheduleFirstRun(out,args=[]){

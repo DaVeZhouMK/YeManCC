@@ -649,11 +649,11 @@ reset();g_machineIdentity.family=YmccFamily::MsiClaw;seed();tasks[L"MSI_Center_M
  }
  check(!msiControllerShieldRequested(json::array()), "non-object policy input fails closed");
  prepareShield(json::object());
- const auto firstRead = g_shieldIpc["msiControllerShield.get"](json::object());
+ const auto firstRead = g_shieldIpc["msiControllerShield.get"](shieldFixturePower());
  check(firstRead["enabled"] == true && firstRead["supported"] == true && firstRead["applied"] == false &&
        jobs.empty() && g_shieldWrites == 0, "first getter reports default intent without applying or persisting it");
  oemVendorStackShieldRequest(msiControllerShieldRequested(ymSettingsSection("input"))); drain();
- const auto defaultApplied = g_shieldIpc["msiControllerShield.get"](json::object());
+ const auto defaultApplied = g_shieldIpc["msiControllerShield.get"](shieldFixturePower());
  check(defaultApplied["enabled"] == true && defaultApplied["applied"] == true &&
        services[L"MSI Foundation Service"].state == SERVICE_RUNNING && mutationCount == 0,
        "default startup applies only the admitted MSI task/process policy and preserves Foundation");
@@ -661,7 +661,7 @@ reset();g_machineIdentity.family=YmccFamily::MsiClaw;seed();tasks[L"MSI_Center_M
  check(disabled["ok"] == true && ymSettingsSection("input")["msiControllerShieldEnabled"] == false &&
        ymSettingsSection("input")["revision"] == 1, "manual off is persisted by the real CAS path");
  oemVendorStackShieldRequest(msiControllerShieldRequested(ymSettingsSection("input"))); drain();
- check(g_shieldIpc["msiControllerShield.get"](json::object())["enabled"] == false &&
+ check(g_shieldIpc["msiControllerShield.get"](shieldFixturePower())["enabled"] == false &&
        !oemVendorStackShieldIsWanted() && g_oemVendorTaskLeases.empty(),
        "background refresh does not turn an explicit off back on");
  const auto savedOff = ymSettingsSection("input"); prepareShield(savedOff);
@@ -670,7 +670,7 @@ reset();g_machineIdentity.family=YmccFamily::MsiClaw;seed();tasks[L"MSI_Center_M
        "persisted off survives a new runtime rather than becoming default on");
  const auto enabledAgain = shieldFixtureSet(true); drain();
  check(enabledAgain["ok"] == true && ymSettingsSection("input")["revision"] == 2 &&
-       g_shieldIpc["msiControllerShield.get"](json::object())["applied"] == true,
+       g_shieldIpc["msiControllerShield.get"](shieldFixturePower())["applied"] == true,
        "manual re-enable after explicit off still applies");
  for (const auto* device : {"ClawA1M", "ClawA2VM", "ClawBZ2EM", "ClawCG3EM"}) {
      prepareShield(json::object()); g_machineIdentity.deviceClass = std::string("HandheldCompanion.Devices.") + device;
@@ -709,6 +709,19 @@ reset();g_machineIdentity.family=YmccFamily::MsiClaw;seed();tasks[L"MSI_Center_M
            "storage failure reports the current saved or default preference and does not apply");
  }
  prepareShield({{"revision", 7}, {"msiControllerShieldEnabled", false}, {"outputTarget", {{"persona", "steamdeck"}}}});
+ {
+     auto old=shieldFixturePower();old["enabled"]=true;++fixturePowerRevision;
+     check(g_shieldIpc["msiControllerShield.set"](old)["reason"]=="shield-power-expired"&&
+           g_shieldWrites==0&&jobs.empty(),"stale publication cannot reach storage or worker");
+     check(g_shieldIpc["msiControllerShield.get"](old)["reason"]=="shield-power-expired",
+           "old publication cannot read a new runtime status");
+     g_shieldMovePublicationBeforeCommit=true;
+     const auto midCommit=shieldFixtureSet(true);
+     g_shieldMovePublicationBeforeCommit=false;
+     check(midCommit["reason"]=="shield-power-expired"&&
+           ymSettingsSection("input")["msiControllerShieldEnabled"]==false&&jobs.empty(),
+           "publication-only change at final CAS does not mutate or enqueue");
+ }
  g_shieldWriteConflict = true;
  const auto conflicted = shieldFixtureSet(true);
  check(conflicted["ok"] == false && conflicted["reason"] == "settings-revision-conflict" &&
@@ -746,21 +759,21 @@ reset();g_machineIdentity.family=YmccFamily::MsiClaw;seed();tasks[L"MSI_Center_M
  prepareShield(json::object()); processFail = true;
  oemVendorStackShieldRequest(msiControllerShieldRequested(ymSettingsSection("input"))); drain();
  for (int attempt = 0; attempt < 4; ++attempt) { tick += 4000; oemVendorStackSchedule(); drain(); }
- const auto failedDefault = g_shieldIpc["msiControllerShield.get"](json::object());
+ const auto failedDefault = g_shieldIpc["msiControllerShield.get"](shieldFixturePower());
  check(failedDefault["applied"] == false && failedDefault["lastOutcome"] == "retry-exhausted" && processCalls == 3,
        "default-on stop failure exhausts the bounded retry budget without claiming success");
  const auto completedCalls = processCalls;
  oemVendorStackShieldRequest(msiControllerShieldRequested(ymSettingsSection("input"))); drain();
- g_shieldIpc["msiControllerShield.get"](json::object());
+ g_shieldIpc["msiControllerShield.get"](shieldFixturePower());
  check(processCalls == completedCalls && jobs.empty(), "unchanged default and status reads do not create endless retries");
  shieldFixtureSet(false); drain(); processFail = false;
  shieldFixtureSet(true); drain();
- check(g_shieldIpc["msiControllerShield.get"](json::object())["applied"] == true,
+ check(g_shieldIpc["msiControllerShield.get"](shieldFixturePower())["applied"] == true,
        "explicit off-on permits a fresh successful attempt after a failed default startup");
  prepareShield(json::object());
  oemVendorStackShieldRequest(true); drain(); oemVendorStackRequest(true); drain();
  shieldFixtureSet(false); drain();
- const auto otherOwner = g_shieldIpc["msiControllerShield.get"](json::object());
+ const auto otherOwner = g_shieldIpc["msiControllerShield.get"](shieldFixturePower());
  check(otherOwner["enabled"] == false && otherOwner["applied"] == false &&
        otherOwner["shortcutOwnerActive"] == true && otherOwner["isolationOwnerActive"] == true &&
        g_oemVendorTaskLeases.empty() && taskImports==2 && tasks.size()==2 &&

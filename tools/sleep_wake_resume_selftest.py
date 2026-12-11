@@ -3,19 +3,64 @@ Never enumerate/resume live software or trigger system sleep. Real OS probing is
 covered by the independently owned-process companion smoke test.
 """
 from pathlib import Path
-import argparse, subprocess, re, runpy
+import argparse, hashlib, json, subprocess, re, runpy
 parser = argparse.ArgumentParser()
 parser.add_argument('--output', help='Keep receipts in a fresh workspace directory; default cleans owned scratch')
-parser.add_argument('--p0-case', choices=['multi-target', 'per-nt', 'readiness', 'readiness-retirement', 'public-dispatch', 'wake-admission-replay'], default=None,
+parser.add_argument('--p0-case', choices=['multi-target', 'per-nt', 'readiness', 'readiness-retirement', 'public-dispatch', 'wake-admission-replay', 'classifier-handoff'], default=None,
                     help='Run exactly one P0 control group instead of all original groups.')
+parser.add_argument('--classifier-log', type=Path, help='Verified producer behavior.stdout.log for classifier-handoff')
 a = parser.parse_args()
+if (a.p0_case == 'classifier-handoff') != bool(a.classifier_log) or (a.classifier_log and not a.output):
+    parser.error('classifier-handoff requires --classifier-log and a fresh --output')
 r = Path(__file__).resolve().parents[1]
 workspace = r.parents[2] if (r.parent.name.lower(), r.parents[1].name.lower()) == ('yemancc-source', 'mainline') else r
 scope = runpy.run_path(str(r/'tools/fixtures/sleep_residency/output_scope.py'))
 if a.output is None:
     raise SystemExit(scope['run_ephemeral'](parser, workspace, a, Path(__file__).resolve(),
                                             'sleep-resume-', output_flag='--output'))
+handoff = None
+if a.classifier_log:
+    log = a.classifier_log.resolve(strict=True)
+    if not log.is_relative_to(workspace.resolve()) or log.name != 'behavior.stdout.log':
+        parser.error('classifier log must be a producer behavior.stdout.log inside the workspace')
+    raw = log.read_bytes()
+    lines = raw.decode('utf-8').splitlines()
+    selector = 'win5-open-s0-classifier-handoff'
+    marker = 'WIN5_CLASSIFIER_HANDOFF '
+    records = [line[len(marker):] for line in lines if line.startswith(marker)]
+    producer_raw = log.with_name('JOIN-RESULT.json').read_bytes()
+    producer = json.loads(producer_raw)
+    terminal_prefix = 'RESUME_SENDER_JOIN '
+    terminal = [json.loads(line[len(terminal_prefix):]) for line in lines if line.startswith(terminal_prefix)]
+    if len(records) != 1 or producer.get('pass') is not True or producer.get('nativeExitCode') != 0 or \
+            producer.get('native', {}).get('selectors') != [selector] or \
+            producer['native'].get('actualCommonAndWorkers') is not True or \
+            producer['native'].get('realSystemSleep') is not False or \
+            terminal != [producer['native']] or not lines[-1].startswith(terminal_prefix) or \
+            'PASS win5-open-qualified-s0-classifier-handoff-before-507' not in lines:
+        parser.error('not a successful directed actual-classifier producer run')
+    handoff = json.loads(records[0])
+    unsigned = ('generation','suspendSerial','sleepSequence','observedSequence','manualPauseFence',
+                'original107','entryOriginal','nativeBoundaryTick','queuedTick')
+    if 'queuedGameFileTime' in handoff or 'knownGameEntry' in handoff:
+        unsigned+=('queuedGameFileTime','knownGameEntry')
+    if (any(type(handoff.get(key)) is not int or not 0 <= handoff[key] < 2**64 for key in unsigned) or
+            handoff.get('schema') != 1 or handoff.get('kind') != 'WakeSuspend' or
+            handoff.get('source') != 'actual-classifier-fixture-queue-port' or
+            handoff.get('readyAfterWorker') is not True or handoff.get('completed507') is not False or
+            handoff.get('confirmedUserWake') is not False or
+            handoff['sleepSequence'] != 1 or handoff['observedSequence'] != 3 or
+            handoff['original107'] or handoff['manualPauseFence'] or not handoff['generation'] or
+            not handoff['entryOriginal'] or handoff['queuedTick'] <= handoff['nativeBoundaryTick']):
+        parser.error('unexpected classifier handoff schema or fixture preconditions')
+    if 'queuedGameFileTime' in handoff and (handoff['knownGameEntry']!=handoff['entryOriginal'] or
+            handoff['queuedGameFileTime']!=handoff['entryOriginal']+(handoff['queuedTick']-handoff['nativeBoundaryTick'])*10000):
+        parser.error('game wake cutoff must retain the queue fixture clock and qualified entry')
 out = scope['reserve_output'](parser, workspace, a.output)
+if handoff:
+    (out/'classifier-input.json').write_text(json.dumps({'path':str(log),'sha256':hashlib.sha256(raw).hexdigest(),
+        'producerResultSha256':hashlib.sha256(producer_raw).hexdigest(),
+        'receipt':handoff},indent=2)+'\n','utf-8')
 source = (r/'native/main.cpp').read_text('utf-8-sig')
 h = (r/'native/wake_game_recovery.h').read_text('utf-8')
 assert 'sgBeginWakeGameRecovery(expectedGeneration,delivery);' in source
@@ -236,7 +281,8 @@ __FIXTURE_CURRENT_WAKE_PORTS__
 #include "wake_game_recovery.h"
 static bool sgBeginUserSleepGameRecoveryUnlocked(unsigned long long generation,
  const std::vector<SgWakeRecoveryEntry>& entries,const std::string& requestId){
- return sgBeginUserSleepGameRecoveryUnlocked(generation,entries,requestId,0,fixtureSleepRepairAdmission());
+ const auto inspectedEntry=sgLatestKernelControlSuspendEntryFileTime();
+ return sgBeginUserSleepGameRecoveryUnlocked(generation,entries,requestId,0,fixtureSleepRepairAdmission(),inspectedEntry);
 }
 #undef queryThreads
 #undef sameUser
@@ -978,6 +1024,51 @@ int fixtureRunWakeAdmissionReplay(){
   replacementFailures+=!duplicateQuiet||!suspendQuiet||!continued||!afterWakePauseUntouched;
  }
  if(replacementFailures)return 65;
+ // Win5 2026-12-10, sleep-facts 281/291/296/298/299/302/307.
+ // Reproduce only the dispatch/recovery boundary. The early Ready+queue,
+ // long no-tick interval and public gate are inputs, not a model of firmware.
+ json fieldArms=json::array();
+ for(const int mode:{0,1,2,3}){
+  reset();marker(100);procs[100].threadTotal=108;
+  const auto birth=owner.processCreated;
+  const auto ingress=[&](ULONG kind,ULONGLONG when,ULONGLONG original){
+   const auto receipt=g_sleepPowerDispatch.window(kind,when,original);
+   assert(receipt);g_sleepPowerDispatch.complete(receipt,when);return receipt.sequence;
+  };
+  constexpr ULONGLONG queued=1515875, resumed=27573921, attempted=27574109, observed507=27574906;
+  const bool classic=mode==3;
+  const auto start=classic?0ULL:queued;
+  ingress(PBT_APMSUSPEND,start,134413196089669614ULL);
+  g_sharedPowerSuspendSerial=2;
+  tick=start;
+  if(!classic)assert(sgBeginWakeGameRecovery(7));
+  const bool beforeReceiptsQuiet=fixtureNtDispatches.empty()&&owner.markerOwned&&exists(100);
+  const auto sleepWatermark=g_sleepPowerDispatch.observedSleepBoundarySequence();
+  if(mode==2)ingress(PBT_APMSUSPEND,resumed-1,134413456692400000ULL);
+  ingress(PBT_APMRESUMEAUTOMATIC,resumed,134413456692408321ULL);
+  ingress(PBT_APMRESUMESUSPEND,resumed,134413456692415243ULL);
+  const auto afterReceipts=g_sleepPowerDispatch.observedSleepBoundarySequence();
+  if(classic){tick=resumed;assert(sgBeginWakeGameRecovery(7));}
+  if(mode==1)fixturePublicGameWakeAllowed=false;
+  at(attempted);
+  const auto before507=fixtureNtDispatches.size();
+  const bool confirmed=before507!=0&&procs[100].depth==0&&!exists(100)&&!owner.markerOwned;
+  const bool retained=before507==0&&exists(100)&&owner.markerOwned&&owner.processCreated==birth;
+  if(mode==0||classic)assert(confirmed&&afterReceipts==sleepWatermark);
+  else assert(retained&&(afterReceipts!=sleepWatermark)==(mode==2));
+  if(mode==1){
+   assert(g_sgWakeRecoveryParked);
+   fixturePublicGameWakeAllowed=true;sgNotifyParkedWakeGameRecovery();at(observed507);
+   assert(!exists(100)&&!owner.markerOwned&&procs[100].depth==0);
+  }
+  if(mode==2)assert(!sgWakeGameRecoveryHasWork());
+  assert(beforeReceiptsQuiet&&fixtureOpenHandles==0);
+  fieldArms.push_back({{"arm",mode==0?"Win5-receipts-Ready-input":mode==1?"public-denial-control":mode==2?"new-suspend-control":"classic-interactive-control"},
+      {"callsBeforeSimulated507",before507},{"confirmedBefore507",confirmed},{"retainedBefore507",retained},
+      {"sleepWatermarkAdvanced",afterReceipts!=sleepWatermark},{"callsAfter",fixtureNtDispatches.size()}});
+ }
+ std::cout<<"WIN5_20261210_GAME_BOUNDARY "<<json({{"arms",fieldArms},{"actualDispatch",true},{"actualRecovery",true},
+     {"classifierExecuted",false},{"realProcessResume",false},{"physicalSleep",false}}).dump()<<std::endl;
  reset();marker(100);retry=true;sgBeginWakeGameRecovery(7);assert(!g_sgLastGameWakeGeneration);
  retry=false;++procs[100].created;sgBeginWakeGameRecovery(7);at(0);
  const bool reuseRefused=fixtureNtDispatches.empty()&&procs[100].depth==1&&fixtureOpenHandles==0&&
@@ -990,9 +1081,10 @@ int fixtureRunWakeAdmissionReplay(){
  return 0;
 }
 
+__CLASSIFIER_RELAY_DECL__
 int wmain(int argc,wchar_t** argv){assert(argc==2||argc==3);SG_DIR=argv[1];assert(fspath::path(SG_DIR).is_absolute());assert(fspath::path(SG_DIR).filename()==L"owned-fixture-state"&&!fspath::exists(SG_DIR));SG_SLEEP_LEASE_DIR=SG_DIR+L"\\sleep";SG_MANUAL_DIR=SG_DIR+L"\\manual";sgEnsureMarkerDir(SG_SLEEP_LEASE_DIR);sgEnsureMarkerDir(SG_MANUAL_DIR);
  if(argc==3){
-  const std::wstring selected=argv[2];if(selected==L"wake-admission-replay")return fixtureRunWakeAdmissionReplay();assert(selected==L"multi-target"||selected==L"per-nt"||selected==L"readiness"||selected==L"readiness-retirement"||selected==L"public-dispatch");
+  const std::wstring selected=argv[2];__CLASSIFIER_RELAY_SELECT__ if(selected==L"wake-admission-replay")return fixtureRunWakeAdmissionReplay();assert(selected==L"multi-target"||selected==L"per-nt"||selected==L"readiness"||selected==L"readiness-retirement"||selected==L"public-dispatch");
   const std::string name(selected.begin(),selected.end());if(name=="public-dispatch")return fixtureRunPublicDispatchControls();if(name=="readiness"||name=="readiness-retirement")fixtureRunPostReadReadyControls(name);else fixtureRunCancellationControls(name);
   std::cout<<"sleep wake recovery selected P0 control: "<<name<<" "<<passed<<" group PASS\n";return 0;
  }
@@ -1507,9 +1599,17 @@ int passed=0;''')
         anchor='std::mutex g_sgWorkMx;std::deque<SgWorkItem> g_sgWorkQ;'
         assert cpp.count(anchor)==1;cpp=cpp.replace(anchor,anchor+'\n'+cell+'\n'+'\n'.join(queue_globals))
         # Explicit UTC input port, never a Windows clock query or action permit.
-        queue_helpers='ULONGLONG sgNowFileTime(){return 100000ULL;}\n'
+        queue_helpers='static ULONGLONG fixtureQueueTime=100000ULL;\nULONGLONG sgNowFileTime(){return fixtureQueueTime;}\n'
         for name in ['sgOrdinaryPauseCurrent','sgReturnedPauseCurrent','sgRetainedWorkDeliveryPendingLocked','sgPruneRetainedWorkDeliveryLocked','sgTakeWorkDeliveryLocked']:
             queue_helpers+=queue_definition(returned,r'\bstatic (?:bool|void) '+name+r'\([^;{}]*\)\s*(?:noexcept\s*)?\{')+'\n'
+        if handoff:
+            for name in ['sgWorkDeliveryCovers','sgWorkDeliveryAlreadyQueuedLocked','sgRetainWorkDeliveryLocked','sgAppendWorkDeliveryLocked']:
+                queue_helpers+=queue_definition(returned,r'\bstatic bool '+name+r'\([^;{}]*\)\s*\{')+'\n'
+            queue_helpers+=r"""
+static std::atomic<ULONGLONG> g_sgManualPauseSerial{0};
+static SgWorkItem g_sgLastQueuedGameWake{};
+static void sleepRecoveryAutoCaptureSuspend(ULONGLONG,ULONGLONG){assert(false);}
+"""+queue_definition(source,r'\bstatic void sgQueueWork\([^;{}]*\)\s*\{')+'\n'
         cpp=cpp.replace('int passed=0;',queue_helpers+'\nint passed=0;')
     cpp=cpp.replace('int passed=0;',production_function('sgWaitForWork').replace('sleepRecoveryAutoWaitMs(', 'sleepFixtureAutoWaitMs(')+'\nint passed=0;')
     cpp=cpp.replace(' std::cout<<"sleep wake recovery production-header selftest:',r'''
@@ -1599,6 +1699,8 @@ entry_check=re.search(r'^static bool sgKernelPowerWakePredatesLatestEntry\([^;{}
 assert entry_check, 'production kernel entry guard missing'
 current_headers=['#include "sleep_kernel_cycle.h"']
 current_wake_ports=['static ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;',entry_check[0]]
+if 'sgLatestKernelControlSuspendEntryFileTime()' in h:
+    current_wake_ports.append('static ULONGLONG sgLatestKernelControlSuspendEntryFileTime() noexcept {return g_sgKernelCycles.latestControlSuspendEntryAt();}')
 if 'sgAcquireResumeFiles(' in h:
     start='template<class Current>\nstatic ymcc::sleepLegacyResume::ResumeLease sgAcquireResumeFiles('
     assert source.count(start)==1
@@ -1637,7 +1739,8 @@ if 'userRepairPower' in h:
       reset();marker(100);const auto prior=sgReadFile(SG_SLEEP_LEASE_DIR+L"\\100.txt");
       SgWakeRecoveryEntry entered{SG_SLEEP_LEASE_DIR,100,procs[100].created,prior};entered.sleepOwnerGeneration=7;
       const auto power=fixtureSleepRepairAdmission();
-      assert(power&&sgBeginUserSleepGameRecoveryUnlocked(7,{entered},"public-power-revoked",0,power));
+      assert(power&&sgBeginUserSleepGameRecoveryUnlocked(7,{entered},"public-power-revoked",0,power,
+          sgLatestKernelControlSuspendEntryFileTime()));
       bool hookRan=false;
       if(beforeNt)onProcessOpen=[&](DWORD){hookRan=true;g_sharedPowerRevocations.revoke();};
       else g_sharedPowerRevocations.revoke();
@@ -1647,11 +1750,57 @@ if 'userRepairPower' in h:
              !g_sgWakeRecovery.waitingForNextWake);
      }
      pass("public manual repair revocation rejects queued work and a late process-open without retiring its lease");
+     for(const std::string stage:{"before-submit","before-worker","before-NT","only-display"}){
+      reset();marker(100);const auto file=SG_SLEEP_LEASE_DIR+L"\\100.txt";const auto prior=sgReadFile(file);
+      SgWakeRecoveryEntry entry{SG_SLEEP_LEASE_DIR,100,procs[100].created,prior};entry.sleepOwnerGeneration=7;
+      g_sgKernelCycles.record(506,{100,7,1});const auto original=sgLatestKernelControlSuspendEntryFileTime();
+      const auto power=fixtureSleepRepairAdmission();assert(original==100&&power&&power->current());
+      const auto next=[&]{g_sgKernelCycles.record(506,{200,7,stage=="only-display"?12:1});};
+      if(stage=="before-submit")next();
+      const auto accepted=sgBeginUserSleepGameRecoveryUnlocked(7,{entry},"inspected-kernel-boundary",0,power,original);
+      assert(accepted==(stage!="before-submit"));
+      bool opened=false;
+      if(stage=="before-NT")onProcessOpen=[&](DWORD){opened=true;next();};
+      if(stage=="before-worker"||stage=="only-display")next();
+      at(0);onProcessOpen={};
+      assert(power->current()&&opened==(stage=="before-NT")&&!g_sgWakeRecoveryPending);
+      if(stage=="only-display"){
+       assert(sgLatestKernelControlSuspendEntryFileTime()==original&&!exists(100)&&procs[100].calls==1);
+      }else{
+       assert(sgLatestKernelControlSuspendEntryFileTime()==200&&fixtureNtDispatches.empty()&&owner.markerOwned&&
+              sgReadFile(file)==prior&&procs[100].depth==1&&!g_sgWakeRecovery.waitingForNextWake);
+       if(accepted)assert(lastFact("sleep-game-recovery-canceled")["reason"]=="user-repair-kernel-entry-changed");
+       assert(!sgBeginUserSleepGameRecoveryUnlocked(7,{entry},"old-inspection",0,power,original));
+       // Only a new, explicit inspection can supply the changed watermark.
+       const auto fresh=fixtureSleepRepairAdmission();
+       assert(sgBeginUserSleepGameRecoveryUnlocked(7,{entry},"fresh-inspection",0,fresh,200));at(0);
+       assert(!exists(100)&&procs[100].calls==1);
+      }
+      pass(("manual repair qualified kernel fence: "+stage).c_str());
+     }
 '''+footer)
 item_match=re.search(r'^struct SgWorkItem \{.*?^\};',source,re.S|re.M)
 item_stub='struct SgWorkItem { SgWork kind; unsigned long long generation; };'
 assert item_match is not None and cpp.count(item_stub)==1
 cpp=cpp.replace(item_stub,item_match[0])
+if handoff:
+    names=('generation','suspendSerial','sleepSequence','observedSequence','manualPauseFence',
+           'original107','entryOriginal','nativeBoundaryTick','queuedTick')
+    constants='\n'.join(f' constexpr ULONGLONG {key}={handoff[key]}ULL;' for key in names)
+    cutoff=handoff.get('queuedGameFileTime',handoff['entryOriginal']+(handoff['queuedTick']-handoff['nativeBoundaryTick'])*10000)
+    constants+=f'\n constexpr ULONGLONG queuedGameFileTime={cutoff}ULL;'
+    relay=(r/'tools/fixtures/sleep_residency/classifier_game_handoff.inc').read_text('utf-8')
+    cpp=cpp.replace('__CLASSIFIER_RELAY_DECL__','static int fixtureClassifierRelay();')
+    cpp=cpp.replace('__CLASSIFIER_RELAY_SELECT__','if(selected==L"classifier-handoff")return fixtureClassifierRelay();')
+    if 'wakeGameQueuedFileTime' in source: cpp+='\n#define YMCC_WAKE_GAME_KERNEL_CUTOFF 1\n'
+    cpp+='\n'+relay.replace('__CLASSIFIER_RECEIPT_FIELDS__',constants)
+    pins=('native/main.cpp','native/wake_game_recovery.h','native/sleep_power_dispatch.h',
+          'native/sleep_kernel_cycle.h','tools/sleep_wake_resume_selftest.py',
+          'tools/fixtures/sleep_residency/classifier_game_handoff.inc')
+    (out/'consumer-sources.json').write_text(json.dumps({name:hashlib.sha256((r/name).read_bytes()).hexdigest()
+        for name in pins},indent=2)+'\n','utf-8')
+else:
+    cpp=cpp.replace('__CLASSIFIER_RELAY_DECL__','').replace('__CLASSIFIER_RELAY_SELECT__','')
 cpp_path=out/'sleep_wake_resume_native_selftest.cpp'; cpp_path.write_text(cpp,'utf-8')
 vs=Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
 exe=out/'sleep_wake_resume_native_selftest.exe'; cmd=out/'run-wake-recovery-selftest.cmd'
@@ -1661,8 +1810,8 @@ toolchain_prefix=subprocess.check_output([str(node) if node.is_file() else 'node
                                          '-e',toolchain_js,str(vs)],cwd=r,text=True,encoding='utf-8')
 toolchain_prefix+=f'where cl.exe > "{out / "resolved-cl.txt"}"\r\nif errorlevel 1 exit /b 1\r\n'
 p0_argument = (' "'+a.p0_case+'"') if a.p0_case else ''
-source_options = ('/sourceDependencies "'+str(out/'dependencies.json')+'" ') if a.p0_case in ('public-dispatch', 'wake-admission-replay') else ''
-link_options = '/VERBOSE:LIB ' if a.p0_case in ('public-dispatch', 'wake-admission-replay') else ''
+source_options = ('/sourceDependencies "'+str(out/'dependencies.json')+'" ') if a.p0_case in ('public-dispatch', 'wake-admission-replay', 'classifier-handoff') else ''
+link_options = '/VERBOSE:LIB ' if a.p0_case in ('public-dispatch', 'wake-admission-replay', 'classifier-handoff') else ''
 journal_lib=' crypt32.lib' if '#include "sleep_legacy_resume_journal.h"' in cpp else ''
 cmd.write_text(toolchain_prefix+f'cl /nologo /std:c++20 /utf-8 /EHsc /MT /W3 {source_options}"{cpp_path}" /I"{r / "native"}" /I"{r / "deps/json"}" /Fo"{out / "sleep_wake_resume_selftest.obj"}" /Fe"{exe}" /link {link_options}advapi32.lib{journal_lib}\r\nif errorlevel 1 exit /b 1\r\n"{exe}" "{out / "owned-fixture-state"}"{p0_argument}\r\n',encoding='ascii')
 res=subprocess.run(['cmd.exe','/d','/c',str(cmd)],cwd=out,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)

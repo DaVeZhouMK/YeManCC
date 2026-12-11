@@ -10,6 +10,7 @@ namespace ymcc::monitorframe {
 class Output {
     std::uint64_t pid_=0,birth_=0,boundAt_=0,hardwareAt_=0;
     std::array<std::uint64_t,3> losslessOutput_{};
+    std::uint64_t losslessRetiredPollAt_=0;
     json hardware_=json::object();
     // Reuse the hardware packet and its history nodes across publications.
     std::uint64_t hardwareRevision_=0,packetHardwareRevision_=0,packetLastNow_=0;
@@ -74,7 +75,7 @@ class Output {
         touchHardware();
     }
     void resetHardwareProofForRollback() {
-        hardwareAt_=0;clearFrameProof();
+        hardwareAt_=losslessRetiredPollAt_=0;clearFrameProof();
         if(!hardware_.empty()){
             *hardware_.find("hardwareObservedAt")=0ULL;*hardware_.find("hardwareValidUntil")=0ULL;*hardware_.find("hardwarePollPeriodMs")=0ULL;
             *hardware_.find("gpu")=nullptr;*hardware_.find("packagePower")=-1;
@@ -137,14 +138,18 @@ public:
         hardwareLowSource_="hwinfo-presented-1percent-low";
         hardwareFrameLifetime_=missingGraceMs;hardwareFramePeriod_=0;
         pid_=birth_=boundAt_=hardwareAt_=0;hardware_=json::object();
-        losslessOutput_={};
+        losslessOutput_={};losslessRetiredPollAt_=0;
         hardwareRevision_=packetHardwareRevision_=packetLastNow_=0;
         packetScratch_=json(nullptr);frameTimesNode_.reset();for(auto& node:frameMetaNodes_)node.reset();packetSerializer_.reset();packetTextAdapter_.reset();packetTextScratch_.reset();packetHadHistory_=false;
         hardwareHistory_.reset();
     }
     void setLosslessOutput(const std::array<std::uint64_t,3>& output){
         // Do not carry a game's Low/curve into the compositor or vice versa.
-        if(losslessOutput_!=output){losslessOutput_=output;clearFrameProof();}
+        if(losslessOutput_!=output){
+            if(losslessOutput_[0]&&!hardware_.empty())
+                losslessRetiredPollAt_=(std::max)(losslessRetiredPollAt_,std::uint64_t(hardware_.value("fpsObservedAt",0ULL)));
+            losslessOutput_=output;clearFrameProof();
+        }
     }
     void bind(std::uint64_t pid,std::uint64_t birth,std::uint64_t selectedAt=0){
         if(pid!=pid_ || birth!=birth_ || !pid || !birth){
@@ -168,6 +173,12 @@ public:
             resetHardwareProofForRollback();
         }
         hardwareAt_=observed;
+        // After the compositor proof breaks, its last poll is no longer
+        // evidence for this output (even if the same HWND reappears). Ordinary
+        // game FPS and independently observed HW metrics keep their own rules.
+        if(losslessOutput_[0]&&observed<=losslessRetiredPollAt_){
+            hardwareMetrics(poll,gpu,power,game,now,periodMs);return;
+        }
         // A transient zero/sub-one PresentMon value is unavailable for the HUD.
         // Keep the preceding genuine HW proof only to its original deadline.
         // Metrics retain their independent current receipt. No FPS/LOW/frame

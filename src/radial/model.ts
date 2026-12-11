@@ -1,6 +1,6 @@
 /** YMCC-owned model. Polar selection/hysteresis references StarPie MIT 248b7236.
  * See docs/third-party/StarPie-MIT.txt. No WPF/StarPie process is required. */
-export type RadialAction = 'ymcc.show' | 'tdp' | 'performance' | 'performance.control' | 'fan' | 'fan.control' | 'input.pad' | 'input.gyro' | 'input.control' | 'monitor.templates' | 'steam.controls' | 'utility.control' | 'page.schedule' | 'page.fan' | 'page.monitor' | 'page.settings' | 'page.radial' | 'windows.thisPc' | 'windows.browser' | 'windows.taskView' | 'submenu' | 'none';
+export type RadialAction = 'ymcc.show' | 'tdp' | 'performance' | 'performance.control' | 'fan' | 'fan.control' | 'system.volume' | 'display.brightness' | 'input.pad' | 'input.gyro' | 'input.control' | 'monitor.templates' | 'steam.controls' | 'utility.control' | 'page.schedule' | 'page.fan' | 'page.monitor' | 'page.settings' | 'page.radial' | 'windows.thisPc' | 'windows.browser' | 'windows.taskView' | 'submenu' | 'none';
 export interface RadialItem { id: string; label: string; action: RadialAction; enabled: boolean; children?: RadialItem[] }
 export interface RadialSettings {
   schemaVersion: 1; revision: number; enabled: boolean; monitorHold: boolean; holdMs: number;
@@ -8,6 +8,7 @@ export interface RadialSettings {
 }
 export const ACTIONS: { value: RadialAction; label: string }[] = [
   {value:'ymcc.show',label:'呼出 YMCC'}, {value:'tdp',label:'TDP 转盘'}, {value:'performance',label:'性能调度控件'},
+  {value:'system.volume',label:'系统音量'}, {value:'display.brightness',label:'屏幕亮度'},
   {value:'monitor.templates',label:'监控模板 A/B'}, {value:'steam.controls',label:'Steam 菜单'}, {value:'input.pad',label:'虚拟手柄'}, {value:'input.gyro',label:'陀螺仪控制'}, {value:'fan',label:'风扇档位'}, {value:'submenu',label:'二级菜单'}, {value:'page.schedule',label:'性能调度'}, {value:'page.fan',label:'风扇控制'},
   {value:'page.monitor',label:'监控设置'}, {value:'page.settings',label:'YMCC 设置'}, {value:'page.radial',label:'轮盘设置'},
   {value:'windows.thisPc',label:'我的电脑'}, {value:'windows.browser',label:'默认浏览器'}, {value:'windows.taskView',label:'切换程序'}, {value:'none',label:'留空'},

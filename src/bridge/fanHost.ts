@@ -318,6 +318,7 @@ export interface FanHostProcess {
 }
 
 type FanHostLaunchGuard = (stage?: 'spawn') => void | Promise<void>;
+type FanTimeoutRecovery = { credential?: { path: string; token: string } };
 
 export interface FanHostLauncher {
   start(config: FanHostConfig, assertCurrent?: FanHostLaunchGuard, options?: BootPreferenceWrite): Promise<FanHostProcess>;
@@ -341,25 +342,41 @@ export class NativeFanHostLauncher implements FanHostLauncher {
     const submitted = captureBootPreferenceWrite(options);
     await assertCurrent?.();
     config.confirmationToken = '';
-    try { return await this.startCore(config, assertCurrent, submitted); }
+    const recovery: FanTimeoutRecovery = {};
+    try { return await this.startCore(config, recovery, assertCurrent, submitted); }
     catch (error) {
       const timeout = error instanceof Error && /^IPC command timed out: (?:fs\.(?:exists|readTextRange|mkdir|writeTextFileAtomic)|app\.(?:dataDir|fanStateDir|prepareFormalFanSession|pid)|shell\.hidden|proc\.findExact|process\.identity)$/.test(error.message);
-      // Lost metadata/launch acknowledgement cannot strand a reachable,
-      // authenticated exact-image owner. Probe/adopt it once; never replay
-      // the uncertain file write/launch, enter AI->real fallback, or bypass
-      // the lifecycle handshake/Open/control admission that follows start().
-      if (!timeout || config.aiMockSession || !isSessionToken(config.sessionToken)) throw error;
-      const adopted = await this.tryAdoptAuthenticatedResidentHost(config).catch(() => undefined);
-      if (!adopted) throw error;
+      // The cached token is not permission to bypass this attempt's Native
+      // ACL preparation or sidecar readback. Only recover after both succeeded.
+      // Preserve same-click read-only adoption after a later lost launch/IPC
+      // acknowledgement; never replay the uncertain mutation.
+      config.confirmationToken = '';
+      const credential = recovery.credential;
+      if (!timeout || !credential || !isSessionToken(credential.token)) throw error;
+      const { path, token } = credential;
+      const stillBound = () => !config.aiMockSession && config.sessionTokenPath === path && config.sessionToken === token;
+      const readBack = () => readFanSessionToken(path).catch(() => undefined);
+      // This is read-only reconciliation of the same attempt, not a retry or
+      // permission to borrow a different sidecar after an unknown launch.
+      if (!stillBound()) throw error;
       await assertCurrent?.();
-      config.confirmationToken = config.sessionToken;
+      if (await readBack() !== token) throw error;
+      await assertCurrent?.();
+      if (!stillBound()) throw error;
+      const adopted = await this.tryAdoptAuthenticatedResidentHost({ ...config, sessionTokenPath: path, sessionToken: token }).catch(() => undefined);
+      if (!adopted || !stillBound()) throw error;
+      await assertCurrent?.();
+      if (await readBack() !== token) throw error;
+      await assertCurrent?.();
+      if (!stillBound()) throw error;
+      config.confirmationToken = token;
       this.onStage?.('resident-host-adopted');
       fanDiagnosticLog('lifecycle.start-stage', { stage: 'resident-host-adopted-after-ipc-timeout', pid: adopted.pid });
       return adopted;
     }
   }
 
-  private async startCore(config: FanHostConfig, assertCurrent?: FanHostLaunchGuard, options: BootPreferenceWrite = {}): Promise<FanHostProcess> {
+  private async startCore(config: FanHostConfig, recovery: FanTimeoutRecovery, assertCurrent?: FanHostLaunchGuard, options: BootPreferenceWrite = {}): Promise<FanHostProcess> {
     let rawSession: unknown;
     try { rawSession = await app.aiFanMockSession(); }
     catch (error) {
@@ -393,22 +410,41 @@ export class NativeFanHostLauncher implements FanHostLauncher {
     this.onStage?.('fan-state-dir-resolved');
     fanDiagnosticLog('lifecycle.start-stage', { stage: 'fan-state-dir-resolved', fanStateDirectory });
     await assertCurrent?.();
-    config.sessionTokenPath = joinWindowsPath(fanStateDirectory, 'YeManFanHost.session');
+    const stableTokenPath = joinWindowsPath(fanStateDirectory, 'YeManFanHost.session');
+    config.sessionTokenPath = stableTokenPath;
     // [LIFECYCLE:FAN:START] An earlier attempt's cache is not a current disk
     // observation. Explicit retry rereads the stable sidecar once; read faults
     // stop this attempt without minting, migration, or an automatic retry loop.
     config.sessionToken = '';
-    config.sessionToken = await readFanSessionToken(config.sessionTokenPath) ?? '';
+    config.sessionToken = await readFanSessionToken(stableTokenPath) ?? '';
     // One-time migration preserves the legacy original and confirms the stable
     // sidecar before the token can authenticate/adopt a resident listener.
     if (!config.sessionToken) {
       const legacyDataDirectory = await app.dataDir();
       const legacyPath = joinWindowsPath(legacyDataDirectory, 'fan-host\\YeManFanHost.session');
-      if (legacyPath.toLowerCase() !== config.sessionTokenPath.toLowerCase()) {
+      if (legacyPath.toLowerCase() !== stableTokenPath.toLowerCase()) {
         const legacy = await readFanSessionToken(legacyPath);
-        if (legacy) { await assertCurrent?.(); config.sessionToken = await persistFanSessionToken(config.sessionTokenPath, legacy, options); }
+        if (legacy) { await assertCurrent?.(); config.sessionToken = await persistFanSessionToken(stableTokenPath, legacy, options); }
       }
     }
+    const adoptionCredential = { path: stableTokenPath, token: config.sessionToken };
+    recovery.credential = adoptionCredential;
+    const requireAdoptionBinding = () => {
+      if (config.aiMockSession || config.sessionTokenPath !== adoptionCredential.path ||
+          config.sessionToken !== adoptionCredential.token) throw new Error('FAN_SESSION_ADOPTION_UNCONFIRMED');
+    };
+    const confirmAdoption = async () => {
+      await assertCurrent?.();
+      requireAdoptionBinding();
+      // A healthy response authenticates the Host with the token it already
+      // holds, not the contents of the stable sidecar at handoff.
+      if (!isSessionToken(adoptionCredential.token) ||
+          await readFanSessionToken(adoptionCredential.path).catch(() => undefined) !== adoptionCredential.token)
+        throw new Error('FAN_SESSION_ADOPTION_UNCONFIRMED');
+      await assertCurrent?.();
+      requireAdoptionBinding();
+      config.confirmationToken = adoptionCredential.token;
+    };
     // 203/Fan b141（CP-05）：凭据来源证据（**非秘密**）——bridge 实际用的是哪份 sidecar、
     // 格式是否成立、版本标识是什么。绝不写凭据值/前缀。
     fanDiagnosticLog('lifecycle.credential-source', {
@@ -420,10 +456,10 @@ export class NativeFanHostLauncher implements FanHostLauncher {
     // process and YeManFanHost are still in the HC Suspended session. Adopt
     // that authenticated Host instead of Close/shutdown/relaunch, which races
     // OEM/ACPI and previously fault-locked the Fan route out of the sidebar.
+    requireAdoptionBinding();
     const adopted = await this.tryAdoptAuthenticatedResidentHost(config);
     if (adopted) {
-      await assertCurrent?.();
-      config.confirmationToken = config.sessionToken;
+      await confirmAdoption();
       fanDiagnosticLog('lifecycle.start-stage', {
         stage: 'resident-host-adopted',
         pid: adopted.pid,
@@ -442,10 +478,10 @@ export class NativeFanHostLauncher implements FanHostLauncher {
     // recoverPreviousHost must not Close a live HC session. If it returned
     // because the Suspended/Ready Host is still the SystemPending owner,
     // adopt it here instead of mutating payload ACLs or launching a second Host.
+    requireAdoptionBinding();
     const adoptedAfterRecover = await this.tryAdoptAuthenticatedResidentHost(config);
     if (adoptedAfterRecover) {
-      await assertCurrent?.();
-      config.confirmationToken = config.sessionToken;
+      await confirmAdoption();
       fanDiagnosticLog('lifecycle.start-stage', {
         stage: 'resident-host-adopted-after-recover',
         pid: adoptedAfterRecover.pid,
@@ -477,7 +513,8 @@ export class NativeFanHostLauncher implements FanHostLauncher {
       }
       await assertCurrent?.();
       const nextToken = createSessionToken();
-      config.sessionToken = await persistFanSessionToken(config.sessionTokenPath, nextToken, options);
+      config.sessionToken = await persistFanSessionToken(stableTokenPath, nextToken, options);
+      recovery.credential = { path: stableTokenPath, token: config.sessionToken };
     }
     // Atomic-write success is not enough for a recovery capability: verify the
     // exact bytes that the next process and native exit fallback will read.
@@ -491,10 +528,7 @@ export class NativeFanHostLauncher implements FanHostLauncher {
     // legacy packages continue using their original HC entry point.
     const v3AdapterPath = joinWindowsPath(config.hostDirectory, FAN_HOST_V3_ADAPTER_FILE);
     if (await fs.exists(v3AdapterPath)) config.hcAssemblyPath = v3AdapterPath;
-    // YeManFanHost accepts real writes only when this invocation proves
-    // possession of the random session token. This value never enters HTTP
-    // payloads and is regenerated whenever the protected sidecar is absent.
-    config.confirmationToken = config.sessionToken;
+
     // Keep this authenticated probe for the narrow case where a listener
     // appeared between the preflight and payload verification. It is
     // idempotent and still verifies exact executable identity first.
@@ -502,7 +536,18 @@ export class NativeFanHostLauncher implements FanHostLauncher {
     await assertCurrent?.();
     const parentPid = await app.pid();
     if (!Number.isSafeInteger(parentPid) || parentPid <= 0) throw new Error('FAN_SHARED_POWER_PARENT_PID_REQUIRED');
+    const launchCredential = recovery.credential;
+    const stillBound = () => !!launchCredential && !config.aiMockSession &&
+      config.sessionTokenPath === launchCredential.path && config.sessionToken === launchCredential.token;
     await assertCurrent?.('spawn');
+    // The wake/parent preflight may outlive the earlier sidecar read. Only
+    // dispatch with the original path and token, never a later config value.
+    if (!launchCredential || !stillBound() || !isSessionToken(launchCredential.token) ||
+        await readFanSessionToken(launchCredential.path).catch(() => undefined) !== launchCredential.token)
+      throw new Error('FAN_SESSION_SPAWN_UNCONFIRMED');
+    await assertCurrent?.();
+    if (!stillBound()) throw new Error('FAN_SESSION_SPAWN_UNCONFIRMED');
+    config.confirmationToken = launchCredential.token;
     const launched = await shell.hidden(config.hostExecutable, [
       '--real-backend',
       '--hc-assembly',
@@ -514,13 +559,13 @@ export class NativeFanHostLauncher implements FanHostLauncher {
       '--protocol-version',
       String(config.protocolVersion),
       '--session-token-file',
-      config.sessionTokenPath,
+      launchCredential.path,
       ...(config.allowHardwareWrites ? [
         '--allow-hardware-writes',
         '--authorization',
         config.authorizationPath,
         '--confirm',
-        config.confirmationToken,
+        launchCredential.token,
       ] : []),
     ], options);
     if (!launched.ok || !launched.pid) throw new Error('Fan Host 启动失败');
@@ -850,9 +895,22 @@ export class NativeFanHostLauncher implements FanHostLauncher {
     if (!config.sessionToken) {
       try { config.sessionToken = (await fs.readTextFile(config.sessionTokenPath, 4096)).trim(); } catch { return; }
     }
+    const recoveryCredential = { path: config.sessionTokenPath, token: config.sessionToken };
+    const requireRecoveryCredential = async () => {
+      const stillBound = () => config.sessionTokenPath === recoveryCredential.path &&
+        config.sessionToken === recoveryCredential.token;
+      await assertCurrent?.();
+      // A listener may still accept the old token after the stable sidecar
+      // changes. Its read replies alone do not authorize another mutation.
+      if (!stillBound() || !isSessionToken(recoveryCredential.token) ||
+          await readFanSessionToken(recoveryCredential.path).catch(() => undefined) !== recoveryCredential.token)
+        throw new Error('FAN_SESSION_RECOVERY_UNCONFIRMED');
+      await assertCurrent?.();
+      if (!stillBound()) throw new Error('FAN_SESSION_RECOVERY_UNCONFIRMED');
+    };
     let health: any;
     try {
-      const response = await http.request(`${config.baseUrl}/health`, { method: 'GET', headers: { 'X-YeMan-Fan-Session': config.sessionToken } });
+      const response = await http.request(`${config.baseUrl}/health`, { method: 'GET', headers: { 'X-YeMan-Fan-Session': recoveryCredential.token } });
       if (response.status === 403) throw terminalFanHttpRefusal(response.status);
       if (response.status === 401) {
         // A 401 with our sidecar token has two meanings: an old pre-token Host
@@ -929,7 +987,7 @@ export class NativeFanHostLauncher implements FanHostLauncher {
     try {
       const stateResponse = await http.request(`${config.baseUrl}/api/state`, {
         method: 'GET',
-        headers: { 'X-YeMan-Fan-Session': config.sessionToken },
+        headers: { 'X-YeMan-Fan-Session': recoveryCredential.token },
         timeoutMs: 2000,
       });
       const stateRefusal = terminalFanHttpRefusal(stateResponse.status);
@@ -964,7 +1022,7 @@ export class NativeFanHostLauncher implements FanHostLauncher {
         oemRestoreConfirmed: retiredState.oemRestoreConfirmed === true });
       // Existing exact-instance exit proof, unchanged deadline. No duplicate
       // Close, shutdown success claim, credential rotation or second writer.
-      await this.confirmExactPreviousHostExit(previousInstance, assertCurrent);
+      await this.confirmExactPreviousHostExit(previousInstance, assertCurrent, requireRecoveryCredential);
       await assertCurrent?.();
       return;
     }
@@ -976,10 +1034,10 @@ export class NativeFanHostLauncher implements FanHostLauncher {
       // CurrentDevice.Close into the same ACPI/HID lifecycle.
       let closeResponse: { status: number; body: string } | undefined;
       let closeResult: any;
-      await assertCurrent?.();
+      await requireRecoveryCredential();
       try {
         closeResponse = await http.request(`${config.baseUrl}/api/close`, {
-          method: 'POST', headers: { 'Content-Type': 'application/json', 'X-YeMan-Fan-Session': config.sessionToken }, body: '{}', timeoutMs: 45000,
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'X-YeMan-Fan-Session': recoveryCredential.token }, body: '{}', timeoutMs: 45000,
         });
         closeResult = JSON.parse(closeResponse.body || '{}');
       } catch { /* recover the original Host operation by observation only */ }
@@ -1008,9 +1066,9 @@ export class NativeFanHostLauncher implements FanHostLauncher {
         previousCloseUnresolved = true;
       }
       if (!previousCloseUnresolved) {
-        await assertCurrent?.();
+        await requireRecoveryCredential();
         const shutdownResponse = await http.request(`${config.baseUrl}/api/shutdown`, {
-          method: 'POST', headers: { 'Content-Type': 'application/json', 'X-YeMan-Fan-Session': config.sessionToken }, body: '{}',
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'X-YeMan-Fan-Session': recoveryCredential.token }, body: '{}',
         });
         if (shutdownResponse.status >= 300 && shutdownResponse.status !== 404) {
           throw new Error(`旧 Host shutdown 返回 ${shutdownResponse.status}`);
@@ -1027,7 +1085,7 @@ export class NativeFanHostLauncher implements FanHostLauncher {
     // be confirmed gone through its verified identity (bound PID +
     // processCreated + path) before a new writer may be created.
     await assertCurrent?.();
-    await this.confirmExactPreviousHostExit(previousInstance, assertCurrent);
+    await this.confirmExactPreviousHostExit(previousInstance, assertCurrent, requireRecoveryCredential);
     await assertCurrent?.();
   }
 
@@ -1068,6 +1126,7 @@ export class NativeFanHostLauncher implements FanHostLauncher {
    * throws a specific block so the caller never spawns a concurrent writer. */
   private async confirmExactPreviousHostExit(
     instance: { pid: number; processCreated: string; path: string }, assertCurrent?: () => void | Promise<void>,
+    beforeTerminate?: () => Promise<void>,
   ): Promise<void> {
     await assertCurrent?.();
     const deadline = monotonicNowMs() + FAN_PREVIOUS_HOST_EXIT_OBSERVE_MS;
@@ -1085,6 +1144,7 @@ export class NativeFanHostLauncher implements FanHostLauncher {
       await new Promise<void>((resolve) => setTimeout(resolve, 100));
     }
     await assertCurrent?.();
+    if (beforeTerminate) await beforeTerminate();
     const result = await proc
       .terminateExact(instance.pid, instance.processCreated, instance.path)
       .catch(() => null);

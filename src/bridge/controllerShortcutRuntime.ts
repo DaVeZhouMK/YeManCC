@@ -114,8 +114,11 @@ export function startControllerShortcutRuntime() {
         const next=frameRateSetting({...previous,fps:params.operation==='toggle'&&previous.fps>0?0:target,lastFps:previous.fps>0?previous.fps:previous.lastFps},previous);
         await ready(context);const result=await updateContinuousPerformanceControls(current.identity,{frameRate:next},isCurrent);context.checkpoint();
         const fps=result.frameRates[current.side].fps,applied=result.frameRateApplied===true;
-        return {state:applied?'applied':'saved',title:'锁帧控制',
-          message:applied?(fps?'已设置 '+fps+' FPS 锁帧。':'已关闭锁帧。'):'锁帧选择已保存，应用尚未确认。',
+        if(fps!==next.fps)return {state:'failed',title:'锁帧控制',message:'锁帧设置已变化，本次请求未确认。'};
+        const saved=result.frameRateSaved===true;
+        return {state:applied?'applied':saved?'saved':'pending',title:'锁帧控制',
+          message:applied?(fps?'已设置 '+fps+' FPS 锁帧。':'已关闭锁帧。'):
+            saved?'锁帧选择已保存，应用尚未确认。':'锁帧选择未变，应用尚未确认。',
           value:{text:fps?fps+' FPS':'关闭',number:fps,unit:'FPS'}};
       }),
       'fan.switchPreset':(params,context)=>locked(context,async()=>{

@@ -4,22 +4,40 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {calibrationFixtureChildEnvironment, calibrationToolchainPreamble, makeFreshCalibrationFixtureOutput,
+  reclaimCalibrationFixtureScratch} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {extract} from './fixtures/msi_owned_return_retired_io/source-binding.mjs';
 
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const args=process.argv.slice(2);
 const option=(name,fallback)=>{const index=args.indexOf(name);return index<0?fallback:args[index+1];};
-const output=path.resolve(option('--output',path.join(repo,'work/native-foreground-latency')));
+const workspace=path.resolve(repo,'../../..');
+const explicitOutput=args.includes('--output');
+const requestedOutput=option('--output',null);
+assert(!explicitOutput || (args.filter(a=>a==='--output').length===1 && requestedOutput && !requestedOutput.startsWith('--')),
+  'Expected one path after --output');
+const output=explicitOutput ? path.resolve(requestedOutput) :
+  path.join(workspace,'Temp','lc-'+crypto.randomBytes(6).toString('hex'));
+assert.equal(path.parse(workspace).root.toLowerCase(),'g:\\','Expected G: workspace');
+const childEnvironment=calibrationFixtureChildEnvironment(output);
 const hash=data=>crypto.createHash('sha256').update(data).digest('hex');
 const rootReturnOnlyFlags=['--runtime-source','--diagnostic-source','--baseline-runtime','--baseline-diagnostic','--variant','--prepare-only'];
 if(!['gpd-root-return','gpd-idle-wake'].includes(option('--case',null)))assert(!args.some(arg=>rootReturnOnlyFlags.includes(arg)),'Private source/variant options require an explicit GPD case');
+makeFreshCalibrationFixtureOutput(workspace,output);
+try {
+    await runSelection();
+} finally {
+    if(!explicitOutput)console.log('FIXTURE_SCRATCH_RECLAIMED '+
+        JSON.stringify(reclaimCalibrationFixtureScratch(workspace,output)));
+}
+
+async function runSelection(){
 if(args.includes('--case')&&option('--case',null)==='gpd-root-return'){
  const {runGpdRootReturn}=await import('./gpd-root-return.mjs');
- runGpdRootReturn({repo,args,output,extract,calibrationToolchainPreamble,runnerPath:fileURLToPath(import.meta.url)});
+ runGpdRootReturn({repo,args,output,extract,calibrationToolchainPreamble,childEnvironment,runnerPath:fileURLToPath(import.meta.url)});
 }else if(option('--case',null)==='gpd-idle-wake'){
  const {runGpdIdleWake}=await import('./gpd-idle-wake.mjs');
- runGpdIdleWake({repo,args,output,extract,calibrationToolchainPreamble,runnerPath:fileURLToPath(import.meta.url)});
+ runGpdIdleWake({repo,args,output,extract,calibrationToolchainPreamble,childEnvironment,runnerPath:fileURLToPath(import.meta.url)});
 }else if(args.includes('--case')){
  assert.equal(option('--case',null),'helper-exit-query','Unknown or empty foreground selection');
  assert(!args.includes('--power-order')&&args.includes('--output'),'helper-exit-query requires explicit output and exclusive selection');
@@ -28,6 +46,11 @@ if(args.includes('--case')&&option('--case',null)==='gpd-root-return'){
 }else if(args.includes('--power-order')){
     runPowerOrder();
 }else{
+    runSnapshotLatency();
+}
+}
+
+function runSnapshotLatency(){
 const files=['native/main.cpp','native/msi_native_foreground_isolation_runtime.h','tools/fixtures/native_foreground_snapshot/fixture.cpp'];
 const sources=Object.fromEntries(files.map(file=>[file,fs.readFileSync(path.join(repo,file),'utf8')]));
 const identities=files.map(file=>({file,sha256:hash(fs.readFileSync(path.join(repo,file)))}));
@@ -69,10 +92,11 @@ for(const variant of variants){
     const vcvars='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
     const command=calibrationToolchainPreamble(vcvars)+`cl /nologo /std:c++20 /utf-8 /EHsc ${variant.flags} /I"${path.join(repo,'deps/json')}" Actual.cpp /FoFixture.obj /FeFixture.exe\r\nexit /b %errorlevel%\r\n`;
     const build=path.join(directory,'build.cmd');fs.writeFileSync(build,command);
-    const built=spawnSync('cmd.exe',['/d','/c',build],{encoding:'utf8',cwd:directory,timeout:60000,windowsHide:true});
+    const built=spawnSync('cmd.exe',['/d','/c',build],{encoding:'utf8',cwd:directory,env:childEnvironment,timeout:60000,windowsHide:true});
     fs.writeFileSync(path.join(directory,'build.log'),(built.stdout??'')+(built.stderr??''));
-    assert.equal(built.status,0,'Build failed: '+directory+'/build.log');
-    const executed=spawnSync(path.join(directory,'Fixture.exe'),[path.join(directory,'RESULT.json')],{encoding:'utf8',cwd:directory,timeout:10000,windowsHide:true});
+    assert.equal(built.status,0,'Build failed: '+(explicitOutput ? directory+'/build.log' :
+        (String(built.error??'')+'\n'+(built.stdout??'')+(built.stderr??'')).slice(-4000)));
+    const executed=spawnSync(path.join(directory,'Fixture.exe'),[path.join(directory,'RESULT.json')],{encoding:'utf8',cwd:directory,env:childEnvironment,timeout:10000,windowsHide:true});
     fs.writeFileSync(path.join(directory,'run.log'),(executed.stdout??'')+(executed.stderr??''));
     const result=JSON.parse(fs.readFileSync(path.join(directory,'RESULT.json'),'utf8'));
     if(variant.mutation){
@@ -185,7 +209,7 @@ function runPowerOrder(){
             const build=path.join(directory,'build.cmd');fs.writeFileSync(build,command,{flag:'wx'});
             const invoke=(program,argv,cap,phase)=>{
                 const begin=Date.now(),timeout=remaining(cap);
-                const result=spawnSync(program,argv,{encoding:'utf8',cwd:directory,timeout,windowsHide:true});
+                const result=spawnSync(program,argv,{encoding:'utf8',cwd:directory,env:childEnvironment,timeout,windowsHide:true});
                 const receipt={program,argv,elapsedMs:Date.now()-begin,timeoutMs:timeout,exitCode:result.status,signal:result.signal,
                     error:result.error?{code:result.error.code,message:result.error.message}:null};
                 fs.writeFileSync(path.join(directory,phase+'.log'),(result.stdout??'')+(result.stderr??''),{flag:'wx'});
@@ -257,7 +281,14 @@ function runHelperExitQuery(){
  const direct=cycle.slice(cycle.indexOf('    DWORD exitCode=1;'),cycle.indexOf('    msiNativeForegroundSettleHelperDiagnosticLocked(exitCode);'));assert(direct.includes('helperExitQuerySucceeded=GetExitCodeProcess'));
  const jsonStart=receipt.indexOf('{"helperExitQuery",'),jsonEnd=receipt.indexOf('\n        {"helperDiagnostic",',jsonStart);assert(jsonStart>=0&&jsonEnd>jsonStart);
  const jsonMember=receipt.slice(jsonStart,jsonEnd).trim().replace(/,$/,'');
- const bindings={'@@QUERY_STATE@@':state[0],'@@QUERY_RESET@@':reset[0],'@@QUERY_DIRECT@@':direct,'@@QUERY_JSON@@':jsonMember,'@@POLL@@':poll};
+ const terminalClock=extract(runtime,'function','msiNativeForegroundTerminalObservationTick',files[0],spans);
+ const clockCapture=receipt.match(/const auto helperTerminalObservedTick=msiNativeForegroundTerminalObservationTick\(phase,reason,helper,s\);/);
+ const clockEmission=receipt.match(/if\(helperTerminalObservedTick\)detail\["helperTerminalObservedTick"\]=helperTerminalObservedTick;/);
+ const inputCapture=receipt.indexOf('{"inputBoundary",controllerIsolationPhysicalEvidence()}');
+ assert(clockCapture&&clockEmission&&inputCapture>clockCapture.index&&inputCapture<clockEmission.index,
+  'Terminal tick must be captured before the original input cache port');
+ const bindings={'@@QUERY_STATE@@':state[0],'@@QUERY_RESET@@':reset[0],'@@QUERY_DIRECT@@':direct,'@@QUERY_JSON@@':jsonMember,'@@POLL@@':poll,
+  '@@TERMINAL_CLOCK@@':terminalClock,'@@CLOCK_CAPTURE@@':clockCapture[0],'@@CLOCK_EMISSION@@':clockEmission[0]};
  let generated=template;for(const [marker,body] of Object.entries(bindings)){assert.equal(generated.split(marker).length,2,marker);generated=generated.replace(marker,()=>body);}assert(!generated.includes('@@'));
  const capture='s.helperExitQueryAttempted=true;\n    s.helperExitQuerySucceeded=GetExitCodeProcess(s.cycleProcess,&code)!=FALSE;\n    s.helperExitQueryError=s.helperExitQuerySucceeded?ERROR_SUCCESS:GetLastError();\n    const bool ok=s.helperExitQuerySucceeded && code==0;';
  const normalized=generated.replace(/\r\n/g,'\n');assert.equal(normalized.split(capture).length,2);
@@ -271,8 +302,8 @@ function runHelperExitQuery(){
    const vcvars='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
    const command=calibrationToolchainPreamble(vcvars)+`cl /nologo /std:c++20 /utf-8 /EHsc /O2 /MD /showIncludes /sourceDependencies dependencies.json /I"${path.join(repo,'deps/json')}" Actual.cpp /FoFixture.obj /FeFixture.exe /link /VERBOSE:LIB /INCREMENTAL:NO\r\nexit /b %errorlevel%\r\n`;
    fs.writeFileSync(path.join(d,'build.cmd'),command,{flag:'wx'});
-   const built=spawnSync('cmd.exe',['/d','/c',path.join(d,'build.cmd')],{cwd:d,encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(d,'build.log'),(built.stdout||'')+(built.stderr||''),{flag:'wx'});assert.equal(built.status,0,'Build failed '+d);
-   const ran=spawnSync(path.join(d,'Fixture.exe'),[],{cwd:d,encoding:'utf8',windowsHide:true,timeout:10000});fs.writeFileSync(path.join(d,'run.log'),(ran.stdout||'')+(ran.stderr||''),{flag:'wx'});const report=JSON.parse(ran.stdout);
+   const built=spawnSync('cmd.exe',['/d','/c',path.join(d,'build.cmd')],{cwd:d,env:childEnvironment,encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(d,'build.log'),(built.stdout||'')+(built.stderr||''),{flag:'wx'});assert.equal(built.status,0,'Build failed '+d);
+   const ran=spawnSync(path.join(d,'Fixture.exe'),[],{cwd:d,env:childEnvironment,encoding:'utf8',windowsHide:true,timeout:10000});fs.writeFileSync(path.join(d,'run.log'),(ran.stdout||'')+(ran.stderr||''),{flag:'wx'});const report=JSON.parse(ran.stdout);
    if(variant.expectedFailure){assert.equal(ran.status,1);assert.equal(report.failure,variant.expectedFailure);assert.deepEqual(report.caseNames,expected.slice(0,expected.indexOf(variant.expectedFailure)+1));}
    else{assert.equal(ran.status,0);assert(report.passed);assert.deepEqual(report.caseNames,expected);}
    result.configurations.push({name:variant.name,exitCode:ran.status,expectedFailure:variant.expectedFailure||null,report,sourceSha256:hash(variant.code),binarySha256:hash(fs.readFileSync(path.join(d,'Fixture.exe')))});

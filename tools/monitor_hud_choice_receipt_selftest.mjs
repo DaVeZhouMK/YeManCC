@@ -42,7 +42,7 @@ const ports={
   './deckySidebar':'export const deckySidebar={};',
   './steamSettings':'export const steamSettings={};',
   './yeman':`const reject=()=>{throw Error('unexpected RTSS access');};
-    export const rtssRunning=reject,toggleRtss=reject,readOverlayLayout=reject,setOverlayLayout=reject,readRtssZoom=reject,monitorOn=reject;`,
+    export const readRtssMonitorState=reject;export const rtssRunning=reject,toggleRtss=reject,readOverlayLayout=reject,setOverlayLayout=reject,readRtssZoom=reject,monitorOn=reject;`,
 };
 const bundle=await build({absWorkingDir:root,bundle:true,write:false,platform:'node',format:'esm',stdin:{resolveDir:root,loader:'ts',contents:`
   export {normalizeSettings, setSettingsDirectory} from './src/bridge/settingsRepository';

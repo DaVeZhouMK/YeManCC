@@ -343,11 +343,23 @@
       "anchors": [
         {
           "file": "native/main.cpp",
-          "text": "ipc_emit_owned_gyro_telemetry"
+          "text": "gamepadSerialPostOwnedGyroTelemetry([&]() -> ymcc::gyro_telemetry::Record"
         },
         {
           "file": "native/main.cpp",
-          "text": "gamepadSerialPostOwnedEvent"
+          "text": "payload->gyroTelemetry = std::make_unique<ymcc::gyro_telemetry::Record>(std::move(data));"
+        },
+        {
+          "file": "native/main.cpp",
+          "text": "ipc_emit_owned_gyro_record(std::move(*event->gyroTelemetry));"
+        },
+        {
+          "file": "native/main.cpp",
+          "text": "static void ipc_emit_owned_gyro_record(ymcc::gyro_telemetry::Record data)"
+        },
+        {
+          "file": "native/main.cpp",
+          "text": "if (*validatedWire != referenceWire)"
         },
         {
           "file": "native/main.cpp",

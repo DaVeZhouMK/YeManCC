@@ -1,11 +1,12 @@
 #include <iostream>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #include "json.hpp"
 using json=nlohmann::json;
-using DWORD=unsigned long;using BOOL=int;using HANDLE=void*;
+using DWORD=unsigned long;using BOOL=int;using HANDLE=void*;using ULONGLONG=unsigned long long;
 constexpr DWORD ERROR_SUCCESS=0,WAIT_OBJECT_0=0,WAIT_TIMEOUT=258;
 constexpr BOOL FALSE=0,TRUE=1;
 struct InertWriter {
@@ -26,7 +27,7 @@ using MsiNativeForegroundLease=Lease;
 static Lease g_msiNativeForegroundLease;
 static bool g_msiNativeForegroundCyclePending=false;
 static HANDLE childHandle=reinterpret_cast<HANDLE>(11);
-static unsigned waits=0,queries=0,errorReads=0,closes=0,settles=0,receipts=0;
+static unsigned waits=0,queries=0,errorReads=0,closes=0,settles=0,receipts=0,clockReads=0,cacheCaptures=0;
 static bool queryOk=true,closeOk=true;static DWORD waitResult=WAIT_OBJECT_0,childExit=0,queryError=5;
 static json receipt;
 static DWORD WaitForSingleObject(HANDLE h,DWORD timeout){if(h!=childHandle||timeout!=0)throw std::logic_error("foreign or blocking wait");++waits;return waitResult;}
@@ -34,7 +35,21 @@ static BOOL GetExitCodeProcess(HANDLE h,DWORD* out){if(h!=childHandle)throw std:
 static DWORD GetLastError(){++errorReads;return queryError;}
 static BOOL CloseHandle(HANDLE h){if(h!=childHandle)throw std::logic_error("foreign close");++closes;return closeOk?TRUE:FALSE;}
 static json queryEvidence(const Lease& s){return json{@@QUERY_JSON@@};}
-static void msiNativeForegroundReceipt(const char* phase,const char* reason){++receipts;receipt={{"phase",phase},{"reason",reason},{"helperExitQuery",queryEvidence(g_msiNativeForegroundLease)["helperExitQuery"]}};}
+enum class MsiNativeForegroundHelperReceipt { LeaseOwner, NoAttempt };
+static ULONGLONG GetTickCount64(){
+ if(queries==0||closes==0||g_msiNativeForegroundLease.cycleProcess||cacheCaptures)throw std::runtime_error("clock outside terminal-before-cache scope");
+ ++clockReads;return 1234;
+}
+@@TERMINAL_CLOCK@@
+static void msiNativeForegroundReceipt(const char* phase,const char* reason){
+ ++receipts;const auto& s=g_msiNativeForegroundLease;
+ const auto helper=MsiNativeForegroundHelperReceipt::LeaseOwner;
+ @@CLOCK_CAPTURE@@
+ ++cacheCaptures; // The product source order was checked by the extractor.
+ json detail={{"phase",phase},{"reason",reason},{"helperExitQuery",queryEvidence(s)["helperExitQuery"]}};
+ @@CLOCK_EMISSION@@
+ receipt=detail;
+}
 static void msiNativeForegroundSettleHelperDiagnosticLocked(DWORD){++settles;}
 static json nativeRefreshWriterEvidence(const InertWriter&,const char* phase){return {{"phase",phase}};}
 @@POLL@@
@@ -43,7 +58,7 @@ static bool directQuery(){auto& s=g_msiNativeForegroundLease;struct{HANDLE hProc
  s.helperExitCode=exitCode;return ok;
 }
 static void originalAttemptReset(){auto& s=g_msiNativeForegroundLease;@@QUERY_RESET@@}
-static void reset(){g_msiNativeForegroundLease={};g_msiNativeForegroundLease.cycleProcess=childHandle;g_msiNativeForegroundCyclePending=true;waits=queries=errorReads=closes=settles=receipts=0;queryOk=closeOk=true;waitResult=WAIT_OBJECT_0;childExit=0;queryError=5;receipt=nullptr;}
+static void reset(){g_msiNativeForegroundLease={};g_msiNativeForegroundLease.cycleProcess=childHandle;g_msiNativeForegroundCyclePending=true;waits=queries=errorReads=closes=settles=receipts=clockReads=cacheCaptures=0;queryOk=closeOk=true;waitResult=WAIT_OBJECT_0;childExit=0;queryError=5;receipt=nullptr;}
 int main(){unsigned checks=0;std::vector<std::string> names;std::string failure;
  const auto check=[&](const char* name,bool pass){++checks;names.push_back(name);if(!pass)throw std::runtime_error(name);};
  try{
@@ -54,15 +69,21 @@ int main(){unsigned checks=0;std::vector<std::string> names;std::string failure;
   reset();
   check("terminal zero keeps original success and one close",msiNativeForegroundPollCycleLocked()==0&&queries==1&&closes==1&&settles==1&&receipts==1&&!g_msiNativeForegroundLease.cycleProcess);
   check("terminal-zero-query-provenance",receipt["helperExitQuery"]["attempted"]==true&&receipt["helperExitQuery"]["succeeded"]==true&&receipt["helperExitQuery"]["error"].is_null()&&errorReads==0);
+  check("successful terminal emits one monotonic observation before cache",clockReads==1&&cacheCaptures==1&&receipt["helperTerminalObservedTick"]==1234);
+  check("no-attempt or nonterminal receipt cannot reuse terminal observation",msiNativeForegroundTerminalObservationTick("refresh-completed","same-helper-terminal-receipt",MsiNativeForegroundHelperReceipt::NoAttempt,g_msiNativeForegroundLease)==0&&
+      msiNativeForegroundTerminalObservationTick("restore-wait","same-helper-terminal-receipt",MsiNativeForegroundHelperReceipt::LeaseOwner,g_msiNativeForegroundLease)==0&&
+      msiNativeForegroundTerminalObservationTick("refresh-completed","different-receipt",MsiNativeForegroundHelperReceipt::LeaseOwner,g_msiNativeForegroundLease)==0&&clockReads==1);
   reset();childExit=6;
   check("nonzero child exit stays separate from successful query",msiNativeForegroundPollCycleLocked()==2&&g_msiNativeForegroundLease.helperExitCode==6&&receipt["helperExitQuery"]["succeeded"]==true&&errorReads==0);
+  check("nonzero exit with successful query has its own terminal observation",clockReads==1&&receipt["helperTerminalObservedTick"]==1234);
   reset();queryOk=false;
   check("query failure keeps original fallback code and result",msiNativeForegroundPollCycleLocked()==2&&g_msiNativeForegroundLease.helperExitCode==1&&g_msiNativeForegroundLease.helperError==0&&g_msiNativeForegroundLease.helperFailure=="helper-terminal-nonzero-exit");
   check("query failure captures its own error once",receipt["helperExitQuery"]["attempted"]==true&&receipt["helperExitQuery"]["succeeded"]==false&&receipt["helperExitQuery"]["errorDomain"]=="win32-last-error"&&receipt["helperExitQuery"]["error"]==5&&queries==1&&errorReads==1&&closes==1);
+  check("failed query cannot emit a terminal observation clock",clockReads==0&&!receipt.contains("helperTerminalObservedTick"));
   reset();queryOk=false;queryError=0;
   check("failed query can report known last-error zero",msiNativeForegroundPollCycleLocked()==2&&receipt["helperExitQuery"]["succeeded"]==false&&receipt["helperExitQuery"]["error"]==0&&errorReads==1);
   reset();closeOk=false;
-  check("close denial retains original pending handle",msiNativeForegroundPollCycleLocked()==-1&&g_msiNativeForegroundCyclePending&&g_msiNativeForegroundLease.cycleProcess==childHandle&&queries==1&&receipts==0);
+  check("close denial retains original pending handle",msiNativeForegroundPollCycleLocked()==-1&&g_msiNativeForegroundCyclePending&&g_msiNativeForegroundLease.cycleProcess==childHandle&&queries==1&&receipts==0&&clockReads==0);
   check("query provenance survives close denial",g_msiNativeForegroundLease.helperExitQueryAttempted&&g_msiNativeForegroundLease.helperExitQuerySucceeded&&g_msiNativeForegroundLease.helperExitQueryError==0);
   closeOk=true;
   check("original next poll alone completes retained handle",msiNativeForegroundPollCycleLocked()==0&&queries==2&&closes==2&&receipts==1&&!g_msiNativeForegroundLease.cycleProcess);

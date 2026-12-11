@@ -64,6 +64,7 @@ struct NativeDesktopMouseRequest {
     static constexpr int kFresh = 1, kOutputClaimed = 2;
     static constexpr unsigned kSourceDisconnected = 1, kLeaseReturned = 2, kColdTimeout = 4;
     static constexpr unsigned kColdSourceDisconnected = 8;
+    static constexpr unsigned kSummonReturnHandoff = 16;
     static constexpr std::uint64_t kStartupTimeoutMs = 12000;
     mutable std::atomic<int> input{0};
     mutable std::atomic<unsigned> reconnect{0};
@@ -82,7 +83,7 @@ static bool nativeDesktopMouseColdFocusCurrent(const NativeDesktopMouseRequest&)
 static void nativeDesktopMouseSetRequest(std::shared_ptr<const NativeDesktopMouseRequest> request) { g_nativeDesktopMouseRequest.store(std::move(request)); }
 static unsigned inputWakes=0;
 static void nativeDesktopMouseInputChanged() { ++inputWakes; }
-struct NativeDesktopMouseCandidate { static constexpr unsigned kWakeStart=2; std::wstring route; bool singlePad; };
+struct NativeDesktopMouseCandidate { static constexpr unsigned kWakeStart=2, kWakeInitialStart=4; std::wstring route; bool singlePad; };
 static std::shared_ptr<const NativeDesktopMouseCandidate> liveCandidate;
 static auto nativeDesktopMouseCandidate(std::uint64_t generation,const std::wstring* =nullptr,unsigned=0) { return generation==fixturePower?liveCandidate:nullptr; }
 static unsigned queues=0;

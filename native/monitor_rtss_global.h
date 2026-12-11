@@ -85,11 +85,23 @@ inline Limit parseGlobal(std::string_view text) {
 // a different standard installation when more than one copy exists.
 inline std::mutex directoryMx;
 inline std::wstring directory;
+// A release and reclaim of the same path cannot renew an older observation.
+inline std::uint64_t directoryRevision = 0;
 inline void registerDirectory(const std::wstring& dir) {
-    std::lock_guard<std::mutex> lock(directoryMx); directory = dir;
+    std::lock_guard<std::mutex> lock(directoryMx);
+    if (directory == dir) return;
+    directory = dir;
+    ++directoryRevision;
 }
-inline std::wstring globalPath() {
-    std::lock_guard<std::mutex> lock(directoryMx); return directory.empty() ? std::wstring{} : directory + L"\\Profiles\\Global";
+struct RegisteredGlobal { std::wstring path; std::uint64_t revision; };
+inline RegisteredGlobal registeredGlobal() {
+    std::lock_guard<std::mutex> lock(directoryMx);
+    return {directory.empty() ? std::wstring{} : directory + L"\\Profiles\\Global", directoryRevision};
+}
+inline std::wstring globalPath() { return registeredGlobal().path; }
+inline bool registrationCurrent(std::uint64_t revision) {
+    std::lock_guard<std::mutex> lock(directoryMx);
+    return directoryRevision == revision;
 }
 struct FileState {
     DWORD volume = 0, indexHigh = 0, indexLow = 0, size = 0;
@@ -122,13 +134,14 @@ inline bool state(HANDLE handle, FileState& result) {
 // Reading bytes even on equal mtime also detects same-length/coarse-mtime edits.
 class GlobalReader {
     std::wstring path_;
+    std::uint64_t registration_ = 0;
     FileState last_{};
     std::string text_, scratch_;
     Limit parsed_{};
     ULONGLONG observed_ = 0;
     bool have_ = false, confirmed_ = false;
 public:
-    void reset() { path_.clear(); text_.clear(); scratch_.clear(); parsed_ = {}; observed_ = 0; have_ = confirmed_ = false; }
+    void reset() { path_.clear(); text_.clear(); scratch_.clear(); parsed_ = {}; registration_ = observed_ = 0; have_ = confirmed_ = false; }
     bool confirmed() const { return confirmed_; }
     // Only the change-notification owner below may renew this observation
     // without reading bytes. A missing/broken watch is not unchanged proof.
@@ -162,8 +175,11 @@ public:
         return parsed_.valid ? Limit{true, parsed_.fps, now} : Limit{};
     }
     Limit sample(long long now, ULONGLONG tick) {
-        const auto path = globalPath(); auto result = sample(path, now, tick);
-        if (path != globalPath()) { reset(); return {}; } // concurrent directory change
+        const auto bound = registeredGlobal();
+        if (registration_ != bound.revision) reset();
+        const auto result = sample(bound.path, now, tick);
+        if (!registrationCurrent(bound.revision)) { reset(); return {}; }
+        registration_ = bound.revision;
         return result;
     }
 };
@@ -177,6 +193,7 @@ class ChangeDrivenReader {
     static constexpr ULONGLONG fallbackMs = 30000;
     GlobalReader reader_;
     std::wstring path_;
+    std::uint64_t registration_ = 0;
     HANDLE change_ = INVALID_HANDLE_VALUE;
     Limit cached_{};
     ULONGLONG lastTick_ = 0, nextProbe_ = 0;
@@ -212,7 +229,7 @@ public:
     ChangeDrivenReader& operator=(const ChangeDrivenReader&) = delete;
     void reset() {
         closeWatch(); reader_.reset(); path_.clear(); cached_ = {};
-        lastTick_ = nextProbe_ = 0; attempts_ = 0; haveTick_ = false;
+        registration_ = lastTick_ = nextProbe_ = 0; attempts_ = 0; haveTick_ = false;
     }
     Limit sample(const std::wstring& path, long long now, ULONGLONG tick) {
         if (now <= 0 || path.empty()) { reset(); return {}; }
@@ -238,8 +255,11 @@ public:
         return cached_;
     }
     Limit sample(long long now, ULONGLONG tick) {
-        const auto path = globalPath(); auto result = sample(path, now, tick);
-        if (path != globalPath()) { reset(); return {}; }
+        const auto bound = registeredGlobal();
+        if (registration_ != bound.revision) reset();
+        const auto result = sample(bound.path, now, tick);
+        if (!registrationCurrent(bound.revision)) { reset(); return {}; }
+        registration_ = bound.revision;
         return result;
     }
 };

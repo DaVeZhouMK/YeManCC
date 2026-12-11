@@ -12,11 +12,11 @@ static std::string inputCaptureCalibrationStorageKey(const std::string& id){
 }
 // @@ACTUAL_CONTEXT_PUBLISHER@@
 static void contextTests(){
- ownerReset();auto sourceState=ownerSelect();onPump();auto oldPrivate=inputCaptureWindowsSensorViewSnapshot();auto built=ymcc::windows_motion::forProcessing(oldPrivate.submission,ownerCpu);
+ ownerReset();auto sourceState=ownerSelect();onPump();auto oldPrivate=fixtureSensorView();auto built=ymcc::windows_motion::forProcessing(oldPrivate.submission,ownerCpu);
  check(sourceState.value("inputProcessingCommitted",false)&&ymcc::windows_motion::currentForOutput(built),"context revocation witness starts with a committed processed source");
  g_windowsSelectionWorkerContext.load()->active->store(false);inputCaptureWindowsSelectionPublishContext();
  check(!ymcc::windows_motion::currentForOutput(built)&&ownerCpu->load(),"BUS context replacement revokes already-built output before STA polling or CPU retirement");
- check(!inputCaptureWindowsSensorViewSnapshot().coherent,"new same-fingerprint context cannot borrow the old private projection");
+ check(!fixtureSensorView().coherent,"new same-fingerprint context cannot borrow the old private projection");
  ownerReset();g_windowsSelectionWorkerContext.store(std::shared_ptr<const WindowsSelectionWorkerContext>{});
  inputCaptureWindowsSelectionPublishContext();auto first=g_windowsSelectionWorkerContext.load();
  check(inputCaptureWindowsSelectionContextCurrent(first)&&first->defaultKey=="pinned-default-key:"+g_sensorMeta.gyroDeviceId,"actual BUS publisher exports bound default identity and calibration key");

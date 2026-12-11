@@ -120,6 +120,7 @@ public:
         static const std::vector<ymcc::processInventory::DetailEntry> empty;
         return valid_ ? snapshot_->rows : empty;
     }
+    auto detailReceipt() const noexcept { return snapshot_; }
     bool creationTimesVerified() const noexcept {
         return valid_ && snapshot_ && snapshot_->creationTimesVerified;
     }
@@ -271,8 +272,9 @@ inline bool readWorkingSetHints(const std::vector<TopologyEntry>& topology,
     rows = std::move(staged);
     return true;
 }
+template<class PriorRow>
 inline bool refreshForegroundWorkingSets(const std::vector<TopologyEntry>& topology,
-    const std::vector<OwnedEntry>& previous, WorkingSetReader reader,
+    const PriorRow& previous, WorkingSetReader reader,
     const ymcc::processInventory::Snapshot& before, std::vector<OwnedEntry>& rows) {
     // Bound work before falling back to a single full query on a busy host.
     if (topology.size() > 128) return false;
@@ -282,7 +284,8 @@ inline bool refreshForegroundWorkingSets(const std::vector<TopologyEntry>& topol
     ordered.reserve(fresh.size());
     // Retain the full snapshot's ordering for ties and reject PID reuse even
     // if it happened after the first Basic observation.
-    for (const auto& old : previous) {
+    for (std::size_t i = 0; i < previous.size(); ++i) {
+        const auto& old = previous[i];
         const auto it = std::lower_bound(fresh.begin(), fresh.end(), old.pid,
             [](const OwnedEntry& entry, DWORD pid) { return entry.pid < pid; });
         if (it == fresh.end() || it->pid != old.pid) continue;
@@ -319,7 +322,49 @@ struct Memo {
     std::string filterLocale;
     unsigned long long invalidationTicket = 0, version = 0;
     RuleKey rules;
-    std::vector<OwnedEntry> rows;
+    std::vector<OwnedEntry> rows; // selective working-set path
+    struct DetailedRow {
+        DWORD pid;
+        std::wstring_view name;
+        SIZE_T workingSet;
+        ULONGLONG processCreated;
+        ULONG64 sequence;
+    };
+    // A full receipt owns the names. Release views before the receipt, and
+    // never borrow from topology or the kernel query buffer.
+    std::shared_ptr<const ymcc::processInventory::DetailSnapshot> detailSource;
+    // Only Basic's sequence is absent from the Class 5 row. Keep one
+    // sidecar word per row rather than a second full row array.
+    std::vector<ULONG64> detailSequences;
+    struct DetailRows {
+        const std::vector<ymcc::processInventory::DetailEntry>& source;
+        const std::vector<ULONG64>& sequences;
+        std::size_t size() const noexcept { return source.size(); }
+        DetailedRow operator[](std::size_t index) const noexcept {
+            const auto& row = source[index];
+            return {row.pid, row.name, row.workingSet, row.processCreated, sequences[index]};
+        }
+    };
+    void clearRows() noexcept {
+        rows.clear();
+        detailSequences.clear();
+        detailSource.reset();
+    }
+    template<class Consumer> decltype(auto) withRows(Consumer&& consume) const {
+        if (detailSource) return consume(DetailRows{detailSource->rows, detailSequences});
+        return consume(rows);
+    }
+    void stageDetails(std::shared_ptr<const ymcc::processInventory::DetailSnapshot> source) {
+        // The caller has cleared both paths and qualified this complete receipt.
+        detailSource = std::move(source);
+        detailSequences.reserve(detailSource->rows.size());
+        for (const auto& entry : detailSource->rows) {
+            const auto hint = std::lower_bound(topology.begin(), topology.end(), entry.pid,
+                [](const TopologyEntry& value, DWORD pid) { return value.pid < pid; });
+            const ULONG64 sequence = hint != topology.end() && hint->pid == entry.pid && hint->name == entry.name ? hint->sequence : 0;
+            detailSequences.push_back(sequence);
+        }
+    }
 };
 inline bool retryExitedWorkingSetRow(Memo& memo, DWORD pid, WorkingSetBatchReader reader) {
     // Only a complete fresh table that differs by this one removal can reuse
@@ -387,8 +432,12 @@ inline const Memo& inventory(const RuleKey& rules, bool actualForeground, Topolo
             memo.rules == rules && memo.invalidationTicket == ticket && memo.topologyFilter == topologyFilter &&
             memo.workingSetReader == workingSetReader && memo.workingSetBatchReader == workingSetBatchReader &&
             rules.whitelist.empty() && rules.configured.empty() && topologyFilter &&
-            std::none_of(memo.rows.begin(), memo.rows.end(), [&](const auto& row) {
-                return row.workingSet >= quietThreshold && topologyFilter({row.pid, row.name, row.sequence, 0}, rules);
+            memo.withRows([&](const auto& rows) {
+                for (std::size_t i = 0; i < rows.size(); ++i) {
+                    const auto& row = rows[i];
+                    if (row.workingSet >= quietThreshold && topologyFilter({row.pid, row.name, row.sequence, 0}, rules)) return false;
+                }
+                return true;
             });
         const auto basic = readSharedBasicSnapshot(focusRefresh ? 0 : 250);
         const bool basicValid = basic->basicStatus == ymcc::processInventory::Status::Complete;
@@ -457,8 +506,10 @@ inline const Memo& inventory(const RuleKey& rules, bool actualForeground, Topolo
         const bool foregroundEligible = actualForeground && (!mandatory || focusRefresh) && manualDepth == 0 &&
             memo.available && unchanged && workingSetReader && topologyFilter;
         const bool foregroundRefresh = foregroundEligible &&
-            refreshForegroundWorkingSets(reuseProjection ? memo.topology : topology,
-                memo.rows, workingSetReader, *basic, foregroundRows) && (!focusRefresh ||
+            memo.withRows([&](const auto& previous) {
+                return refreshForegroundWorkingSets(reuseProjection ? memo.topology : topology,
+                    previous, workingSetReader, *basic, foregroundRows);
+            }) && (!focusRefresh ||
                 (std::none_of(foregroundRows.begin(), foregroundRows.end(), [&](const auto& row) {
                     return row.workingSet >= quietThreshold;
                  }) && invalidation.load(std::memory_order_acquire) == ticket));
@@ -485,7 +536,7 @@ inline const Memo& inventory(const RuleKey& rules, bool actualForeground, Topolo
         memo.workingSetBatchReader = workingSetBatchReader;
         memo.topologyAvailable = basicValid;
         if (!reuseProjection) memo.topology = std::move(topology);
-        memo.rows.clear();
+        memo.clearRows();
         // Existing complete receipts may refresh working-set hints from a
         // complete Basic topology, including relevant background topology changes.
         // Startup, rules/invalidation, other focus entries, manual, unavailable
@@ -525,13 +576,7 @@ inline const Memo& inventory(const RuleKey& rules, bool actualForeground, Topolo
         {
         Snapshot snapshot;
         if (snapshot.valid() && (snapshot.creationTimesVerified() || basicValid)) {
-            memo.rows.reserve(snapshot.entries().size());
-            for (const auto& entry : snapshot.entries()) {
-                const auto hint = std::lower_bound(memo.topology.begin(), memo.topology.end(), entry.pid,
-                    [](const TopologyEntry& value, DWORD pid) { return value.pid < pid; });
-                const ULONG64 sequence = hint != memo.topology.end() && hint->pid == entry.pid && hint->name == entry.name ? hint->sequence : 0;
-                memo.rows.push_back({entry.pid, entry.name, entry.workingSet, entry.processCreated, sequence});
-            }
+            memo.stageDetails(snapshot.detailReceipt());
             memo.available = true;
         }
         }

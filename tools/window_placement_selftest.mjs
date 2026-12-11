@@ -45,18 +45,19 @@ async function fixture(initial='right'){
  let disk={windowPlacement:initial,theme:'blue-black',unknownUiField:{keep:1}},failWrite=false,placementResult=true;
  let revision=1, ready=true;
  const target=new EventTarget(),placements=[],errors=[];
+ const capturePermit=()=>{const original=revision;return ready?{current:()=>ready&&revision===original}:null;};
  const ui=evaluate(uiSource,{window:target,localStorage:{getItem(){return null;},removeItem(){}}},{
   './backgroundPosition':evaluate(read('src/bridge/backgroundPosition.ts')),
   './bootModeGlobalPreferences':bootPreferences,
   './settingsSnapshot':{snapshotSettingsData:value=>structuredClone(value)},
-  './settingsRepository':{getSettingsGeneration:()=>1,assertSettingsGeneration:()=>{},readSettingsSection:async()=>structuredClone(disk),saveSettingsSection:async(_,patch)=>{if(failWrite)throw Error('simulated storage failure');disk={...disk,...structuredClone(patch)};}}
+  './settingsRepository':{getSettingsGeneration:()=>1,assertSettingsGeneration:()=>{},readSettingsSection:async()=>structuredClone(disk),readPersistedWindowPlacement:async check=>{check();return disk.windowPlacement==='left'?'left':'right';},saveSettingsSection:async(_,patch)=>{if(failWrite)throw Error('simulated storage failure');disk={...disk,...structuredClone(patch)};}}
  });
  await ui.loadUiSettings();
  const start=app.indexOf('const windowPlacement = ref<'),end=app.indexOf('const startupTaskLifetime',start);
  assert(start>=0&&end>start);
  const exports=evaluate(app.slice(start,end)+'\nexport { windowPlacement, applyWindowPlacement, reconcileWindowPlacement, onWindowPlacementSettingsChanged, onWindowPlacementSummoned };',{
   ref:value=>({value}),getUiSetting:ui.getUiSetting,captureSharedPowerPublicationPermit:()=>{
-   const original=revision;return ready?{current:()=>ready&&revision===original}:null;
+   return capturePermit();
   },windowApi:{place:async side=>{placements.push(side);if(placementResult instanceof Error)throw placementResult;return placementResult;}},console:{warn(...args){errors.push(args);}}
  });
  const registration=[...app.matchAll(/window\.addEventListener\('[^']+', onWindowPlacement(?:SettingsChanged|Summoned)\);/g)].map(m=>m[0]);
@@ -64,7 +65,7 @@ async function fixture(initial='right'){
  assert.equal(registration.length,3);assert.equal(removal.length,3);
  evaluate(registration.join('\n'),{window:target,...exports});
  const settle=()=>new Promise(resolve=>setImmediate(resolve));
- return {ui,...exports,target,placements,errors,settle,setReady(value){ready=value;++revision;},get disk(){return disk;},set failWrite(value){failWrite=value;},set placementResult(value){placementResult=value;},setDisk(value){disk={...disk,...value};},dispose(){evaluate(removal.join('\n'),{window:target,...exports});}};
+ return {ui,...exports,target,placements,errors,settle,capturePermit,setReady(value){ready=value;++revision;},get disk(){return disk;},set failWrite(value){failWrite=value;},set placementResult(value){placementResult=value;},setDisk(value){disk={...disk,...value};},dispose(){evaluate(removal.join('\n'),{window:target,...exports});}};
 }
 await check('only latest desired placement reconciles at new Ready; late old receipt has no authority',async()=>{
  const f=await fixture('left');
@@ -106,8 +107,9 @@ await check('native false/rejection is surfaced to the diagnostic handler',async
 function placementSettingsHandler(f){
  const errMsg={value:''},windowPlacement={value:'right'},windowPlacementBusy={value:false};
  const handler=evaluate(block(read('src/views/SettingsView.vue'),'async function onWindowPlacementChange(')+'\nexport {onWindowPlacementChange};',{
-  getUiSetting:f.ui.getUiSetting,setUiSettings:f.ui.setUiSettings,errMsg,windowPlacement,windowPlacementBusy,
-  settingsFeedbackEpoch:1,feedbackOnChange:async(_event,_cue,_value,_read,commit)=>commit(),
+  setUiWindowPlacement:f.ui.setUiWindowPlacement,errMsg,windowPlacement,windowPlacementBusy,
+  captureSharedPowerPublicationPermit:f.capturePermit,canEditWindowPlacement:()=>true,reconcileWindowPlacementPreference:()=>{},
+  windowPlacementNeedsReadback:false,settingsFeedbackEpoch:1,feedbackOnChange:async(_event,_cue,_value,_read,commit)=>commit(),
  });
  return {errMsg,windowPlacement,change:value=>handler.onWindowPlacementChange({},value)};
 }
@@ -199,7 +201,7 @@ await check('stable viewport stops its frame checks early and never rewrites equ
  f.resizeNative(640,720);assert(f.settle()<=10);assert.equal(f.root.style.writes,writes);f.resizeDom(800,760);assert(f.uiScale.value>1.2);assert.equal(f.root.style.writes,writes+1);f.dispose();
 });
 await check('native summon/maximize paths resample and cancel bounded taskbar checks', () => {
- const show = block(native, 'static void showWindowAnimated(HWND hwnd, int showCmd, bool activate) {');
+ const show = block(native, 'static void showWindowAnimated(HWND hwnd, int showCmd, bool activate,\n    const std::function<bool()>* presentationCurrent, bool* committed, std::uint64_t mouseSummonTicket) {');
  const showing = show.indexOf('ShowWindow(hwnd, showCmd);');
  assert(showing >= 0 && show.indexOf('focusReflowMainWindow();') >= 0 && show.indexOf('focusReflowMainWindow();') < showing, 'missing pre-show sample');
  assert(show.indexOf('focusReflowMainWindow();', showing) > showing, 'missing post-show sample');

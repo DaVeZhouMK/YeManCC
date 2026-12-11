@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import AppIcon from '@/components/AppIcon.vue';
+import RadialLevelArc from '@/components/RadialLevelArc.vue';
+import { isRadialLevelAction, isRadialPercent, levelArcValue, RADIAL_LEVELS, RADIAL_LEVEL_UNAVAILABLE, type RadialLevelValues } from '@/radial/levels';
 import { radialItemIcon } from '@/radial/presentation';
 import { WHEEL, primarySectors, childSectors, RadialSelection, sliderValue, RADIAL_SLIDER, type Sector } from '@/radial/geometry';
 import type { RadialActionCue, RadialItem, TdpDraft } from '@/radial/model';
@@ -9,7 +11,7 @@ import { RADIAL_FAN_CHOICES, fanControlId, fanChoiceText, type RadialFanFrame, t
 import { inputChoicesFor, inputControlId, inputChoiceLabel, type RadialInputFrame, type RadialInputIntent } from '@/radial/input';
 import { isUtilityGroup, utilityControlId, type RadialUtilities, type RadialUtilityIntent } from '@/radial/utilities';
 import type { PerformanceControl } from '../../decky-plugin/src/performanceModel';
-const props=withDefaults(defineProps<{items:RadialItem[];edit?:boolean;selectedId?:string;tdp?:TdpDraft;performance?:RadialPerformanceFrame;fan?:RadialFanFrame;input?:RadialInputFrame;utilities?:RadialUtilities;pending?:boolean;status?:string}>(),{edit:false,pending:false,status:''});
+const props=withDefaults(defineProps<{items:RadialItem[];edit?:boolean;selectedId?:string;tdp?:TdpDraft;performance?:RadialPerformanceFrame;fan?:RadialFanFrame;input?:RadialInputFrame;utilities?:RadialUtilities;levels?:RadialLevelValues;pending?:boolean;status?:string}>(),{edit:false,pending:false,status:''});
 const emit=defineEmits<{select:[id:string,event?:MouseEvent];execute:[id:string,value?:number];control:[parentId:string,intent:RadialPerformanceIntent];fan:[parentId:string,intent:RadialFanIntent];input:[parentId:string,intent:RadialInputIntent];utility:[parentId:string,intent:RadialUtilityIntent];close:[];page:[delta:number];feedback:[];keyFeedback:[cue:RadialActionCue];regions:[polygons:number[][][]]}>();
 const selection=reactive(new RadialSelection()),dial=ref<string|null>(null),draft=ref(0),childMode=ref(false),activePointer=ref<number|null>(null);
 const controlMap=computed(()=>new Map(props.items.flatMap(parent=>parent.action==='performance'?(props.performance?.controls??[]).map(control=>[performanceControlId(parent.id,control.key),{parentId:parent.id,control}] as const):[])));
@@ -25,7 +27,13 @@ const inputSource=ref<'pointer'|'gamepad'|'keyboard'>('pointer');
 let pointerInChildren=false,pointerReturnedToRoot=false;
 const primary=computed(()=>primarySectors(runtimeItems.value));
 const activeControl=computed(()=>dial.value?controlMap.value.get(dial.value):undefined);
+const activeLevel=computed(()=>{
+  const action=dial.value?props.items.flatMap(item=>item.action==='submenu'?[item,...(item.children??[])]:[item]).find(item=>item.id===dial.value)?.action:undefined;
+  return isRadialLevelAction(action)?action:null;
+});
 const dialSpec=computed(()=>{
+  const level=activeLevel.value;
+  if(level){const value=props.levels?.[level];return {available:isRadialPercent(value),min:0,max:100,value:value??0,step:1,label:RADIAL_LEVELS[level].label,suffix:'%'};}
   const control=activeControl.value?.control;
   if(control?.kind==='slider')return {available:control.enabled,min:control.min,max:control.max,value:control.value,step:control.step,label:control.label,suffix:control.suffix??''};
   if(control?.kind==='choice')return {available:control.enabled,min:0,max:control.choices.length-1,value:control.choices.findIndex(option=>option.data===control.value),step:1,label:control.label,suffix:''};
@@ -43,7 +51,8 @@ const sectors=computed(()=>[...primary.value,...children.value]);
 const activeId=computed(()=>props.edit?props.selectedId:selection.leaf);
 watch(()=>props.items,()=>{selection.reset();dial.value=null;childMode.value=false;});
 watch(()=>props.tdp?.value,v=>{if(!dial.value&&typeof v==='number')draft.value=v;},{immediate:true});
-watch(()=>props.performance?.sourceRevision,()=>{if(dial.value?.startsWith('@performance/'))dial.value=null;selection.leaf=null;activePointer.value=null;});
+watch(()=>props.performance?.sourceRevision,()=>{if(activeLevel.value)return;if(dial.value?.startsWith('@performance/'))dial.value=null;selection.leaf=null;activePointer.value=null;});
+watch(()=>activeLevel.value?props.levels?.[activeLevel.value]:undefined,(value)=>{if(activeLevel.value){draft.value=value??0;activePointer.value=null;}});
 watch(()=>[props.utilities?.['monitor.templates']?.sourceRevision,props.utilities?.['steam.controls']?.sourceRevision],(next,before)=>{const group=props.items[selection.parent??-1]?.action;if(isUtilityGroup(group)){const at=group==='monitor.templates'?0:1;if(next[at]!==before?.[at]){selection.leaf=null;activePointer.value=null;}}});
 watch(()=>props.input?.sourceRevision,()=>{if(selection.leaf?.startsWith('@input/'))selection.leaf=null;if(activeParent.value?.item.children?.some(child=>child.action==='input.control'))activePointer.value=null;});
 watch(()=>props.fan?.sourceRevision,()=>{if(selection.leaf?.startsWith('@fan/'))selection.leaf=null;if(activeParent.value?.item.children?.some(child=>child.action==='fan.control'))activePointer.value=null;});
@@ -72,13 +81,16 @@ function activate(id=selection.leaf){
     dial.value=id;selection.parent=s.parent??s.index;
     draft.value=control.kind==='slider'?control.value:control.choices.findIndex(option=>option.data===control.value);emit('keyFeedback','ShowModal');return;
   }
+  if(isRadialLevelAction(s.item.action)){
+    dial.value=id;selection.parent=s.parent??s.index;draft.value=props.levels?.[s.item.action]??0;emit('keyFeedback','ShowModal');return;
+  }
   if(s.item.action==='tdp'){
     if(!props.tdp?.available)return;dial.value=id;draft.value=props.tdp.value;selection.parent=s.index;emit('keyFeedback','ShowModal');return;
   }
   emit('execute',id);
 }
 function move(x:number,y:number){if(props.pending||props.edit)return;
-  if(dial.value&&activeParent.value&&dialSpec.value){const spec=dialSpec.value,v=sliderValue(x,y,spec.min,spec.max,sliderContact);if(v!==null)setDraft(v);return;}
+  if(dial.value&&activeParent.value&&dialSpec.value){const spec=dialSpec.value,v=activeLevel.value?(sliderContact?levelArcValue(x,y,true):null):sliderValue(x,y,spec.min,spec.max,sliderContact);if(v!==null)setDraft(v);return;}
   if(activePointer.value!==null){
     if(pointerReturnedToRoot)return;
     if(pointerInChildren&&Math.hypot(x-WHEEL.center,y-WHEEL.center)<WHEEL.exit){
@@ -92,12 +104,15 @@ function pointer(phase:string,x:number,y:number,id=1,cancelled=false){
   if(phase==='down'){
     if(activePointer.value!==null)return;
     cancelDirection();inputSource.value='pointer';pointerInChildren=false;pointerReturnedToRoot=false;activePointer.value=id;
-    sliderContact=!!dial.value&&sliderValue(x,y,0,1)!==null;
+    sliderContact=!!dial.value&&(activeLevel.value?dialSpec.value?.available===true&&levelArcValue(x,y)!==null:sliderValue(x,y,0,1)!==null);
     sliderBegin=sliderContact?{dial:dial.value,value:draft.value}:null;
     move(x,y);
   }else if(activePointer.value===id){
     if(phase==='move'){move(x,y);return;}
     const start=sliderBegin,returned=pointerReturnedToRoot;
+    if(activeLevel.value&&start?.dial===dial.value){
+      if(cancelled||phase!=='up')draft.value=start.value;else move(x,y);
+    }
     activePointer.value=null;sliderContact=false;sliderBegin=null;pointerInChildren=false;pointerReturnedToRoot=false;
     if(cancelled||phase!=='up'||returned)return;
     if(start){if(start.dial===dial.value&&dialSpec.value?.available&&!props.pending)dialFeedback(start.value);return;}
@@ -126,7 +141,7 @@ function setDraft(value:number){const spec=dialSpec.value;if(!spec?.available||p
   if(next!==draft.value){draft.value=next;emit('feedback');}
 }
 function adjust(delta:number){
-  if(!dial.value||!dialSpec.value)return;
+  if(!dial.value||!dialSpec.value?.available)return;
   const previous=draft.value;
   setDraft(previous+delta*dialSpec.value.step);
   dialFeedback(previous);
@@ -247,14 +262,15 @@ defineExpose({pointer,gamepad,back,footer});
 <template>
   <div class="radial-wheel" :class="{'radial-wheel--edit':edit}" :data-radial-level="inSubmenu?'child':'primary'" data-radial-wheel @keydown="key">
     <div v-if="!edit&&activeParent?.item.children?.some(child=>child.action==='input.control')" class="wheel-input-scope" data-radial-input-scope>{{input?.label}}</div>
-    <svg class="wheel-geometry" viewBox="0 0 496 496" aria-label="YMCC 空心轮盘" @pointerdown="localPointer($event,'down')" @pointermove="localPointer($event,'move')" @pointerup="localPointer($event,'up')" @pointercancel="localPointer($event,'cancel')">
+    <svg class="wheel-geometry" viewBox="0 0 496 496" aria-label="YMCC 空心轮盘" @pointerdown="localPointer($event,'down')" @pointermove="localPointer($event,'move')" @pointerup="localPointer($event,'up')" @pointercancel="localPointer($event,'cancel')" @lostpointercapture="localPointer($event,'cancel')">
       <g v-for="s in sectors" :key="s.id" :data-radial-sector="s.id" :data-radial-control="controlMap.get(s.id)?.control.key" :data-radial-fan="fanMap.get(s.id)?.choice" :data-radial-utility="utilityMap.get(s.id)?.choice.value" :data-radial-input="inputMap.has(s.id)?inputMap.get(s.id)?.control.key+':'+inputMap.get(s.id)?.choice.value:undefined" :class="{'sector-selected':s.id===activeId,'sector-parent':s.parent===null&&s.index===selection.parent,'sector-disabled':!s.item.enabled||s.item.action==='none'}">
         <path :d="s.path" class="wheel-sector" :class="{'wheel-child':s.parent!==null}" />
         <AppIcon :name="radialItemIcon(s.parent===null?(items[s.index]??s.item):s.item)" :width="24" :height="24" :x="s.x-12" :y="s.y-25" class="sector-icon" />
         <text :x="s.x" :y="s.y+16" text-anchor="middle" class="sector-label">{{s.item.label}}</text>
         <text v-if="controlMap.has(s.id)||fanMap.has(s.id)||inputMap.has(s.id)||utilityMap.has(s.id)" :x="s.x" :y="s.y+31" text-anchor="middle" class="sector-control-value">{{controlValue(s.id)}}</text>
       </g>
-      <g v-if="dial&&dialSpec" class="radial-value-bubble" data-radial-value-bubble :data-radial-control-label="dialSpec.label" role="group" :aria-label="dialSpec.label+' 调节'">
+      <RadialLevelArc v-if="activeLevel&&dialSpec" :label="dialSpec.label" :value="draft" :disabled="!dialSpec.available" />
+      <g v-else-if="dial&&dialSpec" class="radial-value-bubble" data-radial-value-bubble :data-radial-control-label="dialSpec.label" role="group" :aria-label="dialSpec.label+' 调节'">
         <rect x="128" y="0" width="240" height="180" rx="26" class="value-bubble-surface" />
         <text x="248" y="31" text-anchor="middle" class="value-bubble-label">{{dialSpec.label}}</text>
         <text x="248" y="80" text-anchor="middle" class="dial-value" :class="{'dial-value--choice':activeControl?.control.kind==='choice'}" data-radial-draft :data-radial-draft-value="draft">{{dialText}}</text>
@@ -271,10 +287,10 @@ defineExpose({pointer,gamepad,back,footer});
     <template v-if="edit"><button v-for="s in sectors" :key="`edit-${s.id}`" class="wheel-edit-hit" data-gp-ignore tabindex="-1" :style="{left:(s.x/496*100)+'%',top:(s.y/560*100)+'%'}" :aria-label="`编辑 ${s.item.label}`" :aria-pressed="s.id===selectedId" :data-radial-item="s.id" @click="emit('select',s.id,$event)">{{s.item.label}}</button></template>
     <div v-if="!edit" class="wheel-actions" @touchstart.prevent @pointerdown="footerPointer($event,'down')" @pointerup="footerPointer($event,'up')" @pointercancel="footerPointer($event,'cancel')">
       <button data-radial-footer="0" :aria-label="backLabel" @click="footer(0)"><span class="controller-key key-b" data-controller-key="B">B</span>{{backLabel}}</button>
-      <button data-radial-footer="1" :disabled="pending||(!dial&&!selection.leaf)" @click="footer(1)"><span class="controller-key key-a" data-controller-key="A">A</span>{{pending?'提交中…':dial?'应用 '+(dialSpec?.label??'TDP'):'确认'}}</button>
-      <button data-radial-footer="2" :disabled="pending" @click="footer(2)">{{dial?'+ '+dialSpec?.step+(dialSpec?.suffix??''):'RB 下一页'}}</button>
+      <button data-radial-footer="1" :disabled="pending||(!dial&&!selection.leaf)||(!!activeLevel&&!dialSpec?.available)" @click="footer(1)"><span class="controller-key key-a" data-controller-key="A">A</span>{{pending?'提交中…':dial?'应用 '+(dialSpec?.label??'TDP'):'确认'}}</button>
+      <button data-radial-footer="2" :disabled="pending||(!!activeLevel&&!dialSpec?.available)" @click="footer(2)">{{dial?'+ '+dialSpec?.step+(dialSpec?.suffix??''):'RB 下一页'}}</button>
     </div>
-    <p class="wheel-status" role="status">{{status || (dial ? ((activeControl?performance?.label:tdp?.label)+' · LT / RT 微调，A 应用') : edit ? '' : inputSource==='pointer' ? (inSubmenu?'松手执行子项 · 向内滑或点“返回上级”返回':'点选或滑动选择，松手执行 · 返回监控可关闭') : '方向键松开确认 · 回中取消 · 长停留进入二级')}}</p>
+    <p class="wheel-status" role="status">{{(activeLevel&&!dialSpec?.available ? (levels?.[activeLevel]===null?RADIAL_LEVEL_UNAVAILABLE[activeLevel]:'正在读取系统状态…') : status) || (activeLevel ? '方向键左右 / LT、RT 微调 · A 应用 · B 取消' : dial ? ((activeControl?performance?.label:tdp?.label)+' · LT / RT 微调，A 应用') : edit ? '' : inputSource==='pointer' ? (inSubmenu?'松手执行子项 · 向内滑或点“返回上级”返回':'点选或滑动选择，松手执行 · 返回监控可关闭') : '方向键松开确认 · 回中取消 · 长停留进入二级')}}</p>
   </div>
 </template>
 <style scoped>

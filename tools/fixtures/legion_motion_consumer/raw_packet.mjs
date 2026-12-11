@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {extract} from './extract_main.mjs';
+import {calibrationFixtureChildEnvironment, makeFreshCalibrationFixtureOutput} from '../hc_reviewed_calibration/toolchain.mjs';
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const pin=p=>{const b=fs.readFileSync(p);return {path:p,bytes:b.length,sha256:sha(b)};};
 export function runRawPacket(repo){
@@ -15,8 +16,7 @@ export function runRawPacket(repo){
  const approved=['G:/YeManCC-Work/Testing/YMCC/Evidence','G:/YeManCC-Work/Build/Validation'].map(p=>path.resolve(p).toLowerCase()+path.sep);
  assert(approved.some(p=>out.toLowerCase().startsWith(p)),'Use core Evidence or Validation root');
  if(!o['--prepare-only']){assert(o['--raw-python']&&o['--raw-declarations']&&o['--raw-deadline'],'Execution requires explicit Python, predeclared input graph and deadline');assert(Number.isFinite(+o['--raw-deadline'])&&+o['--raw-deadline']>Date.now()+30000,'Invalid/expired deadline');}
- assert(!fs.existsSync(out),'Fresh output required');fs.mkdirSync(out,{recursive:true});
- assert.equal(fs.realpathSync(out).toLowerCase(),out.toLowerCase(),'No output reparse point');
+ makeFreshCalibrationFixtureOutput('G:/YeManCC-Work',out);
  const write=(name,b)=>fs.writeFileSync(path.join(out,name),b,{flag:'wx'});
  const fixture=path.join(repo,'tools/fixtures/legion_motion_consumer');
  const main=path.join(repo,'native/main.cpp'),body=fs.readFileSync(main,'utf8');
@@ -29,7 +29,7 @@ export function runRawPacket(repo){
  write('PREPARED.json',JSON.stringify(result,null,2)+'\n');
  if(o['--prepare-only']){console.log(JSON.stringify({status:result.status,passed:false,selected:result.phase.startsWith('mouse-payload-')?(result.phase==='mouse-payload-before'?['raw-mouse-diag-off']:result.selectedMousePayloadCases):names,actualCompilerStarts:0}));return;}
  const driver=path.join(fixture,'raw_packet_driver.py');
- const run=spawnSync(path.resolve(o['--raw-python']),[driver,out,o['--raw-deadline'],path.resolve(o['--raw-declarations']),o['--raw-phase']||'normal-and-controls'],{windowsHide:true,encoding:'utf8',timeout:Math.max(1000,+o['--raw-deadline']-Date.now()+5000),maxBuffer:16777216,env:{...process.env,TEMP:out,TMP:out,PYTHONDONTWRITEBYTECODE:'1'}});
+ const run=spawnSync(path.resolve(o['--raw-python']),[driver,out,o['--raw-deadline'],path.resolve(o['--raw-declarations']),o['--raw-phase']||'normal-and-controls'],{windowsHide:true,encoding:'utf8',timeout:Math.max(1000,+o['--raw-deadline']-Date.now()+5000),maxBuffer:16777216,env:{...calibrationFixtureChildEnvironment(out),PYTHONDONTWRITEBYTECODE:'1'}});
  write('driver.stdout.log',run.stdout||'');write('driver.stderr.log',run.stderr||'');
  assert(!run.error&&run.signal===null&&run.status===0,'raw-only producer failed; retain raw receipts and stop');
  const final=JSON.parse(fs.readFileSync(path.join(out,'RESULT.json'),'utf8'));assert.equal(final.status,'PASSED_SCOPED_DISPATCHER');console.log(JSON.stringify(final));

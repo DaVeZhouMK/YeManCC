@@ -19,8 +19,9 @@ import { pickNativeHudUnderlayFile } from '@/bridge/monitorHudUnderlayPicker';
 import { isNativeRuntime } from '@/bridge/ipc';
 import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
-import { GAMEPAD_MAPPING_APPEARANCES, GAMEPAD_MAPPING_SCALE, HUD_DEFAULT_TEMPLATE_SCALES, HUD_TEXT_SCALE_MAX, HUD_TEMPLATES, switchMonitorHudTemplate, resetMonitorHudTemplate, type HudTemplateId, HUD_CROSSHAIRS, HUD_VISIBILITIES, HUD_UNDERLAY_PRESETS, HUD_DATA_PRESETS, hudDataPresetFields, type HudDataPresetId, hudMetricControlLabel, HUD_METRICS, HUD_LAYOUTS, HUD_FONTS, HUD_FPS_FONTS, isHorizontalHudLayout, isVerticalHudLayout, selectableMonitorOutput, monitorOutputChoice, RTSS_MONITOR_TEMPLATES, MONITOR_OUTPUTS, makeHudFixture, hudFromUniformSnapshot, normalizeMonitorOutput, type HudMetricId, type HudAppearance, type HudData } from '@/bridge/monitorHudModel';
+import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
+import { nearestSpatialTarget } from '@/gamepad/spatial';
+import { GAMEPAD_MAPPING_APPEARANCES, GAMEPAD_MAPPING_SCALE, HUD_DEFAULT_TEMPLATE_SCALES, HUD_TEXT_SCALE_MAX, HUD_TEMPLATES, switchMonitorHudTemplate, resetMonitorHudTemplate, type HudTemplateId, HUD_CROSSHAIRS, HUD_VISIBILITIES, HUD_UNDERLAY_PRESETS, HUD_DATA_PRESETS, type HudDataPresetId, HUD_METRICS, HUD_LAYOUTS, HUD_FONTS, HUD_FPS_FONTS, isHorizontalHudLayout, isVerticalHudLayout, selectableMonitorOutput, monitorOutputChoice, RTSS_MONITOR_TEMPLATES, MONITOR_OUTPUTS, makeHudFixture, hudFromUniformSnapshot, normalizeMonitorOutput, type HudMetricId, type HudAppearance, type HudData } from '@/bridge/monitorHudModel';
 import { readMonitorOutputPreferences, saveMonitorEditorChanges, type MonitorEditorChange, saveMonitorHudChoice, onMonitorOutputPreferencesChanged, readMonitorOutputRuntime, monitorOutputCoordinator, onMonitorHudAvailability } from '@/bridge/monitorOutput';
 import { monitorEditorContext, monitorHudChoiceContext, matchesMonitorHudChoice, MonitorUnderlayChanged, type MonitorHudChoice } from '@/bridge/monitorHudModel';
 import { captureRtssOverlayPower, setRtssZoom } from '@/bridge/yeman';
@@ -109,15 +110,37 @@ function startSnapshotView() {
   try { if (!cpuName.value) offCpuName = subscribeMonitorCpuName(name => { cpuName.value = name; projectSnapshot?.(); }); }
   catch { /* optional display label */ }
 }
-const metricSettingsGroup=(metric:typeof HUD_METRICS[number])=>metric.id==='tdpLimit'||metric.id==='cpuPower'?'TDP':metric.group==='附加'?'电池':metric.group;
-const fieldColumns=(_group:string)=>props.editorVariant==='a'?3:2;
-const metricGroups = [...new Set(HUD_METRICS.map(metricSettingsGroup))].map(name => ({ name, metrics: HUD_METRICS.filter(m => metricSettingsGroup(m) === name) }));
 const selectedOutput = computed(() => monitorOutputChoice(prefs));
 const workbenchPanels = computed(() => prefs.output === 'ymcc' ? isHorizontalHudLayout(prefs.ymcc.layout) ? ['preview', 'appearance'] : ['appearance', 'preview'] : ['rtss']);
-const activeFieldGroup = computed(() => prefs.ymcc.fieldGroup);
-const FIELD_CATEGORY_COLUMNS = 2;
 const selectedMetrics = computed(() => HUD_METRICS.filter(metric => prefs.ymcc.fields[metric.id]));
-const groupLabel = (name: string) => ({ '帧率': '帧率', '内存': '内存', '读写': '读写', '电池': '电池', '附加': '附加' })[name] || name;
+type MonitorMetric = typeof HUD_METRICS[number];
+const metricRegionNames = ['帧率', 'TDP', 'CPU', 'GPU', '内存', '读写', '电池'] as const;
+function metricRegion({id, group}: MonitorMetric): typeof metricRegionNames[number] {
+  if (id === 'tdpLimit' || id === 'cpuPower') return 'TDP';
+  return group === '附加' ? '电池' : group;
+}
+const metricRegions = metricRegionNames.map(name => ({
+  name, metrics: HUD_METRICS.filter(metric => metricRegion(metric) === name),
+}));
+function metricName({id, group, label}: MonitorMetric) {
+  if (id === 'cpuCores') return 'CPU 核心负载图块';
+  if (id === 'tdpLimit' || id === 'fanSpeed' || id === 'fanSpeedBar') return label;
+  return ['CPU', 'GPU', '电池'].includes(group) ? `${group} ${label}` : label;
+}
+function metricTitle(metric: MonitorMetric) {
+  if (metric.id === 'tdpLimit') return '当前 AC/DC 下 YMCC 后端确认下发的 TDP 上限（包括浮动临时值）；非保存最大值、非 HWiNFO 功耗，也不是持续硬件回读。切换/失败/未确认显示 —';
+  if (metric.id === 'fanSpeed' || metric.id === 'fanSpeedBar') return 'YMCC 当前已开启控制下的期望转速百分比，非 RPM；设备不支持或回执未知时无读数。图形和数字共用统一来源。';
+  return metric.label;
+}
+const scaledMetricId = ref<HudMetricId>();
+const scaleOptions = computed(() => selectedMetrics.value.filter(hasNumericText).map(metric => ({value: metric.id, label: metricName(metric)})));
+const scaledMetric = computed(() => scaleOptions.value.find(option => option.value === scaledMetricId.value));
+function selectScaledMetric(value: string | number, accepted: () => void) {
+  const option = scaleOptions.value.find(option => option.value === value);
+  if (!active || templateControlsDisabled.value || !option || scaledMetric.value === option) return;
+  scaledMetricId.value = option.value;
+  accepted();
+}
 
 let active = true, readEpoch = 0;
 let feedbackEpoch = 0;
@@ -476,67 +499,42 @@ function toggleHideUnavailable(event: MouseEvent) {
     commitSwitch('hideUnavailable', value, readHideUnavailable, p => { p.ymcc.hideUnavailable = value; }, accepted);
   });
 }
-const dataPresetOptions = HUD_DATA_PRESETS;
-const presetPanel = ref<HTMLElement|null>(null);
-const presetEdit = shallowRef<{context: string; from: HudDataPresetId; power: string; presentation: number} | null>(null);
-const presetDraftStep = ref<number|null>(null);
-let presetPresentation = 0;
-const dataPresetContext = computed(() => monitorHudChoiceContext(prefs));
-const dataPresetStep = computed(() => presetDraftStep.value ?? dataPresetOptions.findIndex(option => option.value === prefs.ymcc.dataPreset));
-const dataPresetLabel = computed(() => dataPresetOptions[dataPresetStep.value].label);
+let fieldsPresentation = 0;
 function presetPower(state = getSharedPowerLifecycle()) {
   if (!state && !isNativeRuntime) return 'browser';
   return isUiPowerReady(state) ? sharedPowerOperationKey(state) : undefined;
 }
-function ownsVisiblePreset() {
-  const panel = presetPanel.value;
-  if (!panel || !isControlAvailable(panel)) return false;
-  const modal = topGamepadModal(document);
-  return !modal || modal.contains(panel);
-}
-function cancelPresetEdit() { presetEdit.value = null; presetDraftStep.value = null; }
-function invalidatePresetEdit() {
-  if (!presetEdit.value) return;
-  cancelPresetEdit();
-  if (presetPanel.value) presetPanel.value.dispatchEvent(new CustomEvent('gp:slider-edit-invalidated', {bubbles: true}));
-}
-function retirePresetPresentation() { ++presetPresentation; invalidatePresetEdit(); }
-function beginPresetEdit() {
+function retireFieldsPresentation() { ++fieldsPresentation; }
+function chooseDataPreset(value: HudDataPresetId, event: MouseEvent) {
+  const from = prefs.ymcc.dataPreset;
   const power = presetPower();
-  if (!active || templateControlsDisabled.value || !power || !ownsVisiblePreset()) return;
-  presetEdit.value = {context: dataPresetContext.value, from: prefs.ymcc.dataPreset, power, presentation: presetPresentation};
+  if (!active || templateControlsDisabled.value || value === from || !power) return;
+  const confirm = captureKeyFeedbackControlChange(event);
+  if (!confirm) return;
+  const presentation = fieldsPresentation;
+  const admit = () => presentation === fieldsPresentation && power === presetPower();
+  return commitHudChoice({key: 'dataPreset', from, value}, () => {
+    void nextTick(() => { if (admit() && prefs.ymcc.dataPreset === value) confirm('InnerTabs'); });
+  }, admit);
 }
-function draftPresetStep(value: number) {
-  if (presetEdit.value && Number.isInteger(value) && dataPresetOptions[value]) presetDraftStep.value = value;
-}
-function commitPresetStep(value: number) {
-  const edit = presetEdit.value;
-  const option = presetDraftStep.value === value ? dataPresetOptions[value] : undefined;
-  cancelPresetEdit();
-  if (!edit || !option || option.value === edit.from || !ownsVisiblePreset()) return;
-  const admit = () => active && edit.presentation === presetPresentation && edit.context === dataPresetContext.value && edit.power === presetPower();
-  if (admit()) void commitHudChoice({key: 'dataPreset', from: edit.from, value: option.value}, undefined, admit);
-}
-watch([dataPresetContext, () => prefs.ymcc.dataPreset, templateControlsDisabled], invalidatePresetEdit, {flush: 'sync'});
-let offPresetPower: (() => void) | undefined;
-function observePresetEdits() {
-  if (props.overviewOnly || offPresetPower) return;
-  offPresetPower = onSharedPowerLifecycle(state => {
-    if (presetEdit.value && presetEdit.value.power !== presetPower(state)) invalidatePresetEdit();
+let offUnderlayPower: (() => void) | undefined;
+function observeEditorPresentation() {
+  if (props.overviewOnly || offUnderlayPower) return;
+  offUnderlayPower = onSharedPowerLifecycle(state => {
     if (underlayPicker && underlayPicker.power !== presetPower(state)) finishUnderlayPicker();
   }, {observeNotificationSequence: true, observeSuspendSerial: true});
-  window.addEventListener('ipc:window.hidden', retirePresetPresentation);
-  window.addEventListener('ipc:window.minimized', retirePresetPresentation);
+  window.addEventListener('ipc:window.hidden', retireFieldsPresentation);
+  window.addEventListener('ipc:window.minimized', retireFieldsPresentation);
 }
-function stopPresetEdits() {
-  retirePresetPresentation();
+function stopEditorPresentation() {
+  retireFieldsPresentation();
   finishUnderlayPicker();
-  offPresetPower?.(); offPresetPower = undefined;
-  window.removeEventListener('ipc:window.hidden', retirePresetPresentation);
-  window.removeEventListener('ipc:window.minimized', retirePresetPresentation);
+  offUnderlayPower?.(); offUnderlayPower = undefined;
+  window.removeEventListener('ipc:window.hidden', retireFieldsPresentation);
+  window.removeEventListener('ipc:window.minimized', retireFieldsPresentation);
 }
-onMounted(observePresetEdits); onActivated(observePresetEdits);
-onDeactivated(stopPresetEdits); onUnmounted(stopPresetEdits);
+onMounted(observeEditorPresentation); onActivated(observeEditorPresentation);
+onDeactivated(stopEditorPresentation); onUnmounted(stopEditorPresentation);
 const resetPresetTitle = computed(() => '恢复'+editingTemplate.value+'模板默认配置：'+(editingTemplate.value==='A'?'简约、单行横版监控':'精简、轻量胶囊')+'、整体大小'+Math.round(HUD_DEFAULT_TEMPLATE_SCALES[editingTemplate.value]*100)+'%');
 function resetTemplate(event:MouseEvent) {
   if(!active||templateControlsDisabled.value)return;
@@ -556,15 +554,9 @@ function field(id: HudMetricId, value: boolean, accepted: () => void) {
     p.ymcc.dataPresetFields[preset] = { ...p.ymcc.fields };
   }, accepted, false, p => p.ymcc.dataPreset === preset);
 }
-function chooseFieldGroup(group: string, event: MouseEvent) {
-  if (!active || loading.value || busy.value || templateSwitching.value || group === activeFieldGroup.value) return;
-  const confirm = captureKeyFeedbackControlChange(event);
-  if (!confirm) return;
-  const epoch = feedbackEpoch;
-  const matches = (p: MonitorOutputPreferences) => p.ymcc.fieldGroup === group;
-  liveChange('fieldGroup', {update: p => { p.ymcc.fieldGroup = group; }, matches}, {immediate: true, preview: false, confirmation: {
-    key: 'fieldGroup', accepted: saved => { if (active && epoch === feedbackEpoch && matches(saved)) confirm('InnerTabs'); },
-  }});
+function toggleMetric(id: HudMetricId, event: MouseEvent) {
+  if (!active || templateControlsDisabled.value) return;
+  return feedbackOnSwitch(event, !prefs.ymcc.fields[id], () => prefs.ymcc.fields[id], (value, accepted) => field(id, value, accepted));
 }
 function appearance(key: keyof Pick<HudAppearance, 'textScale'|'underlayOpacity'|'scale'|'saturation'|'opacity'|'radius'|'gap'>, value: number, immediate = false) {
   if (!active || busy.value || templateSwitching.value) return;
@@ -599,19 +591,24 @@ const offPlacementPreferences=onMonitorOutputPreferencesChanged(value=>{
    const {dragX,dragY,dragLocked,dragRevision}=value.ymcc;Object.assign(prefs.ymcc,{dragX,dragY,dragLocked,dragRevision});
  }
 });
-// The header is in the fixed preview pane. Use the existing page-command
-// handoff to enter the picture editor, without changing shared spatial rules.
-function templatePictureNavigation(event: Event) {
+function editorNavigation(event: Event) {
  const command=event as CustomEvent<{action:string}>;
  if(command.defaultPrevented||!active||props.overviewOnly||prefs.output!=='ymcc')return;
  const root=editorElement.value,focused=document.activeElement as HTMLElement|null;
  if(!root||!focused||!root.contains(focused)||focused.getAttribute('aria-expanded')==='true')return;
- if(command.detail?.action==='nav-down'&&focused.matches('[data-monitor-template]')){
+ const direction=command.detail?.action;
+ const grid=focused.closest('.monitor-data-levels, .monitor-metric-grid');
+ if(grid&&(direction==='nav-left'||direction==='nav-right')&&isControlAvailable(focused)&&gamepadTargetInCurrentLayer(focused)){
+  // An aligned preview control is not part of the data row.
+  command.preventDefault();
+  const next=nearestSpatialTarget([...grid.querySelectorAll<HTMLButtonElement>('button')],focused,{dx:direction==='nav-left'?-1:1,dy:0});
+  if(next)focusGamepadElement(next);
+ }else if(direction==='nav-down'&&focused.matches('[data-monitor-template]')){
   const picture=root.querySelector<HTMLButtonElement>('.monitor-image-underlay--top .dd-trigger');
   // Follow the currently visible editor. Do not switch sections or leave a
   // delayed focus task behind while the shared engine explores neighbours.
   if(picture&&!picture.disabled&&picture.getClientRects().length){command.preventDefault();focusGamepadElement(picture);}
- }else if(command.detail?.action==='nav-up'&&focused.matches('.monitor-image-underlay--top .dd-trigger')){
+ }else if(direction==='nav-up'&&focused.matches('.monitor-image-underlay--top .dd-trigger')){
   const template=root.querySelector<HTMLButtonElement>('[data-monitor-template][aria-pressed="true"]');
   if(template&&!template.disabled){command.preventDefault();focusGamepadElement(template);}
  }
@@ -623,11 +620,11 @@ function activateEditor(event: MouseEvent, action: 'edit' | 'close') {
   if (action === 'edit') emit('edit', captureKeyFeedbackPopupActivation(event));
   else emit('close', captureKeyFeedbackPopupActivation(event));
 }
-onMounted(() => { window.addEventListener('gp:page-command',templatePictureNavigation); observeEditorViewport(); if (!props.previewOnly) offHudAvailability = onMonitorHudAvailability(value => { ymccAvailable.value = value; }); startSnapshotView(); void refresh(); });
+onMounted(() => { window.addEventListener('gp:page-command',editorNavigation); observeEditorViewport(); if (!props.previewOnly) offHudAvailability = onMonitorHudAvailability(value => { ymccAvailable.value = value; }); startSnapshotView(); void refresh(); });
 onActivated(() => { if (!active) { active = true; observeEditorViewport(); startSnapshotView(); void refresh(); } else void nextTick(scheduleEditorFit); });
 onDeactivated(() => { void liveEdits.flush(); active = false; ++readEpoch; ++feedbackEpoch; stopEditorViewport(); stopSnapshotView(); });
-onUnmounted(() => { window.removeEventListener('gp:page-command',templatePictureNavigation);stopEditorViewport();offPlacementPreferences(); offHudAvailability?.(); offHudAvailability = null; active = false; ++readEpoch; stopSnapshotView(); void liveEdits.dispose(); });
-async function flushEdits(){ invalidatePresetEdit(); await outputChoiceWork; await hudChoiceWork; await templateWork; await liveEdits.flush(); if(failed.value)throw Error(status.value); }
+onUnmounted(() => { window.removeEventListener('gp:page-command',editorNavigation);stopEditorViewport();offPlacementPreferences(); offHudAvailability?.(); offHudAvailability = null; active = false; ++readEpoch; stopSnapshotView(); void liveEdits.dispose(); });
+async function flushEdits(){ retireFieldsPresentation(); await outputChoiceWork; await hudChoiceWork; await templateWork; await liveEdits.flush(); if(failed.value)throw Error(status.value); }
 defineExpose({ flushEdits });
 </script>
 <template>
@@ -666,7 +663,7 @@ defineExpose({ flushEdits });
   </section>
  </template>
 </div>
-<div v-else ref="editorElement" class="monitor-output-settings sectioned-monitor monitor-header-layout monitor-template-workspace" :style="editorHeight?{height:editorHeight+'px'}:undefined"  :data-editor-variant="editorVariant" data-gp-scope="monitor" data-gp-spatial="nearest" :data-preview-only="previewOnly"><input ref="underlayInput" type="file" accept="image/png,image/jpeg,image/webp" hidden @change="importUnderlay"/><SettingsSections :layout-variant="editorVariant" :sections="prefs.output === 'ymcc' ? [{id:'output',title:'基础设置',description:'监控显隐与提示',icon:'monitor'},{id:'appearance',title:(prefs.ymccTemplate??'A')+'模板 外观',description:'位置、字体与背景',icon:'layers'},{id:'fields',title:(prefs.ymccTemplate??'A')+'模板 显示数据',description:'选择需要关注的指标',icon:'grid'}] : [{id:'output',title:'输出设置',description:'选择监控输出方式',icon:'monitor'}]" label="监控" @section-change="invalidatePresetEdit"><template #top><header class="monitor-compact-heading">
+<div v-else ref="editorElement" class="monitor-output-settings sectioned-monitor monitor-header-layout monitor-template-workspace" :style="editorHeight?{height:editorHeight+'px'}:undefined"  :data-editor-variant="editorVariant" data-gp-scope="monitor" data-gp-spatial="nearest" :data-preview-only="previewOnly"><input ref="underlayInput" type="file" accept="image/png,image/jpeg,image/webp" hidden @change="importUnderlay"/><SettingsSections :layout-variant="editorVariant" :sections="prefs.output === 'ymcc' ? [{id:'output',title:'基础设置',description:'监控显隐与提示',icon:'monitor'},{id:'appearance',title:(prefs.ymccTemplate??'A')+'模板 外观',description:'位置、字体与背景',icon:'layers'},{id:'fields',title:(prefs.ymccTemplate??'A')+'模板 显示数据',description:'选择需要关注的指标',icon:'grid'}] : [{id:'output',title:'输出设置',description:'选择监控输出方式',icon:'monitor'}]" label="监控" @section-change="retireFieldsPresentation"><template #top><header class="monitor-compact-heading">
  <div class="monitor-compact-title"><h1>自定义监控</h1><span aria-live="polite">{{loading?'正在读取':templateSwitching?'正在切换':'正在编辑'}}<strong>{{editingTemplate}}模板</strong></span></div>
  <div class="monitor-compact-templates" role="group" aria-label="选择监控模板"><button v-for="option in HUD_TEMPLATES" :key="option.value" type="button" class="monitor-template-choice" :class="{active:editingTemplate===option.value}" :data-monitor-template="option.value" :aria-label="option.label" :aria-pressed="editingTemplate===option.value" :disabled="templateControlsDisabled" data-key-feedback-own-cue @click="chooseTemplate(option.value,$event)">{{option.label}}<InlineIcon v-if="editingTemplate===option.value" name="check" /></button></div>
  <button type="button" class="monitor-editor-close" aria-label="返回" data-key-feedback-own-cue @click="activateEditor($event,'close')"><span class="controller-key monitor-back-key" data-controller-key="B">B</span>返回</button>
@@ -739,30 +736,36 @@ defineExpose({ flushEdits });
       <button type="button" class="monitor-fields-reset" :disabled="templateControlsDisabled" data-gp-row="13" data-gp-col="0" data-key-feedback-own-cue :aria-label="'重置模板'+editingTemplate" :title="resetPresetTitle" @click="resetTemplate">{{editorVariant==='a'?'重置模板'+editingTemplate:'重置'}}</button>
       <button type="button" class="monitor-fields-hide" :class="{active:prefs.ymcc.hideUnavailable === true}" :aria-pressed="prefs.ymcc.hideUnavailable === true" :disabled="loading || busy" data-gp-row="13" data-gp-col="1" data-key-feedback-own-cue aria-label="无数据自动隐藏" @click="toggleHideUnavailable">无数据自动隐藏</button>
       <span class="monitor-field-total" :title="`${selectedMetrics.length} / ${HUD_METRICS.length} 已选`" :aria-label="`${selectedMetrics.length} / ${HUD_METRICS.length} 已选`">{{selectedMetrics.length}} / {{HUD_METRICS.length}}</span>
-    </div></template><template #fields><section v-if="prefs.output === 'ymcc'" class="card fields-card">
-      <div class="monitor-field-tabs" :style="{'--field-category-count':metricGroups.length}" role="tablist" aria-label="数据分区" aria-orientation="horizontal" :data-gp-pane="editorVariant==='a'?'field-categories':undefined">
-        <button v-for="(group, gi) in metricGroups" :key="group.name" type="button" class="monitor-field-tab" role="tab" :id="'monitor-field-tab-' + gi" :aria-controls="'monitor-field-panel-' + gi" :aria-selected="activeFieldGroup === group.name" tabindex="0" :data-gp-row="editorVariant==='a'?14:15+Math.floor(gi/FIELD_CATEGORY_COLUMNS)" :data-gp-col="editorVariant==='a'?gi:gi%FIELD_CATEGORY_COLUMNS" data-key-feedback-own-cue @click="chooseFieldGroup(group.name,$event)">
-          <span>{{ groupLabel(group.name) }}</span><small>{{ group.metrics.filter(m => prefs.ymcc.fields[m.id]).length }} / {{ group.metrics.length }}</small>
+    </div></template><template #fields><section v-if="prefs.output === 'ymcc'" class="monitor-data-editor" aria-label="自定义数据" data-gp-pane="monitor-data">
+      <div class="monitor-data-levels" role="group" aria-label="数据预设">
+        <button v-for="(option, index) in HUD_DATA_PRESETS" :key="option.value" type="button" class="monitor-data-level" :data-data-preset="option.value"
+          :aria-pressed="prefs.ymcc.dataPreset === option.value" :aria-disabled="templateControlsDisabled || undefined"
+          data-key-feedback-own-cue @click="chooseDataPreset(option.value, $event)">
+          <span class="monitor-level-number">{{ index + 1 }}</span><span>{{ option.label }}</span>
         </button>
       </div>
-      <div class="monitor-fields-head"><h3 class="card-title">自定义数据</h3><div class="monitor-fields-actions"><div ref="presetPanel" class="monitor-data-preset-slider" data-gp-slider-draft @gp:slider-edit-start="beginPresetEdit" @gp:slider-edit-cancel="cancelPresetEdit">
-        <Slider :edit-scope="monitorSliderScope" :model-value="dataPresetStep" require-edit-start :min="0" :max="dataPresetOptions.length - 1" :step="1" :accelerate="false" label="数据预设" :value-text="dataPresetLabel" :disabled="templateControlsDisabled" :gp-row="15" :gp-col="0" @update:model-value="draftPresetStep" @commit="commitPresetStep" />
-        <div class="monitor-preset-ticks" aria-hidden="true"><span v-for="(option,index) in dataPresetOptions" :key="option.value" :class="{active:index===dataPresetStep}" :style="{left:(index / (dataPresetOptions.length - 1) * 100)+'%'}">{{option.label}}</span></div>
-      </div></div></div>
-      <div class="monitor-fields-workbench">
-
-      <div class="monitor-field-details" :data-gp-pane="editorVariant==='a'?'field-metrics':undefined">
-      <div class="monitor-field-panels">
-        <section v-for="(group, gi) in metricGroups" :key="group.name" v-show="activeFieldGroup === group.name" class="monitor-field-panel" role="tabpanel" :id="'monitor-field-panel-' + gi" :aria-labelledby="'monitor-field-tab-' + gi" :data-field-group="group.name">
-          <div class="monitor-field-grid" :data-grid-category="group.name" :style="{'--metric-columns':fieldColumns(group.name),'--metric-rows':Math.ceil(group.metrics.length/fieldColumns(group.name))}">
-            <div v-for="(metric, mi) in group.metrics" :key="metric.id" :data-field="metric.id" :data-interface-ready="metric.ready" :title="metric.id === 'tdpLimit' ? '当前 AC/DC 下 YMCC 后端确认下发的 TDP 上限（包括浮动临时值）；非保存最大值、非 HWiNFO 功耗，也不是持续硬件回读。切换/失败/未确认显示 —' : (metric.id === 'fanSpeed' || metric.id === 'fanSpeedBar') ? 'YMCC 当前已开启控制下的期望转速百分比，非 RPM；设备不支持或回执未知时无读数。图形和数字共用统一来源。' : metric.ready ? '可映射现有 YMCC 统一接口' : '扩展字段：真实统一接口待扩展'">
-              <Toggle :aria-label="group.name + ' · ' + hudMetricControlLabel(metric)" :model-value="prefs.ymcc.fields[metric.id]" :label="hudMetricControlLabel(metric)" compact :disabled="loading || busy" :gp-row="editorVariant==='a'?16+Math.floor(mi/fieldColumns(group.name))*2:15+Math.floor(mi/2)" :gp-col="editorVariant==='a'?mi%fieldColumns(group.name):FIELD_CATEGORY_COLUMNS+mi%2" :commit="(value, accepted) => field(metric.id, value, accepted)" />
-              <div v-if="hasNumericText(metric) && prefs.ymcc.fields[metric.id]" class="monitor-value-scaling"><Slider :edit-scope="monitorSliderScope" :model-value="Math.round((prefs.ymcc.valueScales?.[metric.id]??1)*100)" :min="50" :max="300" :step="5" :accelerate="false" label="数值大小" :aria-label="metric.label+' 数值倍率'" unit="%" :disabled="loading || busy" :gp-row="editorVariant==='a'?17+Math.floor(mi/fieldColumns(group.name))*2:15.5+Math.floor(mi/2)" :gp-col="editorVariant==='a'?mi%fieldColumns(group.name):FIELD_CATEGORY_COLUMNS+mi%2" @update:model-value="v=>valueScale(metric.id,v)" @commit="v=>valueScale(metric.id,v,true)" /></div>
-            </div>
+      <div class="monitor-metric-grid" role="group" aria-label="监控指标">
+        <div v-for="region in metricRegions" :key="region.name" class="monitor-metric-region" role="group"
+          :aria-label="region.name" :data-metric-group="region.name">
+          <span class="monitor-metric-region-label" aria-hidden="true">{{ region.name }}</span>
+          <div class="monitor-metric-region-chips">
+            <button v-for="metric in region.metrics" :key="metric.id" type="button" role="switch" class="monitor-metric-chip"
+              :data-field="metric.id" :data-interface-ready="metric.ready" :title="metricTitle(metric)"
+              :aria-checked="prefs.ymcc.fields[metric.id]" :aria-disabled="templateControlsDisabled || undefined"
+              data-key-feedback-own-cue @click="toggleMetric(metric.id, $event)">
+              <span>{{ metricName(metric) }}</span>
+              <InlineIcon name="check" class="monitor-metric-check" aria-hidden="true" />
+            </button>
           </div>
-        </section>
+        </div>
       </div>
-      </div>
+      <div class="monitor-scale-editor" role="group" aria-label="数值倍率">
+        <Dropdown :model-value="scaledMetric?.value ?? ''" :options="scaleOptions" aria-label="选择数值倍率指标" placeholder="数值倍率" width="100%"
+          :disabled="templateControlsDisabled || !scaleOptions.length" :commit="selectScaledMetric" />
+        <Slider v-if="scaledMetric" :key="scaledMetric.value" :edit-scope="monitorSliderScope"
+          :model-value="Math.round((prefs.ymcc.valueScales?.[scaledMetric.value] ?? 1) * 100)" :min="50" :max="300" :step="5" :accelerate="false"
+          label="数值大小" :aria-label="scaledMetric.label + ' 数值倍率'" unit="%" :disabled="templateControlsDisabled"
+          @update:model-value="valueScale(scaledMetric.value, $event)" @commit="valueScale(scaledMetric.value, $event, true)" />
       </div>
     </section></template></SettingsSections></div>
 </template><style scoped>
@@ -770,11 +773,10 @@ defineExpose({ flushEdits });
 
 .monitor-output-toggles { display:flex;align-items:center;justify-content:flex-end;gap:16px;flex-wrap:wrap;min-width:0; }
 
-.monitor-output-settings { container:monitor-output / inline-size;display:flex;flex-direction:column;gap:10px;padding-bottom:10px; }.monitor-output-settings>.card,.monitor-workbench>.card { margin-bottom:0; }.monitor-workbench { min-width:0; }.monitor-workbench--ymcc { display:grid;grid-template-columns:minmax(0,3fr) minmax(0,7fr);gap:10px;align-items:start; }.card-title { display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;margin:0 0 10px; }.monitor-output-head,.monitor-preview-head,.monitor-fields-head,.output-apply-row { display:flex;align-items:center;justify-content:space-between;gap:10px; }.monitor-fields-actions { display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0; } .preset-reset-btn { white-space:nowrap;padding:6px 8px;font-size:11px; }.monitor-fields-actions :deep(.seg) { min-width:180px; }.monitor-output-head { margin-bottom:10px; }.monitor-output-head .card-title,.monitor-preview-head .card-title,.monitor-fields-head .card-title { margin:0; }.output-apply-row { margin-top:8px; }.monitor-note,.monitor-feedback { color:var(--text-dim);font-size:11px;line-height:1.55;margin:8px 0 0; }.monitor-feedback--failed { color:var(--accent-2); }.output-apply-row .monitor-note { margin:0; }.action-btn { color:var(--text);background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius-ctrl);font-size:12px;padding:7px 10px;cursor:pointer; }.action-btn { color:var(--accent); }.action-btn:disabled { opacity:.45;cursor:default; }
+.monitor-output-settings { container:monitor-output / inline-size;display:flex;flex-direction:column;gap:10px;padding-bottom:10px; }.monitor-output-settings>.card,.monitor-workbench>.card { margin-bottom:0; }.monitor-workbench { min-width:0; }.monitor-workbench--ymcc { display:grid;grid-template-columns:minmax(0,3fr) minmax(0,7fr);gap:10px;align-items:start; }.card-title { display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;margin:0 0 10px; }.monitor-output-head, .monitor-preview-head, .output-apply-row { display:flex;align-items:center;justify-content:space-between;gap:10px; } .preset-reset-btn { white-space:nowrap;padding:6px 8px;font-size:11px; }.monitor-output-head { margin-bottom:10px; }.monitor-output-head .card-title, .monitor-preview-head .card-title { margin:0; }.output-apply-row { margin-top:8px; }.monitor-note,.monitor-feedback { color:var(--text-dim);font-size:11px;line-height:1.55;margin:8px 0 0; }.monitor-feedback--failed { color:var(--accent-2); }.output-apply-row .monitor-note { margin:0; }.action-btn { color:var(--text);background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius-ctrl);font-size:12px;padding:7px 10px;cursor:pointer; }.action-btn { color:var(--accent); }.action-btn:disabled { opacity:.45;cursor:default; }
 .monitor-select-grid { display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px; }.monitor-workbench--ymcc .monitor-select-grid { grid-template-columns:minmax(0,1fr); }.monitor-select-grid label { display:flex;flex-direction:column;gap:7px;min-width:0;font-size:12px; }.monitor-slider-stack { display:grid;gap:10px;margin-top:14px; }.monitor-refinements summary { color:var(--text-dim);font-size:12px;cursor:pointer; }.monitor-refinements .slider-wrap { margin-top:10px; }.appearance-card { min-width:0; }.preview-card { min-width:0; }.monitor-preview-stage { height:clamp(160px,24vh,280px);min-height:128px;box-sizing:border-box;padding:10px;margin-top:10px;overflow:hidden;position:relative;border-radius:8px;background-color:#18222e;background-image:linear-gradient(45deg,rgba(225,233,242,.035) 25%,transparent 25%,transparent 75%,rgba(225,233,242,.035) 75%),linear-gradient(45deg,rgba(225,233,242,.035) 25%,transparent 25%,transparent 75%,rgba(225,233,242,.035) 75%);background-size:24px 24px;background-position:0 0,12px 12px; }
 /* Fit is confined to the preview; saved output zoom stays independent. */
-.preview-disabled { display:block;padding:56px 10px;text-align:center;font-size:12px;color:#e9eef5; }
-.monitor-fields-workbench { display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;align-items:start;margin-top:10px; }.monitor-field-tabs { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;min-width:0;padding:0; }.monitor-field-details { min-width:0; }.monitor-field-tab { display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:32px;padding:6px 8px;border:1px solid rgba(139,156,178,.18);border-radius:7px;background:var(--bg-input);color:var(--text);font-size:12px;cursor:pointer; }.monitor-field-tab small { color:var(--text-dim);font-size:10px;white-space:nowrap; }.monitor-field-tab[aria-selected=true] { border-color:var(--accent);background:color-mix(in srgb,var(--accent) 13%,var(--bg-input)); }.monitor-field-tab[aria-selected=true] small { color:var(--accent); }.monitor-field-tab:focus-visible { outline:2px solid var(--accent);outline-offset:2px; }.monitor-field-panel { min-height:108px;padding:0 0 4px; }.monitor-field-grid { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px; }.monitor-field-grid>div { min-width:0;padding:5px 0; }.monitor-field-total { font-size:11px;color:var(--text-dim);white-space:nowrap; }
+.preview-disabled { display:block;padding:56px 10px;text-align:center;font-size:12px;color:#e9eef5; }.monitor-field-total { font-size:11px;color:var(--text-dim);white-space:nowrap; }
 .monitor-image-underlay { display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin:8px 0; }
 .monitor-crosshair-label { display:flex;align-items:center;gap:8px; }.monitor-crosshair-swatch { position:relative;display:inline-block;width:24px;height:24px;pointer-events:none; }.monitor-crosshair-choice { display:flex;align-items:center;justify-content:space-between;gap:8px;margin:10px 0;font-size:12px; }.monitor-underlay-label { font-size:12px; }.monitor-underlay-actions { display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;min-width:0; }
 .monitor-underlay-error { width:100%;font-size:12px;color:var(--danger,#f18d8d); }
@@ -786,21 +788,16 @@ defineExpose({ flushEdits });
 .monitor-workbench--bar .monitor-refinements { grid-column:1/-1; }
 .monitor-workbench--bar .preview-anchor { width:100%; }
 .monitor-workbench--bar .preview-anchor :deep(.ymcc-hud--horizontal) { max-width:100%; }
-@container monitor-output (max-width:600px) { .monitor-workbench--ymcc { grid-template-columns:minmax(0,1fr); }.monitor-field-grid { grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px; }.monitor-fields-workbench { grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px; } }
+@container monitor-output (max-width:600px) { .monitor-workbench--ymcc { grid-template-columns:minmax(0,1fr); } }
 /* A narrow host reflows this workbench, never the shared YMCC shell zoom. */
-.monitor-output-settings, .output-card, .fields-card { min-width:0;max-width:100%; }
+.monitor-output-settings, .output-card { min-width:0;max-width:100%; }
 .output-apply-row .monitor-note { min-width:0;flex:1;overflow-wrap:anywhere; }
 .output-apply-row .action-btn { flex-shrink:0; }
-.monitor-preview-head, .monitor-fields-head { flex-wrap:wrap; }
-.monitor-field-tab > span { min-width:0;overflow-wrap:anywhere; }
+.monitor-preview-head { flex-wrap:wrap; }
 @container monitor-output (max-width:600px) {
   .monitor-workbench--ymcc .monitor-select-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .monitor-workbench--ymcc .monitor-slider-stack { grid-template-columns:repeat(2,minmax(0,1fr));gap:10px; }
   .monitor-workbench--ymcc .monitor-refinements { grid-column:1/-1; }
-}
-@container monitor-output (max-width:520px) {
-  .monitor-field-grid { grid-template-columns:minmax(0,1fr);gap:4px; }
-  .monitor-field-tab { gap:4px;padding:6px; }
 }
 /* Vertical HUDs need the height beside the appearance controls. The two
    cards share their top/bottom edges; only the preview content is fitted. */
@@ -812,7 +809,7 @@ defineExpose({ flushEdits });
 }
 .monitor-font-grid { display:grid;gap:10px;margin:12px 0; }
 .monitor-font-grid label { display:flex;flex-direction:column;gap:6px;font-size:12px;min-width:0; }
-.monitor-output-toggles :deep(.monitor-toggle),.monitor-fields-actions :deep(.monitor-toggle) { width:auto; }
+.monitor-output-toggles :deep(.monitor-toggle) { width:auto; }
 .monitor-visibility-choice { display:flex;align-items:center;gap:8px;margin:0;font-size:12px;white-space:nowrap; }
 .monitor-visibility-choice :deep(.dd-trigger) { min-height:30px;padding-top:5px;padding-bottom:5px; }
 @container monitor-output (max-width:700px) {
@@ -829,15 +826,8 @@ defineExpose({ flushEdits });
 </style>
 <style>
 /* Existing monitor controls retain their real data and handlers. */
-.monitor-output-settings.sectioned-monitor{container-type:inline-size}.monitor-output-settings.sectioned-monitor .settings-section-panel>.card,.monitor-output-settings.sectioned-monitor .settings-section-panel>div>.card{border:0!important;box-shadow:none!important;background:transparent!important;border-radius:0!important;padding:12px 0!important;margin:0!important;max-width:100%;min-width:0}.monitor-output-settings.sectioned-monitor .settings-section-panel .card-title{font-size:14px!important;margin:0 0 10px!important}.monitor-output-settings.sectioned-monitor .settings-section-panel .appearance-card>.card-title,.monitor-output-settings.sectioned-monitor .settings-section-panel .fields-card .card-title,.monitor-output-settings.sectioned-monitor .output-card .card-title{display:none!important}
-.monitor-output-settings.sectioned-monitor .monitor-output-head{display:block}.monitor-output-settings.sectioned-monitor .monitor-output-toggles{display:flex!important;flex-direction:column!important;align-items:stretch!important;gap:0!important;width:100%}.monitor-output-settings.sectioned-monitor .monitor-output-toggles>.toggle-row{width:100%!important;min-height:46px;padding:8px 0!important;border-bottom:1px solid rgba(146,169,198,.12)}.monitor-output-settings.sectioned-monitor .monitor-visibility-choice{display:flex;justify-content:space-between;min-height:49px;white-space:normal;font-size:14px;gap:8px}.monitor-output-settings.sectioned-monitor .monitor-visibility-choice .dd{max-width:58%}.monitor-output-settings.sectioned-monitor .monitor-output-toggles .toggle-row .toggle-label{font-size:14px!important}.monitor-output-settings.sectioned-monitor .output-card>.seg{margin-top:10px}.monitor-output-settings.sectioned-monitor .monitor-preview-stage{height:210px!important;min-height:0!important;background:radial-gradient(ellipse at 60% 40%,color-mix(in srgb,var(--accent) 8%,#101c2b),#0b111a)!important;overflow:auto!important;border-radius:10px!important}.monitor-output-settings.sectioned-monitor .preview-anchor{min-width:0!important;max-width:100%}.monitor-output-settings.sectioned-monitor .preview-card{border-top:1px solid rgba(146,169,198,.15)!important}.monitor-output-settings.sectioned-monitor .monitor-select-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:9px}.monitor-output-settings.sectioned-monitor .monitor-select-grid label,.monitor-output-settings.sectioned-monitor .monitor-font-grid label{font-size:13px!important}.monitor-output-settings.sectioned-monitor .monitor-crosshair-choice,.monitor-output-settings.sectioned-monitor .monitor-underlay-label{font-size:14px!important}.monitor-output-settings.sectioned-monitor .monitor-slider-stack{display:grid!important;grid-template-columns:minmax(0,1fr)!important;gap:9px!important;margin-top:14px}.monitor-output-settings.sectioned-monitor .monitor-refinements{grid-column:1/-1}.monitor-output-settings.sectioned-monitor .monitor-fields-head{display:block}.monitor-output-settings.sectioned-monitor .monitor-fields-actions{display:flex;flex-direction:column;align-items:stretch;gap:8px}.monitor-output-settings.sectioned-monitor .monitor-fields-presets{display:flex;flex-wrap:wrap;gap:5px}.monitor-output-settings.sectioned-monitor .monitor-data-preset{font-size:13px!important;min-height:35px!important}.monitor-output-settings.sectioned-monitor .monitor-fields-workbench{display:block!important}.monitor-output-settings.sectioned-monitor .monitor-field-tabs{grid-template-columns:repeat(3,minmax(0,1fr))!important;gap:5px;margin-bottom:12px}.monitor-output-settings.sectioned-monitor .monitor-field-tab{font-size:13px!important;min-height:37px!important;padding:7px 6px!important}.monitor-output-settings.sectioned-monitor .monitor-field-tab small{display:none}.monitor-output-settings.sectioned-monitor .monitor-field-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:8px 10px!important;align-items:stretch}
-.monitor-output-settings.sectioned-monitor .monitor-field-grid>div{min-width:0;display:flex;align-items:stretch;padding:6px 8px!important;border:1px solid var(--console-line);border-radius:8px;background:var(--console-surface-alt)}
-.monitor-output-settings.sectioned-monitor .monitor-field-grid .toggle-row{width:100%!important;min-height:48px;gap:8px!important;padding:4px 0!important;align-items:center}
-.monitor-output-settings.sectioned-monitor .monitor-field-grid .toggle-label{font-size:14px!important;line-height:1.4;overflow-wrap:anywhere}
-.monitor-output-settings.sectioned-monitor .monitor-field-grid .ymcc-switch{flex-shrink:0}
-.monitor-output-settings.sectioned-monitor .monitor-field-tabs{grid-template-columns:repeat(4,minmax(0,1fr))!important}
-.monitor-output-settings.sectioned-monitor .monitor-field-tab{justify-content:center}
-.monitor-output-settings.sectioned-monitor .monitor-field-tab>span{white-space:nowrap}
+.monitor-output-settings.sectioned-monitor{container-type:inline-size}.monitor-output-settings.sectioned-monitor .settings-section-panel>.card,.monitor-output-settings.sectioned-monitor .settings-section-panel>div>.card{border:0!important;box-shadow:none!important;background:transparent!important;border-radius:0!important;padding:12px 0!important;margin:0!important;max-width:100%;min-width:0}.monitor-output-settings.sectioned-monitor .settings-section-panel .card-title{font-size:14px!important;margin:0 0 10px!important}.monitor-output-settings.sectioned-monitor .settings-section-panel .appearance-card>.card-title, .monitor-output-settings.sectioned-monitor .output-card .card-title{display:none!important}
+.monitor-output-settings.sectioned-monitor .monitor-output-head{display:block}.monitor-output-settings.sectioned-monitor .monitor-output-toggles{display:flex!important;flex-direction:column!important;align-items:stretch!important;gap:0!important;width:100%}.monitor-output-settings.sectioned-monitor .monitor-output-toggles>.toggle-row{width:100%!important;min-height:46px;padding:8px 0!important;border-bottom:1px solid rgba(146,169,198,.12)}.monitor-output-settings.sectioned-monitor .monitor-visibility-choice{display:flex;justify-content:space-between;min-height:49px;white-space:normal;font-size:14px;gap:8px}.monitor-output-settings.sectioned-monitor .monitor-visibility-choice .dd{max-width:58%}.monitor-output-settings.sectioned-monitor .monitor-output-toggles .toggle-row .toggle-label{font-size:14px!important}.monitor-output-settings.sectioned-monitor .output-card>.seg{margin-top:10px}.monitor-output-settings.sectioned-monitor .monitor-preview-stage{height:210px!important;min-height:0!important;background:radial-gradient(ellipse at 60% 40%,color-mix(in srgb,var(--accent) 8%,#101c2b),#0b111a)!important;overflow:auto!important;border-radius:10px!important}.monitor-output-settings.sectioned-monitor .preview-anchor{min-width:0!important;max-width:100%}.monitor-output-settings.sectioned-monitor .preview-card{border-top:1px solid rgba(146,169,198,.15)!important}.monitor-output-settings.sectioned-monitor .monitor-select-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:9px}.monitor-output-settings.sectioned-monitor .monitor-select-grid label,.monitor-output-settings.sectioned-monitor .monitor-font-grid label{font-size:13px!important}.monitor-output-settings.sectioned-monitor .monitor-crosshair-choice,.monitor-output-settings.sectioned-monitor .monitor-underlay-label{font-size:14px!important}.monitor-output-settings.sectioned-monitor .monitor-slider-stack{display:grid!important;grid-template-columns:minmax(0,1fr)!important;gap:9px!important;margin-top:14px}.monitor-output-settings.sectioned-monitor .monitor-refinements{grid-column:1/-1}
 .monitor-output-settings.sectioned-monitor .monitor-slider-stack{grid-template-columns:repeat(2,minmax(0,1fr))!important;column-gap:14px!important;row-gap:16px!important}
 .monitor-output-settings.sectioned-monitor .monitor-font-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .monitor-output-settings.sectioned-monitor .monitor-refinements .slider{margin-top:12px}
@@ -845,10 +835,6 @@ defineExpose({ flushEdits });
 
 
 .monitor-output-settings.sectioned-monitor .settings-section-heading p{display:none}
-.monitor-output-settings.sectioned-monitor .monitor-fields-actions{display:grid;grid-template-columns:auto minmax(0,1fr) auto;column-gap:10px;row-gap:10px;align-items:center}
-.monitor-output-settings.sectioned-monitor .monitor-fields-presets{grid-column:1/-1;width:100%;min-width:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px}
-.monitor-output-settings.sectioned-monitor .monitor-fields-presets .seg-btn{min-width:0;padding:6px;white-space:nowrap}
-.monitor-output-settings.sectioned-monitor .monitor-fields-actions>.toggle-row{min-height:38px;padding:4px 0!important}
 .monitor-output-settings.sectioned-monitor .monitor-field-total{justify-self:end}
 </style>
 
@@ -870,18 +856,7 @@ defineExpose({ flushEdits });
 .monitor-header-layout .monitor-field-header-actions .monitor-field-total{font-size:12px;font-variant-numeric:tabular-nums;color:var(--text-dim)}
 </style>
 
-<style scoped>
-.monitor-header-layout .monitor-data-preset-slider{grid-column:1 / -1;min-width:0;padding:0 2px 5px}
-.monitor-header-layout .monitor-data-preset-slider :deep(.slider){padding:0}
-.monitor-header-layout .monitor-data-preset-slider :deep(.slider-head){margin-bottom:9px}
-.monitor-header-layout .monitor-data-preset-slider :deep(.slider-label){font-size:14px;color:var(--text)}
-.monitor-header-layout .monitor-data-preset-slider :deep(.slider-val){font-size:14px;font-weight:650}
-.monitor-header-layout .monitor-preset-ticks{position:relative;height:25px;margin-top:5px;font-size:12px;line-height:1.4;color:var(--text-dim)}
-.monitor-header-layout .monitor-preset-ticks>span{position:absolute;top:0;transform:translateX(-50%);white-space:nowrap}
-.monitor-header-layout .monitor-preset-ticks>span:first-child{transform:none}
-.monitor-header-layout .monitor-preset-ticks>span:last-child{transform:translateX(-100%)}
-.monitor-header-layout .monitor-preset-ticks>span.active{color:var(--accent);font-weight:650}
-</style>
+
 
 <style scoped>
 /* Template identity belongs above all monitor editing sections and stays visible while scrolling. */
@@ -932,10 +907,6 @@ defineExpose({ flushEdits });
 .monitor-template-workspace .monitor-slider-stack{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:10px!important}
 .monitor-template-workspace .monitor-select-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}
 .monitor-template-workspace .monitor-select-grid>label:first-child{grid-column:1/-1}
-.monitor-template-workspace .monitor-fields-workbench{display:block!important}
-.monitor-template-workspace .monitor-field-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:10px!important}
-.monitor-template-workspace .monitor-field-grid>[data-field]{min-width:0;padding:7px;border:1px solid color-mix(in srgb,var(--accent) 15%,var(--border));border-radius:8px;background:var(--console-surface-alt)}
-.monitor-value-scaling{margin-top:8px}
 .monitor-template-workspace .monitor-refinements{grid-column:1/-1}
 .monitor-template-workspace :deep(.slider-header){font-size:13px}
 .monitor-template-workspace :deep(.settings-section-heading p){display:none}
@@ -949,10 +920,6 @@ defineExpose({ flushEdits });
 
 <style scoped>
 .monitor-output-settings.monitor-template-workspace .monitor-output-toggles{display:grid!important;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px!important}
-.monitor-output-settings.monitor-template-workspace .monitor-field-grid>[data-field]{display:flex!important;flex-direction:column!important;align-items:stretch!important;min-width:0}
-.monitor-output-settings.monitor-template-workspace .monitor-value-scaling{width:100%;min-width:0}
-.monitor-output-settings.monitor-template-workspace .monitor-value-scaling :deep(.slider-label){font-size:13px;white-space:nowrap}
-.monitor-output-settings.monitor-template-workspace .monitor-value-scaling :deep(.slider-head){gap:4px}
 </style>
 
 <style scoped>
@@ -971,8 +938,6 @@ defineExpose({ flushEdits });
 .monitor-template-workspace.monitor-output-settings :deep(.dd-trigger){font-size:15px;min-height:40px}
 .monitor-template-workspace.monitor-output-settings :deep(.slider-label){font-size:14px}
 .monitor-template-workspace.monitor-output-settings :deep(.slider-value){font-size:15px}
-.monitor-template-workspace.monitor-output-settings .monitor-field-tab{font-size:15px!important}
-.monitor-template-workspace.monitor-output-settings .monitor-field-grid :deep(.toggle-label){font-size:15px!important}
 .monitor-template-workspace.monitor-output-settings .monitor-preview-mode button,.monitor-template-workspace.monitor-output-settings .monitor-drag-lock{font-size:15px;min-height:38px}
 </style>
 
@@ -997,7 +962,6 @@ defineExpose({ flushEdits });
 .monitor-template-workspace[data-editor-variant=b] .monitor-preview-controls{grid-column:2;grid-row:3;margin:0}
 .monitor-template-workspace[data-editor-variant=b] :deep(.settings-section-heading){display:none}
 .monitor-template-workspace[data-editor-variant=b] .monitor-select-grid,.monitor-template-workspace[data-editor-variant=b] .monitor-font-grid,.monitor-template-workspace[data-editor-variant=b] .monitor-slider-stack{grid-template-columns:repeat(4,minmax(0,1fr))!important}
-.monitor-template-workspace[data-editor-variant=b] .monitor-field-grid{grid-template-columns:repeat(4,minmax(0,1fr))!important}
 .monitor-template-workspace[data-editor-variant=c] :deep(.settings-section-workspace){grid-template-columns:minmax(0,1fr) minmax(280px,.82fr) minmax(0,1.05fr)!important;grid-template-rows:124px minmax(0,1fr);gap:12px}
 .monitor-template-workspace[data-editor-variant=c] :deep(.settings-section-preview){grid-column:2;grid-row:1/3}
 .monitor-template-workspace[data-editor-variant=c] :deep(.settings-section-editor){display:contents!important}
@@ -1010,11 +974,6 @@ defineExpose({ flushEdits });
 .monitor-template-workspace[data-editor-variant=c] .monitor-visibility-choice{margin:0;min-height:40px}
 .monitor-template-workspace[data-editor-variant=c] .monitor-field-header-actions{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px}
 .monitor-template-workspace[data-editor-variant=c] .monitor-fields-hide{font-size:12px!important;padding:5px!important}
-.monitor-template-workspace[data-editor-variant=c] .monitor-field-tabs{grid-template-columns:repeat(3,minmax(0,1fr))!important}
-.monitor-template-workspace[data-editor-variant=c] .monitor-field-tab{font-size:14px!important}
-.monitor-template-workspace[data-editor-variant=c] .monitor-field-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:8px!important}
-.monitor-template-workspace[data-editor-variant=c] .monitor-field-grid :deep(.toggle-label){font-size:14px!important}
-.monitor-template-workspace[data-editor-variant=c] .monitor-field-grid :deep(.ymcc-switch){transform:scale(.9);transform-origin:right center}
 </style>
 
 <style scoped>
@@ -1078,88 +1037,62 @@ defineExpose({ flushEdits });
 .monitor-template-workspace[data-editor-variant=a] .monitor-refinements-title{grid-column:1/-1;margin:0;color:var(--text-dim);font-size:14px;font-weight:500}
 .monitor-template-workspace[data-editor-variant=a] .monitor-refinements :deep(.slider){margin-top:0!important;padding:2px 0}
 .monitor-template-workspace[data-editor-variant=a] .monitor-refinements :deep(.slider-head){margin-bottom:5px}
-.monitor-template-workspace[data-editor-variant=a] .fields-card{padding:6px 0!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-fields-head{margin:0 0 10px!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-fields-workbench{margin-top:8px!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-tabs{grid-template-columns:repeat(7,minmax(0,1fr))!important;gap:5px;margin-bottom:10px!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-tab{min-height:34px!important;padding:6px 4px!important;font-size:14px!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid{grid-template-columns:repeat(3,minmax(0,1fr))!important;gap:8px!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid>[data-field]{padding:6px 7px!important;min-height:0}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid :deep(.toggle-row){min-height:32px!important;gap:6px!important;padding:0!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid :deep(.toggle-label){font-size:14px!important;line-height:1.3;overflow-wrap:normal}
-.monitor-template-workspace[data-editor-variant=a] .monitor-value-scaling{margin-top:4px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-value-scaling :deep(.slider){padding:0}
-.monitor-template-workspace[data-editor-variant=a] .monitor-value-scaling :deep(.slider-head){margin-bottom:4px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-value-scaling :deep(.slider-label){font-size:14px!important}
 </style>
 
-<style scoped>
-/* Compact data editor: four cards across, one category row, retained numeric controls. */
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid{grid-template-columns:repeat(4,minmax(0,1fr))!important;gap:7px!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid>[data-field]{padding:5px 6px!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid :deep(.toggle-row){min-height:30px!important;gap:5px!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid :deep(.ymcc-switch){flex-basis:42px;width:42px;min-width:42px;height:30px;min-height:30px;max-height:30px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid :deep(.ymcc-switch-track){flex-basis:38px;width:38px;height:22px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid :deep(.ymcc-switch-knob){width:16px;height:16px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid :deep(.ymcc-switch.on .ymcc-switch-knob){transform:translateX(16px)}
-.monitor-template-workspace[data-editor-variant=a] .monitor-value-scaling{margin-top:3px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-value-scaling :deep(.slider-head){margin-bottom:2px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-value-scaling :deep(.slider-track-wrap){height:20px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-value-scaling :deep(.slider-label){font-size:14px!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-fields-head{margin-bottom:4px!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-fields-workbench{margin-top:4px!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-data-preset-slider{padding:0 2px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-data-preset-slider :deep(.slider-head){margin-bottom:4px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-preset-ticks{height:18px;margin-top:2px}
-</style>
+
 
 <style scoped>
 .monitor-template-workspace[data-editor-variant=a] :deep(.settings-section-bank-actions){flex-shrink:0;min-width:0;border:1px solid var(--border);border-radius:10px;padding:6px 8px;background:var(--console-surface)}
 .monitor-template-workspace[data-editor-variant=a] .monitor-field-header-actions{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:7px;align-items:center}
 .monitor-template-workspace[data-editor-variant=a] .monitor-fields-reset,.monitor-template-workspace[data-editor-variant=a] .monitor-fields-hide{font-size:14px!important;min-height:32px!important;padding:5px 8px!important;white-space:nowrap}
 .monitor-template-workspace[data-editor-variant=a] .monitor-field-total{font-size:13px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-data-preset-slider :deep(.slider){display:grid;grid-template-columns:80px minmax(0,1fr) 60px;gap:12px;align-items:center}
-.monitor-template-workspace[data-editor-variant=a] .monitor-data-preset-slider :deep(.slider-head){display:contents}
-.monitor-template-workspace[data-editor-variant=a] .monitor-data-preset-slider :deep(.slider-label){grid-column:1;grid-row:1;font-size:14px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-data-preset-slider :deep(.slider-val){grid-column:3;grid-row:1;text-align:right;font-size:14px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-data-preset-slider :deep(.slider-track-wrap){grid-column:2;grid-row:1;height:22px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-preset-ticks{margin:0 72px 0 92px;height:18px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-tab{min-height:32px!important;padding:5px 4px!important}
 </style>
 
-<style scoped>
-/* Balanced density: vertical category rail and readable three-column controls. */
-.monitor-template-workspace[data-editor-variant=a] .monitor-fields-workbench{display:grid!important;grid-template-columns:92px minmax(0,1fr);gap:12px;align-items:start;margin-top:12px!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-tabs{display:grid!important;grid-template-columns:minmax(0,1fr)!important;grid-auto-rows:40px;gap:6px!important;align-content:start;margin:0!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-tab{min-height:40px!important;padding:8px!important;font-size:15px!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-details{min-width:0}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid{grid-template-columns:repeat(3,minmax(0,1fr))!important;gap:10px!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid>[data-field]{padding:10px!important;min-height:58px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid :deep(.toggle-row){min-height:36px!important;gap:8px!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid :deep(.toggle-label){font-size:15px!important;line-height:1.4}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid :deep(.ymcc-switch){flex-basis:52px;width:52px;min-width:52px;height:36px;min-height:36px;max-height:36px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid :deep(.ymcc-switch-track){flex-basis:48px;width:48px;height:26px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid :deep(.ymcc-switch-knob){width:20px;height:20px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-grid :deep(.ymcc-switch.on .ymcc-switch-knob){transform:translateX(22px)}
-.monitor-template-workspace[data-editor-variant=a] .monitor-value-scaling{margin-top:7px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-value-scaling :deep(.slider-head){margin-bottom:6px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-value-scaling :deep(.slider-track-wrap){height:24px}
-.monitor-template-workspace[data-editor-variant=a] .monitor-value-scaling :deep(.slider-label){font-size:14px!important}
-</style>
+
 
 <style scoped>
-/* One category row precedes the preset slider; metric cards retain natural heights. */
 .monitor-template-workspace[data-editor-variant=a] :deep(.settings-section-panel:not([hidden])[aria-label$="显示数据"]){display:flex;flex-direction:column;min-height:0}
-.monitor-template-workspace[data-editor-variant=a] .fields-card{display:flex;flex-direction:column;flex:1;min-height:0}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-tabs{display:grid!important;grid-template-columns:repeat(7,minmax(0,1fr))!important;grid-template-rows:38px;grid-auto-rows:auto;height:38px;min-height:38px;gap:6px!important;margin:0 0 10px!important;flex-shrink:0;align-content:stretch}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-tab{height:38px;min-height:38px!important;padding:6px 4px!important;font-size:15px!important;white-space:nowrap}
-.monitor-template-workspace[data-editor-variant=a] .monitor-fields-head{flex-shrink:0}
-.monitor-template-workspace[data-editor-variant=a] .monitor-fields-workbench{flex:1;min-height:0;display:block!important;margin-top:2px!important}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-details,.monitor-template-workspace[data-editor-variant=a] .monitor-field-panels,.monitor-template-workspace[data-editor-variant=a] .monitor-field-panel{height:100%;min-height:0}
-.monitor-template-workspace[data-editor-variant=a] .monitor-field-panel{padding:0}
 </style>
 
 <style scoped>
+.monitor-data-editor{display:grid;gap:10px;min-width:0;padding:3px 1px;container-type:inline-size}
+.monitor-data-levels{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}
+.monitor-metric-grid{display:grid;grid-template-columns:repeat(10,minmax(0,1fr));gap:9px 0}
+.monitor-metric-region{--metric-color:var(--accent);--metric-span:5;--metric-columns:2;display:grid;grid-column:span var(--metric-span);align-content:start;gap:4px;min-width:0}
+.monitor-metric-region[data-metric-group="帧率"]{--metric-span:6;--metric-columns:3}
+.monitor-metric-region[data-metric-group="TDP"]{--metric-span:4;--metric-color:#ec8491}
+.monitor-metric-region[data-metric-group="CPU"]{--metric-color:#5dce98}
+.monitor-metric-region[data-metric-group="GPU"]{--metric-color:#e9c46c}
+.monitor-metric-region[data-metric-group="内存"]{--metric-span:10;--metric-columns:5;--metric-color:#b7a8ee}
+.monitor-metric-region[data-metric-group="读写"]{--metric-span:4;--metric-color:#72c9d7}
+.monitor-metric-region[data-metric-group="电池"]{--metric-span:6;--metric-columns:3;--metric-color:#f29c63}
+.monitor-metric-region:is([data-metric-group="TDP"],[data-metric-group="GPU"],[data-metric-group="电池"]){margin-inline-start:12px}
+.monitor-metric-region-label{display:flex;align-items:center;gap:7px;color:var(--metric-color);font-size:12px;font-weight:650;line-height:17px}
+.monitor-metric-region-label::after{content:'';flex:1;border-top:1px solid color-mix(in srgb,var(--metric-color) 30%,var(--console-line))}
+.monitor-metric-region-chips{display:grid;grid-template-columns:repeat(var(--metric-columns),minmax(0,1fr));gap:5px}
+.monitor-data-level,.monitor-metric-chip{box-sizing:border-box;min-width:0;border:1px solid var(--console-line);background:var(--console-surface-alt);color:var(--text-dim);font:inherit;cursor:pointer}
+.monitor-data-level{display:flex;align-items:center;justify-content:center;gap:7px;min-height:37px;padding:4px;border-radius:8px;font-size:14px;font-weight:650}
+.monitor-level-number{display:grid;place-items:center;flex:none;width:20px;height:20px;border-radius:5px;background:color-mix(in srgb,var(--text) 9%,transparent);font-size:12px;font-variant-numeric:tabular-nums}
+.monitor-data-level[aria-pressed=true]{border-color:var(--accent);background:var(--accent-surface);color:var(--text)}
+.monitor-data-level[aria-pressed=true] .monitor-level-number{background:var(--accent);color:#071421}
+.monitor-metric-chip{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:2px;min-height:33px;padding:4px 5px;border-inline-start:3px solid var(--metric-color);border-radius:7px;text-align:start;font-size:14px;line-height:1.25}
+.monitor-metric-chip span:first-child{overflow-wrap:anywhere}
+.monitor-metric-chip[aria-checked=true]{border-color:color-mix(in srgb,var(--accent) 80%,var(--console-line));border-inline-start-color:var(--metric-color);background:color-mix(in srgb,var(--accent) 19%,var(--console-surface-alt));color:var(--text)}
+.monitor-metric-check{width:12px;height:12px;visibility:hidden;color:var(--accent)}
+.monitor-metric-chip[aria-checked=true] .monitor-metric-check{visibility:visible}
+.monitor-data-level:hover:not([aria-disabled=true]),.monitor-metric-chip:hover:not([aria-disabled=true]){border-color:var(--accent)}
+.monitor-metric-chip:hover:not([aria-disabled=true]){border-inline-start-color:var(--metric-color)}
+.monitor-data-level:focus-visible,.monitor-metric-chip:focus-visible{outline:2px solid var(--text);outline-offset:-2px}
+.monitor-data-level[aria-disabled=true],.monitor-metric-chip[aria-disabled=true]{cursor:default}
+.monitor-scale-editor{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);align-items:center;gap:12px;padding-top:8px;border-top:1px solid var(--console-line)}
+@container (max-width:560px){
+  .monitor-metric-grid{grid-template-columns:minmax(0,1fr)}
+  .monitor-metric-grid .monitor-metric-region{grid-column:auto;margin-inline-start:0}
+  .monitor-metric-region-chips{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .monitor-metric-region[data-metric-group="TDP"] .monitor-metric-region-chips{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@container (max-width:375px){.monitor-metric-region-chips{grid-template-columns:repeat(2,minmax(0,1fr))}.monitor-scale-editor{grid-template-columns:minmax(0,1fr)}}
+
 .monitor-overview{display:flex;flex-direction:column;gap:10px;min-height:0;min-width:0;box-sizing:border-box}
 .monitor-overview-output,.monitor-overview-preview{min-width:0;background:var(--console-surface);border:1px solid var(--console-line);border-radius:12px;padding:12px;backdrop-filter:blur(12px)}
 .monitor-overview-output{flex:0 0 auto}

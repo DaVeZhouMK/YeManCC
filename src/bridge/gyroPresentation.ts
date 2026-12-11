@@ -45,6 +45,11 @@ export function createGyroPresentationGate(options: GyroPresentationOptions) {
       latest = { frame, receivedAt };
       schedule();
     },
+    clear() {
+      if (disposed) return;
+      latest = null;
+      pause();
+    },
     setActive(value: boolean) {
       if (disposed) return;
       active = value;

@@ -1,8 +1,15 @@
-import { task } from './fixtures/decky_task_paths.mjs';
 // Windows native broker -> exact production host/relay/actions -> original
 // memory-backed store. Steam/WebView/device IPC remain explicitly out of scope.
 import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import {spawn} from 'node:child_process';
-import {root,load,main,seed} from './fixtures/decky_game_memory_store.mjs';import {createMirrorHostFixture} from './fixtures/decky_mirror_host_fixture.mjs';import {SocketAdapter,awaitState,deferred,bounded} from './fixtures/decky_native_transport.mjs';
+import {root,load,main,seed} from './fixtures/decky_game_memory_store.mjs';import {createMirrorHostFixture} from './fixtures/decky_mirror_host_fixture.mjs';import {SocketAdapter,awaitState as waitForState,deferred,bounded as deadline} from './fixtures/decky_native_transport.mjs';
+const args=process.argv.slice(2),stdoutOnly=args.includes('--stdout');
+const configuredTask=process.env.YMCC_DECKY_ARTIFACT_ROOT;
+if(stdoutOnly){
+ assert.equal(args.filter(arg=>arg==='--stdout').length,1,'--stdout may only be specified once');
+ assert(configuredTask&&path.isAbsolute(configuredTask),'--stdout requires an absolute YMCC_DECKY_ARTIFACT_ROOT with a prepared broker');
+ assert(!args.includes('--fxsound-native'),'--stdout is reserved for memory-only fixtures');
+}
+const task=stdoutOnly?configuredTask:(await import('./fixtures/decky_task_paths.mjs')).task;
 const steam=load(fs.readFileSync(path.join(root,'decky-plugin/src/steamRunningContext.ts'),'utf8'));
 const performanceModel=load(fs.readFileSync(path.join(root,'decky-plugin/src/performanceModel.ts'),'utf8'));
 const gameContext=load(fs.readFileSync(path.join(root,'src/bridge/gameSteamContextModel.ts'),'utf8'));
@@ -27,12 +34,25 @@ if(wallpaperLocal&&!wallpaperOnly)throw Error('Wallpaper local retry requires wa
 if(wallpaperOnly&&(restartStorm||fxExecutable))throw Error('Select only one recovery mode');
 const wallpaperRequests=[],wallpaperTimers=new Map();let wallpaperRequest=null,wallpaperPeerClose=null,wallpaperResult=null;
 const restartRows=[];let rotationWait=null,heldReply=null,holdReply=false,holdWait=null,deliveryWait=null;
+let latestConnectedPeer=null,sameRunClose=null,skipNextConnectedPeer=false,skipNextClosedPeer=false,skippedPeer=null,capturedMonitorRequest=null,latestSnapshotRequest=null;
 let holdNextAttach=false,attachCaptured=null,releaseCapturedAttach=null;
 const liveAudio={};
 const file=path.resolve(task,'Build/decky-sidebar-broker-test.exe');
 const child=spawn(file,['--serve-relay-fixture'],{windowsHide:true,stdio:['pipe','pipe','pipe']});let stderr='',buffer='',host,client,attachWait=null,requested=0;const sockets=[],cases=[];
-child.stderr.on('data',data=>stderr+=String(data));const terminal=new Promise((resolve,reject)=>{child.once('error',reject);child.once('exit',(code,signal)=>resolve({code,signal}));});const boot=deferred(),summary=deferred();
-child.stdout.on('data',data=>{buffer+=data;for(;;){const end=buffer.indexOf('\n');if(end<0)break;const line=buffer.slice(0,end).trim();buffer=buffer.slice(end+1);if(!line)continue;try{const event=JSON.parse(line);if(event.endpoint){if(rotationWait)rotationWait.resolve(event);else boot.resolve(event);}else if(event.type==='peer'){host?.emit('deckySidebar.mirrorPeer',event);if(event.connected===false)wallpaperPeerClose?.resolve(event);}else if(event.type==='request'){requested++;host?.emit('deckySidebar.mirrorRequest',event);}else if(event.type==='attach')attachWait?.resolve(event);else if(event.type==='deliveryProbe')deliveryWait?.resolve(event);else if(event.endpointReleased)summary.resolve(event);}catch(error){summary.reject(error);}}});
+child.stderr.on('data',data=>stderr+=String(data));
+const terminal=new Promise(resolve=>child.once('close',(code,signal)=>resolve({code,signal})));
+const boot=deferred(),summary=deferred(),brokerFailure=deferred();
+let bootReceived=false,stopRequested=false;
+void brokerFailure.promise.catch(()=>{});
+const bounded=(promise,label)=>deadline(Promise.race([promise,brokerFailure.promise]),label);
+const awaitState=(client,predicate)=>waitForState(client,predicate,bounded);
+child.on('error',brokerFailure.reject);child.stdin.on('error',brokerFailure.reject);
+void terminal.then(({code})=>{if(!stopRequested)brokerFailure.reject(new Error(`Broker closed ${bootReceived?'unexpectedly':'before bootstrap'} (exit ${code})`));});
+child.stdout.on('data',data=>{buffer+=data;for(;;){const end=buffer.indexOf('\n');if(end<0)break;const line=buffer.slice(0,end).trim();buffer=buffer.slice(end+1);if(!line)continue;try{const event=JSON.parse(line);if(event.endpoint){if(rotationWait)rotationWait.resolve(event);else{bootReceived=true;boot.resolve(event);}}else if(event.type==='peer'){
+ if(event.connected===true){latestConnectedPeer=event;if(skipNextConnectedPeer){skipNextConnectedPeer=false;skippedPeer=event;continue;}}
+ if(event.connected===false&&skipNextClosedPeer){skipNextClosedPeer=false;sameRunClose.resolve(event);continue;}
+ host?.emit('deckySidebar.mirrorPeer',event);if(event.connected===false){wallpaperPeerClose?.resolve(event);sameRunClose?.resolve(event);}
+}else if(event.type==='request'){requested++;if(event.request?.command==='snapshot')latestSnapshotRequest=event;if(holdReply&&event.request?.command==='monitor.setEnabled')capturedMonitorRequest=event;host?.emit('deckySidebar.mirrorRequest',event);}else if(event.type==='attach')attachWait?.resolve(event);else if(event.type==='deliveryProbe')deliveryWait?.resolve(event);else if(event.endpointReleased)summary.resolve(event);}catch(error){brokerFailure.reject(error);}}});
 const flush=async()=>{for(let i=0;i<80;i++)await Promise.resolve();};
 async function waitObserverGone(){const until=Date.now()+1500;while(Date.now()<until){if(host.observerStats().watchers===0)return;await new Promise(resolve=>setTimeout(resolve,15));}throw new Error('Host observer detach deadline');}
 try{
@@ -126,21 +146,22 @@ try{
  }
  assert.equal(host.counts.saves,0);assert.equal(host.counts.performanceUpdates??0,0);cases.push('real native pipeline exposes current continuous performance and rejects all four removed legacy controls without saves');
  for(const tdp of [22,24]){const result=await client.mutate('performance.setControls',{patch:{tdp}});assert.equal(result.saved,true);assert.equal(result.applied,false,'Memory settings have no native TDP write acknowledgement');assert.equal(result.pending,true);await awaitState(client,state=>state.snapshot?.performance?.controls.find(c=>c.key==='tdp')?.value===tdp);}
- const edits=[['padPersona','elite'],['gyroOverride','fps']];let firstPacket;
+ const gameMemoryAfterPerformance=host.memory.raw(),performanceNotifications=host.memory.stats().notifications;
+ const edits=[['padPersona','elite'],['gyroEnabled','on'],['gyroPreset','racing']];let firstPacket;
  for(const [field,value] of edits){const result=await client.mutate('game.setField',{field,value});assert.equal(result.saved,true);assert.equal(result.applied,false);assert.equal(result.pending,true);await awaitState(client,state=>state.snapshot?.game?.fields[field].value===value);if(!firstPacket)firstPacket=sockets[0].sent.find(packet=>packet.command==='game.setField'&&packet.args.field===field);}
- assert.equal(host.counts.performanceUpdates,2);assert.equal(host.counts.saves,2);assert.equal(host.memory.stats().notifications,4);assert.equal(host.memory.raw().entries['game.exe'].enabled,true);assert.equal(host.memory.raw().entries['game.exe'].controls.ac.tdp,24);assert.equal(host.memory.raw().entries['game.exe'].controls.dc.tdp,10);assert.equal(host.counts.joyxoff,0);assert.equal(host.counts.fanSaves,0);cases.push('continuous performance and input intents cross the real native pipeline with each original save applied once');
- let priorSaves=host.counts.saves;const receipt=deferred();const packet=firstPacket;sockets[0].addEventListener('message',event=>{const message=JSON.parse(event.data);if(message.type==='reply'&&message.id===packet.id)receipt.resolve(message);});sockets[0].send(JSON.stringify(packet));assert.equal((await bounded(receipt.promise,'cached game ACK')).ok,true);assert.equal(host.counts.saves,priorSaves);cases.push('original receipt cache prevents duplicate save after lost ACK across the complete host pipeline');
+ assert.equal(host.counts.performanceUpdates,2);assert.equal(performanceNotifications,2);assert.equal(host.counts.inputSaves,3);assert.equal(host.counts.saves,0);assert.equal(host.memory.stats().notifications,performanceNotifications);assert.deepEqual(host.memory.raw(),gameMemoryAfterPerformance);assert.equal(host.memory.raw().entries['game.exe'].enabled,true);assert.equal(host.memory.raw().entries['game.exe'].controls.ac.tdp,24);assert.equal(host.memory.raw().entries['game.exe'].controls.dc.tdp,10);assert.equal(host.counts.joyxoff,0);assert.equal(host.counts.fanSaves,0);cases.push('continuous performance and global input persist once through their separate owners');
+ let priorPerformanceUpdates=host.counts.performanceUpdates;const receipt=deferred();const packet=firstPacket;sockets[0].addEventListener('message',event=>{const message=JSON.parse(event.data);if(message.type==='reply'&&message.id===packet.id)receipt.resolve(message);});sockets[0].send(JSON.stringify(packet));assert.equal((await bounded(receipt.promise,'cached game ACK')).ok,true);assert.equal(host.counts.inputSaves,3);assert.equal(host.counts.performanceUpdates,priorPerformanceUpdates);cases.push('original receipt cache prevents duplicate save after lost ACK across the complete host pipeline');
  const changed=host.memory.raw();changed.entries['game.exe'].controls.ac.tdp=26;changed.entries['game.exe'].controls.dc.tdp=13;host.memory.documents.set(main,JSON.stringify(changed));
- await assert.rejects(client.mutate('performance.setControls',{patch:{tdp:23}}),/原方案已变化/);assert.equal(host.counts.saves,priorSaves);await awaitState(client,state=>state.snapshot?.performance?.controls.find(c=>c.key==='tdp')?.value===26);
+ await assert.rejects(client.mutate('performance.setControls',{patch:{tdp:23}}),/原方案已变化/);assert.equal(host.counts.performanceUpdates,priorPerformanceUpdates);await awaitState(client,state=>state.snapshot?.performance?.controls.find(c=>c.key==='tdp')?.value===26);
  assert.equal(host.memory.raw().entries['game.exe'].controls.ac.tdp,26);assert.equal(host.memory.lock.isQuickActionBusy(),false);cases.push('silent original-file performance change is rejected without saving and exact host refreshes before a fresh explicit intent');
  assert.ok(!Object.hasOwn(client.snapshot().snapshot,'gameAdmission'));assert.ok(sockets.every(socket=>socket.sent.every(packet=>!Object.hasOwn(packet,'gameAdmission'))));cases.push('private admission never crosses production native/plugin wire or requires a new public client field');
- const safe=await client.mutate('performance.setControls',{patch:{tdp:23}});assert.equal(safe.saved,true);await awaitState(client,state=>state.snapshot?.performance?.controls.find(c=>c.key==='tdp')?.value===23);assert.equal(host.memory.raw().entries['game.exe'].controls.dc.tdp,13);priorSaves=host.counts.saves;
- host.state.power={...host.state.power,generation:2,phase:'pending',hardwareWritesAllowed:false};host.powerChanged(true);await awaitState(client,state=>state.snapshot?.generation===2&&!state.snapshot.ready);await assert.rejects(client.mutate('performance.setControls',{patch:{tdp:25}}));assert.equal(host.counts.saves,priorSaves);cases.push('committed host pending-power snapshot disables mutations before original settings IO');
+ const safe=await client.mutate('performance.setControls',{patch:{tdp:23}});assert.equal(safe.saved,true);await awaitState(client,state=>state.snapshot?.performance?.controls.find(c=>c.key==='tdp')?.value===23);assert.equal(host.memory.raw().entries['game.exe'].controls.dc.tdp,13);assert.equal(host.counts.performanceUpdates,++priorPerformanceUpdates);
+ host.state.power={...host.state.power,generation:2,phase:'pending',hardwareWritesAllowed:false};host.powerChanged(true);await awaitState(client,state=>state.snapshot?.generation===2&&!state.snapshot.ready);await assert.rejects(client.mutate('performance.setControls',{patch:{tdp:25}}));assert.equal(host.counts.performanceUpdates,priorPerformanceUpdates);cases.push('committed host pending-power snapshot disables mutations before original settings IO');
  client.setVisible(false);await waitObserverGone();const counts=structuredClone(host.counts);host.state.power={...host.state.power,phase:'ready',hardwareWritesAllowed:true};host.powerChanged();host.scheduleChanged();await flush();assert.equal(host.counts.power,counts.power);assert.equal(host.counts.schedule,counts.schedule);cases.push('hidden QAM disconnects exact host observers; power/config events add zero reads while hidden');
- client.setVisible(true);const reopened=await awaitState(client,state=>state.connected&&state.snapshot?.ready&&state.snapshot.generation===2);assert.equal(reopened.snapshot.performance.controls.find(c=>c.key==='tdp').value,23);assert.equal(host.counts.saves,priorSaves);cases.push('reopen binds existing native transport and exact host with fresh generation and remembered EXE settings');
- host.stop();host.start();host.ready();const remounted=await awaitState(client,state=>state.snapshot?.revision>reopened.snapshot.revision);assert.equal(remounted.snapshot.game.fields.gyroOverride.value,'fps');assert.equal(sockets.length,2);cases.push('host renderer remount uses actual native mirrorAttach revision without opening another socket or losing EXE memory');
+ client.setVisible(true);const reopened=await awaitState(client,state=>state.connected&&state.snapshot?.ready&&state.snapshot.generation===2);assert.equal(reopened.snapshot.performance.controls.find(c=>c.key==='tdp').value,23);assert.equal(host.counts.performanceUpdates,priorPerformanceUpdates);cases.push('reopen binds existing native transport and exact host with fresh generation and remembered EXE settings');
+ host.stop();host.start();host.ready();const remounted=await awaitState(client,state=>state.snapshot?.revision>reopened.snapshot.revision);assert.equal(remounted.snapshot.game.fields.gyroPreset.value,'racing');assert.equal(remounted.snapshot.performance.controls.find(c=>c.key==='tdp').value,23);assert.equal(sockets.length,2);cases.push('host renderer remount preserves input and EXE values without opening another socket');
  host.state.game={...host.state.game,pid:202,processCreated:'987654321',name:'Offline.exe',title:'Offline',path:'D:/GOG/Offline.exe'};host.gameChanged();const nonSteam=await awaitState(client,state=>state.snapshot?.game?.label==='Offline');assert.match(nonSteam.snapshot.game.identity,/offline\.exe/);assert.equal(nonSteam.snapshot.performance.scope,'global');assert.equal(Object.hasOwn(host.memory.raw().entries,'offline.exe'),false);
- const beforeInputSaves=host.counts.inputSaves;await client.mutate('game.setField',{field:'padPersona',value:'elite'});await awaitState(client,state=>state.snapshot?.game?.fields.padPersona.value==='elite');assert.equal(Object.hasOwn(host.memory.raw().entries,'offline.exe'),false);assert.equal(host.counts.inputSaves,beforeInputSaves+1);assert.equal(host.memory.raw().entries['game.exe'].controls.ac.tdp,23);assert.equal(client.snapshot().snapshot.performance.scope,'global');cases.push('new non-Steam EXE keeps global scope while explicit input intent follows the original global owner without inventing a dedicated profile');
+ const beforeInputSaves=host.counts.inputSaves;await client.mutate('game.setField',{field:'padPersona',value:'steamdeck'});await awaitState(client,state=>state.snapshot?.game?.fields.padPersona.value==='steamdeck');assert.equal(Object.hasOwn(host.memory.raw().entries,'offline.exe'),false);assert.equal(host.counts.inputSaves,beforeInputSaves+1);assert.equal(host.memory.raw().entries['game.exe'].controls.ac.tdp,23);assert.equal(client.snapshot().snapshot.performance.scope,'global');cases.push('new non-Steam EXE keeps global scope while explicit input intent follows the original global owner without inventing a dedicated profile');
  host.state.game=null;host.gameChanged();await awaitState(client,state=>state.connected&&state.snapshot?.game===null);assert.equal(client.snapshot().snapshot.actions.game,false);assert.equal(client.snapshot().snapshot.actions.fan,true);cases.push('no confirmed game closes game actions without shutting down the global fan mirror');
 
  }
@@ -168,7 +189,76 @@ try{
    restartRows.push({cycle,savedOnce:true,appliedOnce:true,unconfirmedRejected:true,currentStateReadBack:true,oldReplyCannotReplaceNewRun:true,actualNativeLateReplyRejected:true,oldNativeAttachIgnored:cycle%3===0});
   }
   cases.push('ten actual Broker renewals recover committed state without replaying lost-ACK intents or accepting retired replies');
+  for(const [dropConnectedEdge,delayClosedEdge] of [[false,false],[true,false],[true,true]]){
+  const before=client.snapshot(),oldPeer=latestConnectedPeer,oldSocket=sockets.at(-1),socketCount=sockets.length,oldSnapshotRequest=latestSnapshotRequest;
+  const beforeSaves=host.counts.monitorSaves,beforeApplies=host.counts.monitorApplies;
+  assert(before.connected&&before.snapshot.ready&&before.snapshot.actions.monitor);
+  assert.equal(oldPeer.runId,bootstrap.runId);
+  const enabled=!before.snapshot.monitor.enabled;
+  holdWait=deferred();holdReply=true;heldReply=null;capturedMonitorRequest=null;
+  const pending=client.mutate('monitor.setEnabled',{enabled}).then(()=>true,()=>false);
+  await bounded(holdWait.promise,'same-run committed reply withheld');
+  assert.equal(heldReply.message.ok,true);assert.equal(heldReply.connection,oldPeer.connection);
+  assert.equal(capturedMonitorRequest?.request.id,heldReply.message.id);
+  assert.equal(host.counts.monitorSaves,beforeSaves+1);assert.equal(host.counts.monitorApplies,beforeApplies+1);
+  skipNextConnectedPeer=dropConnectedEdge;skipNextClosedPeer=delayClosedEdge;skippedPeer=null;
+  sameRunClose=deferred();oldSocket.close(1001);
+  const closed=await bounded(sameRunClose.promise,'same-run WebSocket 1001');sameRunClose=null;
+  assert.equal(closed.runId,oldPeer.runId);assert.equal(closed.connection,oldPeer.connection);
+  assert.equal(closed.peerClose.websocketCloseCodeKnown,true);assert.equal(closed.peerClose.websocketCloseCode,1001);
+  assert(closed.connectionRevision>oldPeer.connectionRevision);
+  assert.equal(await bounded(pending,'same-run unconfirmed intent rejected'),false);
+  const fresh=await awaitState(client,state=>state.connected&&state.snapshot?.ready&&state.snapshot.monitor.enabled===enabled);
+  const newPeer=latestConnectedPeer;
+  assert.equal(fresh.snapshot.runId,oldPeer.runId);assert.equal(newPeer.runId,oldPeer.runId);
+  assert.notEqual(newPeer.connection,oldPeer.connection);assert(newPeer.connectionRevision>closed.connectionRevision);
+  assert.equal(sockets.length,socketCount+1);assert.equal(oldSocket.closed,true);
+  assert.equal(skippedPeer,dropConnectedEdge?newPeer:null);
+  if(dropConnectedEdge){
+   // Replay captured envelopes at the Host boundary, downstream of native ingress.
+   assert.equal(oldSnapshotRequest?.connection,oldPeer.connection);
+   assert.equal(latestSnapshotRequest?.connection,newPeer.connection);
+   assert.equal(latestSnapshotRequest.connectionRevision,newPeer.connectionRevision);
+   const diagnosticCount=host.diagnostics.length,replyCount=host.replies.length,inputReads=host.counts.inputReads;
+   host.emit('deckySidebar.mirrorRequest',capturedMonitorRequest);await flush();
+   assert.equal(host.diagnostics.length,diagnosticCount);
+   host.emit('deckySidebar.mirrorRequest',oldSnapshotRequest);await flush();
+   assert.equal(host.replies.length,replyCount);
+   assert.equal(host.counts.inputReads,inputReads);
+   assert(host.diagnostics.slice(diagnosticCount).some(row=>row.event==='mirror-snapshot-host-peer-rejected'&&row.connectionRevision===oldSnapshotRequest.connectionRevision));
+  }
+  deliveryWait=deferred();child.stdin.write(JSON.stringify({...heldReply,fixtureReplyProbe:'same-run-peer'})+'\n');
+  const delivery=await bounded(deliveryWait.promise,'same-run retired reply rejected');deliveryWait=null;
+  assert.deepEqual([delivery.probe,delivery.accepted],['same-run-peer',false]);
+  assert(sockets.at(-1).sent.every(packet=>packet.command==='snapshot'));
+  assert.equal(host.counts.monitorSaves,beforeSaves+1);assert.equal(host.counts.monitorApplies,beforeApplies+1);
+  assert.equal(client.snapshot().snapshot.monitor.enabled,enabled);
+  if(delayClosedEdge){
+   const observers=host.observerStats(),socket=sockets.at(-1),sent=socket.sent.length;
+   assert(observers.watchers>0);
+   host.emit('deckySidebar.mirrorPeer',closed);await flush();
+   assert.deepEqual(host.observerStats(),observers,'A delayed old close must not remove the current subscription');
+   // A source push must still work before any request could repair the subscription.
+   host.state.monitor={...host.state.monitor,enabled:!enabled};host.monitorChanged();
+   await awaitState(client,state=>state.snapshot?.runId===newPeer.runId&&state.snapshot.revision>fresh.snapshot.revision&&state.snapshot.monitor.enabled===!enabled);
+   assert.equal(socket.sent.length,sent);assert.equal(sockets.length,socketCount+1);
+   assert.equal(host.counts.monitorSaves,beforeSaves+1);assert.equal(host.counts.monitorApplies,beforeApplies+1);
+   cases.push('a delayed same-run close cannot detach the new subscription or block an unsolicited source push');
+  }else cases.push(dropConnectedEdge?'current snapshot repairs a missed same-run peer notification and the Host refuses a delayed retired request':'same-run WebSocket 1001 recovers the committed state on a new peer without replaying the write or accepting its old reply');
+  }
  }
- client.setVisible(false);await waitObserverGone();client.dispose();host.stop();child.stdin.end('stop\n');const native=await bounded(summary.promise,'native stop summary'),exit=await bounded(terminal,'native broker exit');assert.equal(exit.code,0);assert.equal(native.activeAfterStop,false);assert.equal(native.endpointReleased,true);assert.deepEqual(host.observerStats(),{ipc:0,game:0,schedule:0,fan:0,watchers:0});cases.push('all original host observers, client sockets and native broker handles released on shutdown');
- assert.equal(host.memory.stats().pendingDeadlineTimers,0);assert.equal(wallpaperTimers.size,0);const report={restartStorm:restartRows,...(wallpaperOnly?{selection:'wallpaper-timeout-only',wallpaperResult}:{}),project:'YMCC Decky 侧边栏',stage:process.argv.includes('--stage14')?'Implementation14':process.argv.includes('--stage13')?'Implementation13':process.argv.includes('--stage12')?'Implementation12':process.argv.includes('--stage11')?'Implementation11':'Implementation10',dateHongKong:fxExecutable?'2026-10-24':'2026-10-09',cases:cases.length,results:cases,platform:process.platform,status:'passed',actualNativeBroker:true,productionClient:true,exactProductionHost:true,productionRelayAndAdapters:true,originalStoreAndLock:true,hostCounts:host.counts,memoryStoreStats:host.memory.stats(),nativeSummary:native,requested,actualWebView:false,actualSteam:false,physicalHardwareWrites:fxExecutable?null:0,realBusinessConfigWrites:fxExecutable?'FxSound settings and Windows audio defaults':0,actualJoyxoffOperations:0,realFxSoundController:!!fxExecutable,liveAudio,fxObservationTimersAfterStop:host.fxTimerCount()};assert.equal(host.fxTimerCount(),0);fs.writeFileSync(path.resolve(task,wallpaperOnly?'validation/MIRROR-HOST-WALLPAPER-TIMEOUT.json':fxExecutable?'validation/FXSOUND-NATIVE-PIPELINE.json':process.argv.includes('--stage14')?'validation/MIRROR-HOST-NATIVE-PIPELINE-IMPLEMENTATION14.json':process.argv.includes('--stage13')?'validation/MIRROR-HOST-NATIVE-PIPELINE-IMPLEMENTATION13.json':process.argv.includes('--stage12')?'validation/MIRROR-HOST-NATIVE-PIPELINE-IMPLEMENTATION12.json':process.argv.includes('--stage11')?'validation/MIRROR-HOST-NATIVE-PIPELINE-IMPLEMENTATION11.json':'validation/MIRROR-HOST-NATIVE-PIPELINE-IMPLEMENTATION10.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));
-}catch(error){releaseCapturedAttach?.();if(fxExecutable)await fxCall('off').catch(()=>{});client?.dispose();host?.stop();for(const socket of sockets)socket.close();if(!child.stdin.destroyed)child.stdin.end('stop\n');await bounded(terminal,'failure broker cleanup').catch(()=>child.kill());throw new Error(`${error.stack}; stderr=${stderr}; counts=${JSON.stringify(host?.counts)}`);}
+ client.setVisible(false);await waitObserverGone();client.dispose();host.stop();stopRequested=true;child.stdin.end('stop\n');const native=await bounded(summary.promise,'native stop summary'),exit=await bounded(terminal,'native broker exit');assert.equal(exit.code,0);assert.equal(native.activeAfterStop,false);assert.equal(native.endpointReleased,true);assert.deepEqual(host.observerStats(),{ipc:0,game:0,schedule:0,fan:0,watchers:0});cases.push('all original host observers, client sockets and native broker handles released on shutdown');
+ assert.equal(host.memory.stats().pendingDeadlineTimers,0);assert.equal(wallpaperTimers.size,0);const report={restartStorm:restartRows,...(wallpaperOnly?{selection:'wallpaper-timeout-only',wallpaperResult}:{}),project:'YMCC Decky 侧边栏',stage:process.argv.includes('--stage14')?'Implementation14':process.argv.includes('--stage13')?'Implementation13':process.argv.includes('--stage12')?'Implementation12':process.argv.includes('--stage11')?'Implementation11':'Implementation10',dateHongKong:fxExecutable?'2026-10-24':'2026-10-09',cases:cases.length,results:cases,platform:process.platform,status:'passed',actualNativeBroker:true,productionClient:true,exactProductionHost:true,productionRelayAndAdapters:true,originalStoreAndLock:true,hostCounts:host.counts,memoryStoreStats:host.memory.stats(),nativeSummary:native,requested,actualWebView:false,actualSteam:false,physicalHardwareWrites:fxExecutable?null:0,realBusinessConfigWrites:fxExecutable?'FxSound settings and Windows audio defaults':0,actualJoyxoffOperations:0,realFxSoundController:!!fxExecutable,liveAudio,fxObservationTimersAfterStop:host.fxTimerCount()};assert.equal(host.fxTimerCount(),0);
+ if(!stdoutOnly){
+  const name=wallpaperOnly?'MIRROR-HOST-WALLPAPER-TIMEOUT.json':fxExecutable?'FXSOUND-NATIVE-PIPELINE.json':`MIRROR-HOST-NATIVE-PIPELINE-${report.stage.toUpperCase()}.json`;
+  fs.writeFileSync(path.join(task,'validation',name),JSON.stringify(report,null,2));
+ }
+ console.log(JSON.stringify(report));
+}catch(error){
+ releaseCapturedAttach?.();if(fxExecutable)await fxCall('off').catch(()=>{});client?.dispose();host?.stop();for(const socket of sockets)socket.close();
+ stopRequested=true;
+ if(!child.stdin.destroyed&&!child.stdin.writableEnded)child.stdin.end('stop\n');
+ try{await deadline(terminal,'failure broker cleanup');}
+ catch{child.kill();await deadline(terminal,'forced broker cleanup').catch(failure=>{throw new AggregateError([error,failure],'Broker did not confirm closure');});}
+ throw new Error(`${error.stack}; stderr=${stderr}; counts=${JSON.stringify(host?.counts)}`);
+}

@@ -1,5 +1,6 @@
-param([string]$ToolRoot='G:\YeManCC-Work\Temp\SleepSdk6',[switch]$WindowOnly,[switch]$Composition,[switch]$MonitorOnly)
+param([string]$ToolRoot='G:\YeManCC-Work\Temp\SleepSdk6',[switch]$WindowOnly,[switch]$Composition,[switch]$MonitorOnly,[switch]$IpcOnly)
 $ErrorActionPreference='Stop'
+if($IpcOnly -and ($WindowOnly -or $Composition -or $MonitorOnly)){throw '-IpcOnly is a mocked-window IPC fixture run'}
 if($MonitorOnly -and (!$Composition -or $WindowOnly)){throw '-MonitorOnly requires -Composition without -WindowOnly'}
 $workspace='G:\YeManCC-Work'
 $repo=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
@@ -49,6 +50,7 @@ function Get-Unique([string]$Pattern){
     $projectionAnchors[$Pattern]=$found[0].Value
     $found[0]
 }
+$post=(Get-Unique '(?ms)^static bool ipc_post_json\(int childId,.*?^}').Value
 $power=(Get-Unique '(?ms)^static bool gamepadStatusPowerCurrent\([^\r\n]+\{\r?\n.*?^}').Value
 $seed=(Get-Unique '(?ms)^static ymcc::monitorgamepad::Frame seedGamepadStatusFrame\([^\r\n]+\{\r?\n.*?^}').Value
 $dragPower=(Get-Unique '(?ms)^static ymcc::monitorgamepad::DragPowerPermit observeGamepadStatusDragPower\([^\r\n]+\{\r?\n.*?^}').Value
@@ -132,7 +134,7 @@ try{
         [IO.File]::WriteAllLines((Join-Path $work 'atlas.rc'),[string[]](@('#include "resource.h"')+$resourceLines))
         & $rcExe /nologo /i "$repo\native" /fo atlas.res atlas.rc
         if($LASTEXITCODE -ne 0){throw "Resource compile failed: $LASTEXITCODE"}
-        $ipcVariants=if(!$WindowOnly -and !$MonitorOnly){'current','owner-gate-removed','atlas-omitted','radial-promoted-guard-removed','radial-raw-guard-removed','drag-revision-check-removed'}
+        $ipcVariants=if(!$WindowOnly -and !$MonitorOnly){'current','owner-gate-removed','atlas-omitted','radial-promoted-guard-removed','radial-raw-guard-removed','drag-revision-check-removed','drag-wire-guard-removed'}
         if($WindowOnly -or $MonitorOnly){'Mapping settings IPC variants NOT_RUN (targeted run)'}
         foreach($variant in $ipcVariants){
             [string[]]$resources=if($variant -eq 'atlas-omitted'){@()}else{@('atlas.res')}
@@ -143,7 +145,12 @@ try{
                 if(([regex]::Matches($statusHandler,[regex]::Escape($guardText))).Count -ne 1){throw 'Cannot bind drag publication control'}
                 $statusHandler=$statusHandler.Replace($guardText,'dragPermit.cancelled()')
             }
-            $projection=$powerError+"`n"+$powerPermit+"`n"+$power+"`n"+$seed+"`n"+$dragPower+"`n"+$body.Replace('/OWNER_GATE/',$selected).Replace('/STATUS_HANDLER/',$statusHandler)
+            if($variant -eq 'drag-wire-guard-removed'){
+                $guardText='}}, {}, nullptr, current);}'
+                if(([regex]::Matches($statusHandler,[regex]::Escape($guardText))).Count -ne 1){throw 'Cannot bind drag wire guard control'}
+                $statusHandler=$statusHandler.Replace($guardText,'}}, {}, nullptr);}')
+            }
+            $projection=$post+"`n"+$powerError+"`n"+$powerPermit+"`n"+$power+"`n"+$seed+"`n"+$dragPower+"`n"+$body.Replace('/OWNER_GATE/',$selected).Replace('/STATUS_HANDLER/',$statusHandler)
             $raw=if($variant -eq 'radial-raw-guard-removed'){'false'}else{$rawDragCheck}
             $promoted=if($variant -eq 'radial-promoted-guard-removed'){'false'}else{$promotedDragCheck}
             $projection+="`nstatic bool rawRadialBlocked([[maybe_unused]] const Overlay& overlay){return $($raw.Replace('g_gamepadStatusOverlay.','overlay.'));}`n"
@@ -167,6 +174,8 @@ try{
                 if($rc -ne 1 -or "$result" -notmatch 'drag input root did not block promoted radial hold'){throw 'Promoted radial guard removal was not rejected as required'}
             }elseif($variant -eq 'drag-revision-check-removed'){
                 if($rc -ne 1 -or "$result" -notmatch 'same-scope republish authorized an old gesture'){throw 'Drag publication removal was not rejected as required'}
+            }elseif($variant -eq 'drag-wire-guard-removed'){
+                if($rc -ne 1 -or "$result" -notmatch 'conversion-time sleep revocation posted placement'){throw 'Drag wire guard removal was not rejected as required'}
             }elseif($rc -ne 1 -or "$result" -notmatch 'active drag contact did not block raw radial hold'){throw 'Raw radial guard removal was not rejected as required'}
             $reclaimedBytes+=Remove-VariantOutputs $variant
             $reclaimedFiles+=2
@@ -180,6 +189,7 @@ try{
         $windowVariants=@('window','window-raise-removed','window-ready-seed-removed','window-drag-publication-removed')
         if($Composition){$windowVariants+=@('window-composition-failure','window-desktop-retry-removed','window-desktop-retry-cap-removed')}
         if($MonitorOnly){$windowVariants=@();'Mapping-only window variants NOT_RUN (-MonitorOnly)'}
+        if($IpcOnly){$windowVariants=@();'Real HWND variants NOT_RUN (-IpcOnly)'}
         foreach($variant in $windowVariants){
             if($variant -ne 'window'){
                 $needle,$replace=if($variant -eq 'window-raise-removed'){
@@ -195,7 +205,7 @@ try{
                 $mutant=$overlaySource.Replace($needle,$replace)
                 if($variant -in @('window-desktop-retry-removed','window-desktop-retry-cap-removed')){
                     $retryNeedle,$retryReplace=if($variant -eq 'window-desktop-retry-removed'){
-                        'if(!monitorVisible||!needsDesktopRecovery())return;','if(!monitorVisible||!needsDesktopRecovery()||useDesktopStack_)return;'
+                        'if(!monitor||!needsDesktopRecovery()||!monitorInFront(monitor,GetForegroundWindow()))return;','if(useDesktopStack_||!monitor||!needsDesktopRecovery()||!monitorInFront(monitor,GetForegroundWindow()))return;'
                     }else{
                         'desktopRetryUsed_=true;paintFailed_=false;geometry_=true;','desktopRetryUsed_=false;paintFailed_=false;geometry_=true;'
                     }
@@ -229,21 +239,38 @@ try{
         if($Composition){
             $needle='return composition_.submit(frame_.pixels,static_cast<UINT>(frame_.width),static_cast<UINT>(frame_.height));'
             if(([regex]::Matches($overlaySource,[regex]::Escape($needle))).Count -ne 1){throw 'Missing placement fixture fault anchor'}
-            [IO.File]::WriteAllText($mutantPath,$overlaySource.Replace($needle,'return false;'),[Text.UTF8Encoding]::new($false))
+            $placementOverlay=$overlaySource.Replace($needle,'return false;')
+            $front='return IsWindowVisible(monitor)&&!hudstack::foregroundOccludes(monitor,focused);'
+            $dispatch='if(!retryMonitor||!needsDesktopRecovery()||!monitorInFront(retryMonitor,GetForegroundWindow()))return;'
+            $stackDispatch='const bool monitorPlaced=monitor&&monitorInFront(monitor,focused);'
+            foreach($anchor in $front,$dispatch,$stackDispatch){
+                if(([regex]::Matches($placementOverlay,[regex]::Escape($anchor))).Count -ne 1){throw "Missing monitor foreground control: $anchor"}
+            }
             $monitorPath=Join-Path $repo 'native\monitor_desktop_hud.h'
             $monitorSource=[IO.File]::ReadAllText($monitorPath)
             $stale='if(layoutSeq<s->seq)'
             $exact='if(layoutSeq!=s->seq||!s->seq)'
-            $placed='if(config.visibleFramePlaced&&IsWindowVisible(s->hwnd))config.visibleFramePlaced();'
+            $placed='if(config.visibleFramePlaced&&IsWindowVisible(s->hwnd))config.visibleFramePlaced(s->hwnd);'
             foreach($anchor in @($stale,$exact,$placed)){
                 if(([regex]::Matches($monitorSource,[regex]::Escape($anchor))).Count -ne 1){throw "Missing unique monitor placement control: $anchor"}
             }
             $monitorMutant=Join-Path $work 'monitor_desktop_hud.h'
-            foreach($variant in @('monitor-placement','monitor-placement-stale-accepted','monitor-placement-callback-removed')){
+            $monitorVariants=@('monitor-placement','monitor-placement-stale-accepted','monitor-placement-callback-removed',
+                'monitor-placement-occlusion-ignored','monitor-retry-dispatch-ignored','monitor-stack-dispatch-ignored')
+            foreach($variant in $monitorVariants){
+                $variantOverlay=switch($variant){
+                    'monitor-placement-occlusion-ignored'{$placementOverlay.Replace($front,'(void)focused;return IsWindowVisible(monitor);')}
+                    'monitor-retry-dispatch-ignored'{$placementOverlay.Replace($dispatch,'if(!retryMonitor||!needsDesktopRecovery())return;')}
+                    'monitor-stack-dispatch-ignored'{$placementOverlay.Replace($stackDispatch,'const bool monitorPlaced=monitor!=nullptr;')}
+                    default{$placementOverlay}
+                }
+                [IO.File]::WriteAllText($mutantPath,$variantOverlay,[Text.UTF8Encoding]::new($false))
                 if($variant -eq 'monitor-placement-stale-accepted'){
                     [IO.File]::WriteAllText($monitorMutant,$monitorSource.Replace($stale,'if(!layoutSeq&&s->seq)').Replace($exact,'if(layoutSeq>s->seq||!s->seq)'),[Text.UTF8Encoding]::new($false))
                 }elseif($variant -eq 'monitor-placement-callback-removed'){
                     [IO.File]::WriteAllText($monitorMutant,$monitorSource.Replace($placed,''),[Text.UTF8Encoding]::new($false))
+                }elseif($variant -ne 'monitor-placement'){
+                    [IO.File]::WriteAllText($monitorMutant,$monitorSource,[Text.UTF8Encoding]::new($false))
                 }
                 & $cl /nologo /std:c++20 /EHsc /utf-8 /W4 /MT /DUNICODE /D_UNICODE /DYMCC_GAMEPAD_STATUS_POWER_PROJECTION "/I$work" "/I$repo\native" "/I$repo\deps\json" "/I$repo\deps\webview2\build\native\include" $monitorFixture "/Fo$variant.obj" "/Fe$variant.exe" gdiplus.lib gdi32.lib user32.lib shlwapi.lib ole32.lib atlas.res
                 if($LASTEXITCODE -ne 0){throw "$variant compile failed: $LASTEXITCODE"}
@@ -254,6 +281,9 @@ try{
                 $reason=switch($variant){
                     'monitor-placement-stale-accepted'{'stale layout must not trigger mapping recovery'}
                     'monitor-placement-callback-removed'{'late monitor layout must restore mapping without another data IPC or input'}
+                    'monitor-placement-occlusion-ignored'{'covered monitor must not consume the mapping recovery'}
+                    'monitor-retry-dispatch-ignored'{'monitor withdrawn before dispatch must not spend the mapping retry'}
+                    'monitor-stack-dispatch-ignored'{'withdrawn monitor-only stack repair must not raise or retire the mapping'}
                 }
                 if($variant -eq 'monitor-placement'){
                     if($rc -ne 0){throw 'Monitor placement did not release the mapping recovery'}
@@ -279,12 +309,15 @@ try{
     Assert-WorkspaceDirectory $work
     $files=@(Get-ChildItem -LiteralPath $work -Force)
     $owned='gamepad_status_ipc_projection.h','gamepad_status_power_projection.h','current.obj','current.exe','owner-gate-removed.obj','owner-gate-removed.exe','atlas.rc','atlas.res','atlas-omitted.obj','atlas-omitted.exe','window.obj','window.exe','radial-promoted-guard-removed.obj','radial-promoted-guard-removed.exe','radial-raw-guard-removed.obj','radial-raw-guard-removed.exe'
+    $owned+=@('drag-wire-guard-removed.obj','drag-wire-guard-removed.exe')
     $owned+=@('drag-revision-check-removed.obj','drag-revision-check-removed.exe','monitor_gamepad_overlay.h','window-raise-removed.obj','window-raise-removed.exe','window-ready-seed-removed.obj','window-ready-seed-removed.exe')
     $owned+=@('window-composition-failure.obj','window-composition-failure.exe')
     $owned+=@('window-drag-publication-removed.obj','window-drag-publication-removed.exe')
     $owned+=@('window-desktop-retry-removed.obj','window-desktop-retry-removed.exe','window-desktop-retry-cap-removed.obj','window-desktop-retry-cap-removed.exe')
     $owned+=@('monitor-placement.obj','monitor-placement.exe')
     $owned+=@('monitor_desktop_hud.h','monitor-placement-stale-accepted.obj','monitor-placement-stale-accepted.exe','monitor-placement-callback-removed.obj','monitor-placement-callback-removed.exe')
+    $owned+=@('monitor-placement-occlusion-ignored.obj','monitor-placement-occlusion-ignored.exe')
+    $owned+=@('monitor-retry-dispatch-ignored.obj','monitor-retry-dispatch-ignored.exe','monitor-stack-dispatch-ignored.obj','monitor-stack-dispatch-ignored.exe')
     if($files|Where-Object {$_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $_.Name -notin $owned}){throw 'Unexpected temp files; refusing cleanup'}
     $bytes=($files|Measure-Object Length -Sum).Sum
     foreach($file in $files){

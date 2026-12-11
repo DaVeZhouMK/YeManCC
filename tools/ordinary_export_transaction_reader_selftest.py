@@ -1103,6 +1103,25 @@ class OrdinaryExportTransactionTests(unittest.TestCase):
     cross,_=self.cross_view([(self.availability(),[]),(None,[row])]);result=cross['receipts'][0]
     self.assertEqual(result['archiveChecks']['attempts'][0]['outputCheck'],local)
 
+ def test_zip_end_failures_preserve_stage_and_never_report_success(self):
+  from log_lane_audit_selftest import ArchiveAttemptTimingTests
+  opened=self.output_state('stream-opened-nonempty',10240)
+  unentered=self.output_state('not-entered')
+  for state in ('zip-end-mismatch','zip-end-read-failed'):
+   failed=self.output_state(state,10240)
+   for temp,final in ((failed,unentered),(opened,failed)):
+    with self.subTest(state=state,temporary=temp['state']):
+     timing=ArchiveAttemptTimingTests.receipt();self.output_check(timing,temp,final)
+     row=dict(self.terminal(),archiveAttemptTiming=timing)
+     local=self.view([row])['terminal']['archiveTiming']['attempts'][0]['outputCheck']
+     self.assertEqual(local['state'],'reported-original-output-checks')
+     self.assertEqual(local['checks'],dict(temporary=temp,final=final))
+     cross,_=self.cross_view([(self.availability(),[]),(None,[row])])
+     self.assertEqual(cross['receipts'][0]['archiveChecks']['attempts'][0]['outputCheck'],local)
+   evidence=dict(schema=1,attempt=1,state=state,sizeBytes=10240)
+   self.assertEqual(a.prior_final_output_after_move(evidence,1,False)['reported'],evidence)
+   self.assertEqual(a.prior_final_output_after_move(evidence,1,True)['state'],'invalid-fields')
+
  def test_output_check_conflict_does_not_hide_valid_timing(self):
   from log_lane_audit_selftest import ArchiveAttemptTimingTests
   timing=ArchiveAttemptTimingTests.receipt()

@@ -7,7 +7,7 @@
 import { ref, computed } from 'vue';
 import { dialog, fs, music as musicApi, type MusicState } from './api';
 import { isNativeRuntime } from './ipc';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
+import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
 
 const AUDIO_EXT = new Set(['mp3', 'm4a', 'aac', 'wav', 'ogg', 'flac']);
 const MUSIC_HOST = 'https://music-assets.invalid/';
@@ -42,7 +42,9 @@ let lastInitializationScope: string | undefined;
 let initializationRecheckUsed = false;
 let choosingFolder: AbortController | undefined;
 let folderRevision = 0;
-let playbackRevision = 0;
+type Playback = { scope: string; url: string; element: HTMLAudioElement };
+let playback: Playback | null = null;
+let playbackSubscription: { stop?: () => void } | null = null;
 type MusicAccepted = () => void;
 
 function extOf(name: string): string {
@@ -67,12 +69,54 @@ function playbackAudio(): HTMLAudioElement {
   element.preload = 'metadata';
   element.volume = volume.value;
   element.muted = muted.value;
-  element.addEventListener('play', () => { playing.value = !element.paused; });
-  element.addEventListener('pause', () => { playing.value = !element.paused; });
-  element.addEventListener('ended', () => playNext());
-  element.addEventListener('error', skipBroken);
+  const reflect = () => { playing.value = !!observedPlayback(element) && !element.paused; };
+  element.addEventListener('play', reflect);
+  element.addEventListener('pause', reflect);
+  element.addEventListener('ended', () => {
+    const owner = observedPlayback(element);
+    if (!owner || !element.ended) return;
+    brokenStreak = 0;
+    stepTrack(1, undefined, owner.scope);
+  });
+  element.addEventListener('error', () => {
+    const owner = observedPlayback(element);
+    if (owner && element.error) skipBroken(owner.scope);
+  });
   audio = element;
   return element;
+}
+
+// Audio is presentation, not a hardware write. Keep the observer only while
+// an actual play attempt owns the element (including an in-flight play()).
+function musicPlaybackScope(power = getSharedPowerLifecycle()): string | undefined {
+  if (!power && !isNativeRuntime) return 'browser';
+  if (!power || !isUiPowerReady(power)) return undefined;
+  return `${power.generation}:${power.suspendSerial ?? 0}:${power.observedNotificationSequence ?? 0}:${power.admissionRevision ?? 0}`;
+}
+function releasePlayback(): void {
+  const subscription = playbackSubscription;
+  playback = null;
+  playbackSubscription = null;
+  subscription?.stop?.();
+}
+function watchPlaybackPower(): void {
+  if (playbackSubscription || !isNativeRuntime) return;
+  const subscription: NonNullable<typeof playbackSubscription> = {};
+  playbackSubscription = subscription;
+  const stop = onSharedPowerLifecycle(() => {
+    if (playbackSubscription === subscription && playback && musicPlaybackScope() !== playback.scope) pause();
+  }, { observeSuspendSerial: true, observeNotificationSequence: true });
+  if (playbackSubscription === subscription) subscription.stop = stop;
+  else stop();
+}
+function observedPlayback(element: HTMLAudioElement): Playback | null {
+  const owner = playback;
+  if (owner?.element === element && musicPlaybackScope() === owner.scope) {
+    return owner.url === currentUrl() && owner.url === element.src ? owner : null;
+  }
+  if (owner?.element === element) pause();
+  else if (!owner && !element.paused) element.pause();
+  return null;
 }
 
 const musicPowerKey = (power = getSharedPowerLifecycle()) =>
@@ -214,7 +258,7 @@ export async function chooseFolder(onAccepted?: MusicAccepted): Promise<void> {
       return;
     }
     ++folderRevision;
-    ++playbackRevision;
+    pause();
     // Confirm the persisted choice before the initiating button is replaced or the page reloads.
     if (st.folder !== previousFolder) onAccepted?.();
     folder.value = st.folder;
@@ -267,20 +311,31 @@ export async function scanFolder(signal?: AbortSignal): Promise<boolean> {
 }
 
 export function playCurrent(onAccepted?: MusicAccepted): void {
+  const scope = musicPlaybackScope();
+  if (scope) startPlayback(scope, onAccepted);
+}
+function startPlayback(scope: string, onAccepted?: MusicAccepted): void {
+  if (musicPlaybackScope() !== scope) return;
   const url = currentUrl();
   if (!url) {
     error.value = '没有可播放的曲目';
     return;
   }
   const element = playbackAudio();
+  const owner: Playback = { scope, url, element };
+  playback = owner;
+  try { watchPlaybackPower(); }
+  catch { if (playback === owner) pause(); return; }
+  if (playback !== owner) return;
+  if (musicPlaybackScope() !== scope) { pause(); return; }
   if (element.src !== url) element.src = url;
-  const revision = ++playbackRevision;
+  if (observedPlayback(element) !== owner) return;
   void element.play().then(() => {
-    if (revision !== playbackRevision || currentUrl() !== url || element.paused || element.ended || element.error) return;
+    if (observedPlayback(element) !== owner || element.paused || element.ended || element.error) return;
     brokenStreak = 0;
     onAccepted?.();
   }, () => {
-    if (revision === playbackRevision) playing.value = false;
+    if (observedPlayback(element) === owner) playing.value = false;
   });
 }
 
@@ -290,28 +345,31 @@ export function togglePlay(onAccepted?: MusicAccepted): void {
     return;
   }
   if (playing.value) {
+    const owned = audio && observedPlayback(audio);
     const wasPlaying = audio?.paused === false;
     pause();
-    if (wasPlaying && audio?.paused) onAccepted?.();
+    if (owned && wasPlaying && audio?.paused) onAccepted?.();
     return;
   }
+  const scope = musicPlaybackScope();
+  if (!scope) return;
   // 尚未加载音源（初次开始、停止或重新扫描后）按播放模式选曲；暂停继续不换歌。
   if (mode.value === 'random' && tracks.value.length > 0 && !audio?.getAttribute('src')) {
     index.value = Math.floor(Math.random() * tracks.value.length);
   } else if (index.value < 0 && tracks.value.length > 0) {
     index.value = 0;
   }
-  playCurrent(onAccepted);
+  startPlayback(scope, onAccepted);
 }
 
 export function pause(): void {
-  ++playbackRevision;
+  releasePlayback();
   audio?.pause();
   playing.value = audio?.paused === false;
 }
 
 export function stop(): void {
-  ++playbackRevision;
+  releasePlayback();
   if (audio) {
     audio.pause();
     audio.removeAttribute('src');
@@ -321,21 +379,26 @@ export function stop(): void {
 }
 
 export function playNext(onAccepted?: MusicAccepted): void {
+  const scope = musicPlaybackScope();
+  if (!scope) return;
   brokenStreak = 0;
-  stepTrack(1, onAccepted);
+  stepTrack(1, onAccepted, scope);
 }
 
 export function playPrev(onAccepted?: MusicAccepted): void {
+  const scope = musicPlaybackScope();
+  if (!scope) return;
   brokenStreak = 0;
-  stepTrack(-1, onAccepted);
+  stepTrack(-1, onAccepted, scope);
 }
 
-function stepTrack(direction: 1 | -1, onAccepted?: MusicAccepted) {
+function stepTrack(direction: 1 | -1, onAccepted: MusicAccepted | undefined, scope: string) {
+  if (musicPlaybackScope() !== scope) return;
   const count = tracks.value.length, previous = index.value;
   if (!count) return;
   if (mode.value === 'random') {
     if (count === 1) {
-      playCurrent();
+      startPlayback(scope);
       return;
     }
     const hasCurrent = previous >= 0 && previous < count;
@@ -344,7 +407,7 @@ function stepTrack(direction: 1 | -1, onAccepted?: MusicAccepted) {
   } else {
     index.value = (previous + direction + count) % count;
   }
-  playCurrent(index.value !== previous ? onAccepted : undefined);
+  startPlayback(scope, index.value !== previous ? onAccepted : undefined);
 }
 
 export async function setMode(m: MusicMode): Promise<boolean> {
@@ -371,7 +434,7 @@ export async function setMode(m: MusicMode): Promise<boolean> {
   }
 }
 
-function skipBroken(): void {
+function skipBroken(scope: string): void {
   if (tracks.value.length === 0) {
     stop();
     return;
@@ -382,7 +445,7 @@ function skipBroken(): void {
     error.value = '所有曲目都无法播放';
     return;
   }
-  stepTrack(1);
+  stepTrack(1, undefined, scope);
 }
 
 // ── 音量控制 ──

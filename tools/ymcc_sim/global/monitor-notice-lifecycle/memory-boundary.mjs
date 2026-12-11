@@ -163,7 +163,7 @@ export function createMemoryHost(bundle, policy = {}, outer = null) {
   function feedback(extra = {}) {
     const value = { schemaVersion: 1, id: 'fixture-feedback-' + ++actionSerial, actionId: 'display.brightnessAdjust', origin: 'controller-shortcut', state: 'applied',
       title: 'Brightness confirmed', message: '50%', occurredAtUnixMs: clock.now, expiresAtUnixMs: clock.now + 8000,
-      powerGeneration: generation, value: { text: '50%', number: 50, unit: '%' }, presentation: { fullscreen: true, leftMonitor: true }, ...extra };
+      powerGeneration: powerSnapshot.generation, powerScope: [powerSnapshot.generation,powerSnapshot.suspendSerial,powerSnapshot.observedNotificationSequence], value: { text: '50%', number: 50, unit: '%' }, presentation: { fullscreen: true, leftMonitor: true }, ...extra };
     emit(api.SHORTCUT_FEEDBACK_EVENT, value); return value;
   }
   function snapshot() {

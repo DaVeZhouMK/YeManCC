@@ -882,7 +882,11 @@ inline Json record(const std::string& event,const Json& detail) {
         const auto clientState=detail.find("deckyClientState");
         if(clientState!=detail.end()&&clientState->is_string()&&deckyfrontend::clientState(clientState->get_ref<const std::string&>()))result["deckyClientState"]=*clientState;
         const auto qamPanelState=detail.find("deckyQamPanelState");
-        if(qamPanelState!=detail.end()&&qamPanelState->is_string()&&deckyfrontend::qamPanelState(qamPanelState->get_ref<const std::string&>()))result["deckyQamPanelState"]=*qamPanelState;
+        if(qamPanelState!=detail.end()&&qamPanelState->is_string()&&deckyfrontend::qamPanelState(qamPanelState->get_ref<const std::string&>())&&
+           path!=detail.end()&&*path=="live-path"&&
+           result.contains("launchMode")&&result.at("launchMode")=="bigpicture"&&detail.value("modeIdentityConfirmed",Json{})==true&&
+           detail.value("modeKnown",Json{})==true&&detail.value("modeRunning",Json{})==true)
+            result["deckyQamPanelState"]=*qamPanelState;
         for(const std::string_view key:{"sessionPidPresent","sessionBirthPresent","sessionRootPresent","registryAccountPresent",
             "modeKnown","modeRunning","modeIdentityConfirmed","uiAccountPresent","uiAccountWatchKnown","uiAccountWatchAvailable",
             "deckyBackendKnown","deckyBackendConnected","deckyHooksKnown","deckyHooksInstalled","deckyClientKnown","deckyClientConnected","deckyClientCheckingKnown","deckyClientChecking","deckyClientVerifiedKnown","deckyClientVerified",

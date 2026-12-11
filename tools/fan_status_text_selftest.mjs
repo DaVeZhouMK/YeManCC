@@ -4,6 +4,9 @@ import { compactFanStatus } from '../src/views/fanStatusText.ts';
 
 const cases = [
   ['session ACL', 'Fan Host 设备门拒绝：InvalidOperationException: Fan Host 会话令牌 ACL 不允许私有能力使用', '风扇会话权限异常'],
+  ['formal startup foreign owner', 'FAN_SESSION_ACL_FOREIGN_OWNER', '风扇会话权限异常'],
+  ['formal startup foreign allow', '启动风扇失败：FAN_SESSION_ACL_FOREIGN_ALLOW', '风扇会话权限异常'],
+  ['formal ACL access failure', 'FAN_SESSION_ACL_UNREADABLE', '风扇会话权限异常'],
   ['unclassified handshake rejection', 'Fan Host 设备门拒绝：握手未确认设备支持', '风扇握手未通过'],
   ['explicit model rejection', 'FAN_DEVICE_GATE_DENIED: 设备类型不在允许范围', '机型暂未适配'],
   ['missing dependency', 'Fan Host 设备门拒绝：程序集缺失', '风扇环境不可用'],

@@ -3,7 +3,7 @@ static unsigned probeReads=0;
 static unsigned probeWorkerSubmissions=0;
 static bool probeRejectWorker=false;
 static bool probeHasExit=false;
-static void sgProbeMissingKernelWake() noexcept;
+static void sgProbeMissingKernelWake(ULONGLONG releasedSuspendSequence,bool displayHint) noexcept;
 static std::function<void()> probeJob;
 static bool poolTrySubmitExisting(std::function<void()> job) noexcept {
     if(probeRejectWorker||probeJob)return false;
@@ -20,7 +20,7 @@ static auto sgReadOriginalKernelWake(ULONGLONG entry,ULONGLONG boundary,Current 
     if(selectedEvent.starts_with("active-primary-expired-")&&probeReads==1){
         if(!current())throw std::runtime_error("primary reader started after deadline");
         probeTick+=500;
-        sgProbeMissingKernelWake();
+        sgProbeMissingKernelWake(0,false);
         probeTick+=selectedEvent=="active-primary-expired-stale-hint"?2000:1500;
         if(selectedEvent=="active-primary-expired-revoked-hint")++g_sharedPowerSuspendSerial;
         if(selectedEvent=="active-primary-expired-denied")return Result{{},{},ERROR_ACCESS_DENIED};
@@ -34,7 +34,7 @@ static auto sgReadOriginalKernelWake(ULONGLONG entry,ULONGLONG boundary,Current 
             ++g_sharedPowerSuspendSerial;
             g_sgLatestSleepEntryFileTime=500;
             probeTick+=500;
-            sgProbeMissingKernelWake();
+            sgProbeMissingKernelWake(0,false);
             if(selectedEvent=="new-cycle-hint-expired")probeTick+=2000;
             return Result{{400,507,1,0,true},"query-original",0};
         }
@@ -44,12 +44,16 @@ static auto sgReadOriginalKernelWake(ULONGLONG entry,ULONGLONG boundary,Current 
         }
         return Result{{},{},ERROR_CANCELLED};
     }
+    if(selectedEvent.starts_with("held-display-")){
+        if(entry!=200||boundary!=250||!current())throw std::runtime_error("held display read escaped its original boundary");
+        return probeHasExit?Result{{400,507,1,0,true},"query-original",0}:Result{};
+    }
     if(entry!=200||boundary||!current())return Result{{},{},ERROR_CANCELLED};
     if(selectedEvent=="duplicate-then-s4"||selectedEvent=="hint-during-duplicate"||selectedEvent=="s3-evidence-then-s4"){
         if(probeReads==1){
             if(selectedEvent=="hint-during-duplicate"){
                 probeTick+=500;
-                sgProbeMissingKernelWake();
+                sgProbeMissingKernelWake(0,false);
             }
             if(selectedEvent=="s3-evidence-then-s4"){
                 incoming={107,0,4,400};
@@ -65,7 +69,7 @@ static auto sgReadOriginalKernelWake(ULONGLONG entry,ULONGLONG boundary,Current 
        (probeReads==1&&(selectedEvent=="timeout-then-hint"||selectedEvent=="hint-during-timeout"))){
         if(selectedEvent=="hint-during-timeout"){
             probeTick+=500;
-            sgProbeMissingKernelWake();
+            sgProbeMissingKernelWake(0,false);
         }
         return Result{{},{},ERROR_TIMEOUT};
     }
@@ -73,7 +77,7 @@ static auto sgReadOriginalKernelWake(ULONGLONG entry,ULONGLONG boundary,Current 
     if(selectedEvent=="new-suspend")g_sleepPowerDispatch.callback(PBT_APMSUSPEND,probeTick,[](const auto&){return true;},500);
     if(probeReads==1&&selectedEvent.starts_with("hint-during-")){
         probeTick+=500;
-        sgProbeMissingKernelWake();
+        sgProbeMissingKernelWake(0,false);
         if(selectedEvent=="hint-during-superseded")g_sgLatestSleepEntryFileTime=500;
         if(selectedEvent!="hint-during-found")return Result{};
     }
@@ -98,6 +102,45 @@ static int runKernelWakeProbe(){
     incoming={507,1,0,400};
     const auto pump=[] {auto job=std::move(probeJob);probeJob=nullptr;if(job)job();};
     const auto liveExit=[] {sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(1));};
+    if(selectedEvent.starts_with("held-display-")){
+        using Disposition=ymcc::sleeppower::Dispatch::SuspendDisposition;
+        g_sleepPowerDispatch.callback(PBT_APMSUSPEND,probeTick,[](const auto&){return true;},250);
+        const auto first=g_sleepPowerDispatch.pendingReplay();
+        const auto receipt=g_sleepPowerDispatch.forwarded(first.sequence,first.type,probeTick);
+        if(!receipt||!g_sleepPowerDispatch.pendingSuspend())throw std::runtime_error("actual Suspend fence not held");
+        probeTick+=500;
+        sgProbeMissingKernelWake(0,true); // the only display edge; all PBT resume and live 507 delivery are absent
+        const bool heldQuiet=!probeWorkerSubmissions&&!probeReads&&!kernelWakeReplays;
+        if(selectedEvent=="held-display-expired")probeTick+=2000;
+        if(selectedEvent=="held-display-entry-replaced")g_sgLatestSleepEntryFileTime=300;
+        const bool superseded=selectedEvent=="held-display-superseded";
+        if(superseded)g_sleepPowerDispatch.callback(PBT_APMSUSPEND,probeTick,[](const auto&){return true;},350);
+        const bool ignored=selectedEvent=="held-display-ignored";
+        auto released=receipt;
+        g_sleepPowerDispatch.complete(receipt,probeTick,ignored?Disposition::Ignored:Disposition::Accepted);
+        if(superseded){
+            const auto next=g_sleepPowerDispatch.pendingReplay();
+            const auto newer=g_sleepPowerDispatch.forwarded(next.sequence,next.type,probeTick);
+            g_sleepPowerDispatch.complete(newer,probeTick);
+            released=newer;
+        }
+        ++g_powerGeneration;++g_sharedPowerSuspendSerial; // processing Suspend can advance both
+        if(!ignored&&!g_sleepPowerDispatch.pendingSuspend())sgProbeMissingKernelWake(released.sequence);
+        if(selectedEvent=="held-display-worker-start-expired")probeTick+=2000;
+        const bool expectReplay=selectedEvent=="held-display-found";
+        probeHasExit=selectedEvent!="held-display-empty";
+        pump();sgRedeliverS4Wake(g_hwnd);
+        const unsigned expectedReads=expectReplay||selectedEvent=="held-display-empty"?1U:0U;
+        const unsigned expectedWorker=expectedReads||(selectedEvent=="held-display-worker-start-expired")?1U:0U;
+        const bool ok=heldQuiet&&probeReads==expectedReads&&probeWorkerSubmissions==expectedWorker&&!kernelWakePosts&&
+            fixtureDeferredDisplayReadSequence==(expectedReads?receipt.sequence:0)&&
+            kernelWakeReplays==(expectReplay?1U:0U)&&(!expectReplay||(replayMessage==WM_SG_S0_WAKE&&replayOriginal==400));
+        std::cout<<json({{"stage",selectedStage},{"event",selectedEvent},{"safe",ok},{"normal",ok},{"heldQuiet",heldQuiet},
+            {"callbackPublished",kernelWakeReplays>0},{"callbackExpected",expectReplay},
+            {"reads",probeReads},{"workerSubmissions",probeWorkerSubmissions},{"replays",kernelWakeReplays},
+            {"deferredReadSequence",fixtureDeferredDisplayReadSequence},{"physicalCalls",0}}).dump()<<'\n';
+        return ok?0:2;
+    }
     if(selectedEvent.starts_with("classic-completion-scope-")){
         const bool retired=selectedEvent!="classic-completion-scope-current";
         const bool queued=selectedEvent=="classic-completion-scope-retired-queued";

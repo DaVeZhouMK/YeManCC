@@ -14,7 +14,7 @@
 #include <algorithm>
 #include <cwctype>
 
-static inline std::wstring nativeIdentityNormalizeName(const std::wstring& path) {
+static inline std::wstring nativeIdentityNormalizeNameView(std::wstring_view path) {
     std::wstring_view filename = path;
     const auto slash = filename.find_last_of(L"\\/");
     if (slash != std::wstring_view::npos) filename.remove_prefix(slash + 1);
@@ -30,6 +30,10 @@ static inline std::wstring nativeIdentityNormalizeName(const std::wstring& path)
     std::wstring name(filename);
     std::transform(name.begin(), name.end(), name.begin(), ::towlower);
     return name;
+}
+
+static inline std::wstring nativeIdentityNormalizeName(const std::wstring& path) {
+    return nativeIdentityNormalizeNameView(path);
 }
 
 // 判定三态：

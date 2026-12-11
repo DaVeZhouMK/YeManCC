@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {calibrationToolchainPreamble,makeFreshCalibrationFixtureOutput,reclaimWin5ForegroundFixtureScratch} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {extract} from './fixtures/msi_owned_return_retired_io/source-binding.mjs';
 import {runNativeVisibilityCold,validateColdEmptyTailSelection} from './fixtures/native_visibility_cold/run.mjs';
 import {resolvePreHostToolchain,preHostChildEnvironment} from './ymcc_sim/global/controller-foreground-latency/prehost-toolchain.mjs';
@@ -12,23 +12,41 @@ import {assertPreHostBatchSelection,collectPreHostOutputProvenance} from './ymcc
 import {snapshotPreHostInputs,verifyPreHostInputs} from './ymcc_sim/global/controller-foreground-latency/prehost-input-provenance.mjs';
 
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
-const args=process.argv.slice(2);
+const scratchWin5=process.argv[2]==='--scratch';
+const args=process.argv.slice(scratchWin5?3:2);
 const directed=args.includes('--native-visibility');
 const handoffOnly=args.includes('--handoff-cycle');
-const win5Only=args.includes('--win5-return-exit2');
+const win5Flag=['--win5-switch-veto','--win5-return-veto','--win5-return-exit2'].find(flag=>args.includes(flag));
+const win5Only=win5Flag!==undefined;
+const win5Selection=win5Flag?.slice(2);
 const preHostOnly=args.includes('--prehost-writer')||win5Only;
 const coldIndex=args.indexOf('--cold-visibility');
 const coldOnly=coldIndex>=0;
 const coldSelection=coldOnly?validateColdEmptyTailSelection(args[coldIndex+1]):null;
 assert(Number(directed)+Number(handoffOnly)+Number(preHostOnly)+Number(coldOnly)<=1,'Choose one directed foreground-shield scope');
-if(win5Only)assert(args.length===3&&args[0]==='--output'&&args[1]&&!args[1].startsWith('--')&&args[2]==='--win5-return-exit2','Win5 selection requires its own explicit output and no other scope');
-for(let n=0;n<args.length;++n){if(args[n]==='--cold-visibility'){validateColdEmptyTailSelection(args[++n]);continue;}if(args[n]==='--output'){assert(args[++n],'Output path required');continue;}assert(['--native-visibility','--handoff-cycle','--prehost-writer','--win5-return-exit2'].includes(args[n]),'Unknown foreground-shield option');}
+if(scratchWin5)assert(win5Only&&args.length===1,'Win5 scratch requires exactly one directed Win5 selection');
+else if(win5Only)assert(args.length===3&&args[0]==='--output'&&args[1]&&!args[1].startsWith('--')&&args[2]===win5Flag,'Win5 selection requires its own explicit output and no other scope');
+for(let n=0;n<args.length;++n){if(args[n]==='--cold-visibility'){validateColdEmptyTailSelection(args[++n]);continue;}if(args[n]==='--output'){assert(args[++n],'Output path required');continue;}assert(['--native-visibility','--handoff-cycle','--prehost-writer','--win5-return-exit2','--win5-return-veto','--win5-switch-veto'].includes(args[n]),'Unknown foreground-shield option');}
 assert(preHostOnly||process.env.YMCC_GPD_PREHOST_WRITER_CASE===undefined,
     'Inherited YMCC_GPD_PREHOST_WRITER_CASE requires an explicit pre-Host scope');
 const preHostToolchain=preHostOnly?resolvePreHostToolchain(repo):null;
 if(preHostToolchain)assert.equal(path.resolve(process.execPath).toLowerCase(),path.resolve(preHostToolchain.node).toLowerCase(),'Explicit pre-Host scope requires its declared Node engine');
 const outputIndex=args.indexOf('--output');
-const output=path.resolve(outputIndex>=0?args[outputIndex+1]:path.join(repo,'work/shield-foreground-field'));
+const diskWorkspace=path.resolve(repo,'../../..');
+// Same location contract as the evidence-producing run, with one exclusive
+// slot so an interrupted run cannot leave an unbounded trail of build trees.
+const scratchWorkspace=path.join(diskWorkspace,'Testing/YMCC/Evidence/Build/S30-win5rv');
+if(win5Only)assert.equal(path.relative('G:/YeManCC-Work',diskWorkspace),'','Directed Win5 requires the G: workspace');
+const output=scratchWin5?path.join(scratchWorkspace,'runner-output'):
+    path.resolve(outputIndex>=0?args[outputIndex+1]:path.join(repo,'work/shield-foreground-field'));
+if(win5Only&&!scratchWin5){
+    const contains=(parent,target)=>{
+        const rel=path.relative(parent,target);
+        return !path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+path.sep);
+    };
+    assert(output!==diskWorkspace&&contains(diskWorkspace,output),'Win5 evidence output must stay under G:/YeManCC-Work');
+    assert(!contains(scratchWorkspace,output)&&!contains(output,scratchWorkspace),'Win5 evidence cannot overlap the reserved scratch slot');
+}
 const hash=bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
 // BEGIN_PREHOST_COMPILED_SOURCE_BINDING
 function bindPreHostCompiledSources(repoRoot,snapshotRoot,compilerInputs,snapshotManifest,seedHashes){
@@ -103,25 +121,47 @@ const preHostToolchainSources=preHostOnly?['tools/ymcc_sim/global/controller-for
     'tools/ymcc_sim/global/controller-foreground-latency/prehost-output-provenance.mjs',
     'tools/ymcc_sim/global/controller-foreground-latency/prehost-input-provenance.mjs',
     'tools/ymcc_sim/global/controller-foreground-latency/prehost-header-inputs.json']:[];
-const identities=[...productFiles,...preHostToolchainSources].map(file=>({file,sha256:hash(fs.readFileSync(path.join(repo,file)))}));
-fs.mkdirSync(output,{recursive:true});
+const scratchSwitch=scratchWin5&&win5Selection==='win5-switch-veto';
+const rawAuditSources=scratchSwitch?['tools/win5_switch_raw_fixture_audit.py','tools/log_lane_audit.py']:[];
+const scratchPython=path.join(diskWorkspace,'Environment/Toolchains/python-embed/3.13.17/python.exe');
+if(scratchSwitch)assert.equal(path.relative(scratchPython,fs.realpathSync.native(scratchPython)),'','Redirected Win5 fixture Python');
+const identities=[...productFiles,...preHostToolchainSources,...rawAuditSources].map(file=>({file,sha256:hash(fs.readFileSync(path.join(repo,file)))}));
+let scratchIdentity, buildTerminal=true;
+try {
 const workspaceParent=path.resolve(repo,'../../../Testing/YMCC/Evidence/Build');
-fs.mkdirSync(workspaceParent,{recursive:true});
-const workspace=fs.mkdtempSync(path.join(workspaceParent,'S30-'));
+let workspace;
+if(scratchWin5){
+    workspace=makeFreshCalibrationFixtureOutput(diskWorkspace,scratchWorkspace);
+    scratchIdentity=fs.lstatSync(workspace,{bigint:true});
+    fs.mkdirSync(output);
+}else if(win5Only){
+    // Explicit retained evidence must never reuse an old leaf or cross a junction.
+    makeFreshCalibrationFixtureOutput(diskWorkspace,output);
+    workspace=makeFreshCalibrationFixtureOutput(diskWorkspace,path.join(workspaceParent,'S30-'+crypto.randomBytes(5).toString('hex')));
+}else{
+    fs.mkdirSync(output,{recursive:true});
+    fs.mkdirSync(workspaceParent,{recursive:true});
+    workspace=fs.mkdtempSync(path.join(workspaceParent,'S30-'));
+}
 const preHostEnvironment=preHostOnly?preHostChildEnvironment(preHostToolchain,path.join(workspace,'prehost-environment'),repo):null;
 if(preHostEnvironment)for(const name of ['TEMP','TMP','USERPROFILE','APPDATA','LOCALAPPDATA','YEMAN_POWER_CONTROL_DIR'])fs.mkdirSync(preHostEnvironment[name],{recursive:true});
 const result={schema:1,passed:false,status:'started',identities,configurations:[],hardwareAccess:false,
-    selection:win5Only?'win5-return-exit2':preHostOnly?'prehost-writer':handoffOnly?'handoff-cycle':directed?'native-visibility':'default',
+    selection:win5Only?win5Selection:preHostOnly?'prehost-writer':handoffOnly?'handoff-cycle':directed?'native-visibility':'default',
     productMainExecuted:false,realSteamOrSleep:false,fullPersistentAcceptance:false,workspace,
     lifecycleComponent:{featureId:'controller.virtual-input',parentAdapterId:'controller.signal-evidence',
         persistence:'persistent',role:'foreground-visibility-component'},
     sourceHashes:Object.fromEntries(identities.map(row=>[row.file,row.sha256]))};
 const save=()=>fs.writeFileSync(path.join(output,'result.json'),JSON.stringify(result,null,2)+'\n');
 save();
-process.on('uncaughtExceptionMonitor',error=>{result.status='failed';result.error=String(error.message);save();});
+if(!scratchWin5)process.on('uncaughtExceptionMonitor',error=>{result.status='failed';result.error=String(error.message);save();});
 function execute(label,command,argumentsList,cwd,timeout,environment){
     const started=Date.now();
+    if(scratchWin5)buildTerminal=false;
     const run=spawnSync(command,argumentsList,{cwd,encoding:'utf8',windowsHide:true,timeout,...(environment?{env:environment}:{})});
+    if(scratchWin5){
+        buildTerminal=Number.isInteger(run.status)&&!run.signal&&!run.error;
+        if(run.status!==0||run.error)console.error((run.stderr||run.stdout||run.error?.message||'').slice(-4096));
+    }
     fs.writeFileSync(path.join(output,label+'.log'),(run.stdout??'')+(run.stderr??'')+(run.error?'\n'+run.error:''),{flag:'wx'});
     fs.writeFileSync(path.join(output,label+'-process.json'),JSON.stringify({command,arguments:argumentsList,cwd,timeoutMs:timeout,elapsedMs:Date.now()-started,exitCode:run.status,signal:run.signal,spawnError:run.error?{message:run.error.message,code:run.error.code}:null,...(environment?{environmentMode:'fixed-prehost-child',environment}:{} )},null,2)+'\n',{flag:'wx'});
     return run;
@@ -129,8 +169,8 @@ function execute(label,command,argumentsList,cwd,timeout,environment){
 const positive=path.join(workspace,preHostOnly?'Unoptimized':'Release');
 const preHostInputBefore=preHostOnly?snapshotPreHostInputs(repo):null;
 if(preHostInputBefore){fs.writeFileSync(path.join(output,'prehost-inputs.before.json'),JSON.stringify(preHostInputBefore,null,2)+'\n',{flag:'wx'});result.inputSnapshotBefore={path:path.join(output,'prehost-inputs.before.json'),sha256:hash(fs.readFileSync(path.join(output,'prehost-inputs.before.json'))),inputCount:preHostInputBefore.inputCount,elapsedMs:preHostInputBefore.elapsedMs};save();}
-const build=execute(preHostOnly?'Unoptimized-build':'Release-build',preHostOnly?preHostToolchain.powershell:'pwsh',['-NoProfile','-File',path.join(repo,'tools/verify-msi-foreground-isolation.ps1'),'-OutputRoot',positive,...(preHostOnly?['-CaseFilter','Priority','-PreHostWriterSelection',win5Only?'win5-return-exit2':'all','-BuildProfile','Unoptimized','-DeadlineEpochMs',String(Date.now()+240000)]:handoffOnly?['-CaseFilter','NativeHandoff']:directed?['-CaseFilter','NativeVisibility']:[])],repo,240000,preHostEnvironment);
-assert.equal(build.status,0,'Actual production TU: '+path.join(output,'Release-build.log'));
+const build=execute(preHostOnly?'Unoptimized-build':'Release-build',preHostOnly?preHostToolchain.powershell:'pwsh',['-NoProfile','-File',path.join(repo,'tools/verify-msi-foreground-isolation.ps1'),'-OutputRoot',positive,...(preHostOnly?['-CaseFilter','Priority','-PreHostWriterSelection',win5Only?win5Selection:'all','-BuildProfile','Unoptimized','-DeadlineEpochMs',String(Date.now()+240000)]:handoffOnly?['-CaseFilter','NativeHandoff']:directed?['-CaseFilter','NativeVisibility']:[])],repo,240000,preHostEnvironment);
+assert.equal(build.status,0,'Actual production TU: '+path.join(output,preHostOnly?'Unoptimized-build.log':'Release-build.log'));
 const compilerInputs=new Map();
 for(const name of ['regression','dsu','steam-recovery']){
     const dependencies=JSON.parse(fs.readFileSync(path.join(positive,name+'-dependencies.json'),'utf8').replace(/^\uFEFF/,''));
@@ -163,7 +203,7 @@ if(preHostOnly){
     const block=header.slice(header.indexOf('    if(preHostWriterCase){'));
     const allowed=block.match(/allowed=\{([\s\S]*?)\};/);
     assert(allowed,'Original pre-Host selection registration');
-    const selections=win5Only?['win5-return-exit2']:[...allowed[1].matchAll(/"([^"]+)"/g)].map(row=>row[1]);
+    const selections=win5Only?[win5Selection]:[...allowed[1].matchAll(/"([^"]+)"/g)].map(row=>row[1]);
     assertPreHostBatchSelection(batch,selections,win5Only);
     for(const row of batch.cases){
         const text=fs.readFileSync(path.join(batchRoot,row.selection,'stdout.raw'),'utf8');
@@ -198,8 +238,29 @@ if(preHostOnly){
         result.actualCompilerInputs,JSON.parse(fs.readFileSync(path.join(positive,'link-observed-libraries.json'),'utf8').replace(/^\uFEFF/,'')));
     result.inputProvenance.before=result.inputSnapshotBefore;
     result.inputProvenance.after={path:path.join(output,'prehost-inputs.after.json'),sha256:hash(fs.readFileSync(path.join(output,'prehost-inputs.after.json'))),elapsedMs:preHostInputAfter.elapsedMs};
+    if(scratchSwitch){
+        const log=path.join(positive,'prehost-writer/win5-switch-veto/data/native-lifecycle.log');
+        assert.equal(path.relative(log,fs.realpathSync.native(log)),'','Redirected Win5 fixture log');
+        const expected=hash(fs.readFileSync(log));
+        const replay=execute('Win5-raw-audit',scratchPython,['-B','-X','utf8',path.join(repo,rawAuditSources[0]),log],
+            workspace,15000,{...preHostEnvironment,TMPDIR:preHostEnvironment.TEMP});
+        assert.equal(replay.status,0,'Win5 raw handoff audit failed');
+        const receipt=JSON.parse(replay.stdout);
+        assert.equal(receipt.rawSha256,expected);
+        assert.equal(hash(fs.readFileSync(log)),expected,'Win5 raw log changed during audit');
+        for(const file of rawAuditSources)assert.equal(hash(fs.readFileSync(path.join(repo,file))),result.sourceHashes[file],
+            'Win5 raw audit source changed: '+file);
+        result.win5SwitchRawAudit=receipt;
+        console.log('Win5 raw handoff '+JSON.stringify(receipt));
+    }
     result.passed=true;result.status='PASS';save();
     console.log('prehost-writer: '+selections.length+' exact selections PASS; unoptimized software scope only');
+    if(scratchWin5){
+        const [{selection,assertions,job}]=batch.cases;
+        console.log('Win5 scratch '+JSON.stringify({selection,checks:assertions.length,finalJobProcesses:job.activeProcessesFinal,
+            compilerInputs:result.actualCompilerInputs.length,sourceDrift:result.currentSourceChanges.length,
+            executableSha256:batch.executableSha256,cacheAdmissionGranted:false}));
+    }
 }else if(handoffOnly){
     result.nativeHandoff=handoffChecks(build);
     result.cases=[{id:'gpd-native-handoff-cycle',passed:true},{id:'gpd-original-prehidden-skip-negative',passed:true},{id:'gpd-mixed-ownership-negative',passed:true}];
@@ -303,4 +364,12 @@ result.cases.push({id:'gpd-native-handoff-cycle',passed:true},{id:'gpd-original-
 result.passed=true;result.status='PASS';save();
 console.log('foreground shield: '+summary.cases+' native checks, helper Release/Checked and original failure variants PASS');
 }
+}
+}finally{
+    if(scratchIdentity){
+        if(buildTerminal){
+            const reclaimed=reclaimWin5ForegroundFixtureScratch(diskWorkspace,scratchWorkspace,scratchIdentity);
+            console.log('Win5 scratch reclaimed '+JSON.stringify(reclaimed));
+        }else console.error('Win5 scratch retained (subprocess termination unproven): '+scratchWorkspace);
+    }
 }

@@ -31,6 +31,39 @@ static BOOL postSummon(HWND,UINT message,WPARAM,LPARAM payload){
 #define OpenProcess openGame
 #undef GetProcessMemoryInfo
 #define GetProcessMemoryInfo readGameMemory
+#include <optional>
+static std::function<void()> prepareSummonWire;
+static std::function<void(int)> afterSummonPost;
+static std::vector<int> summonTargets;
+static bool failSummonMain=false;
+struct FixtureSummonView {
+ int id=0;
+ HRESULT PostWebMessageAsJson(const wchar_t* wire){
+  const auto message=json::parse(W2U(wire));
+  summonTargets.push_back(id);summonEvents.emplace_back(message.at("event").get<std::string>(),message.at("data"));
+  if(afterSummonPost)afterSummonPost(id);
+  return id==0&&failSummonMain?E_FAIL:S_OK;
+ }
+};
+struct UiCostIpcScope {explicit UiCostIpcScope(const char*){}};
+struct FixtureSummonWindow {std::shared_ptr<FixtureSummonView> view;};
+static const auto g_view=std::make_shared<FixtureSummonView>();
+static FixtureSummonWindow summonChild{std::make_shared<FixtureSummonView>(FixtureSummonView{1})};
+static std::map<int,FixtureSummonWindow*> g_children;
+static auto ipc_view_for_child(int child){const auto it=g_children.find(child);return child==0?g_view:it==g_children.end()?nullptr:it->second->view;}
+namespace ymcc::logging {static void addGamepadIpcFailureAction(json&,const json&,int){}}
+static int gamepadUiSessionKey(){return 0;}
+static void logGamepadMainTargetUnavailable(const json&){}
+static std::wstring fixtureSummonWire(const std::string& text){if(prepareSummonWire)prepareSummonWire();return U2W(text);}
+#define U2W fixtureSummonWire
+// ACTUAL_SUMMON_IPC_POST
+#undef U2W
+static void fixtureSummonLegacyEmit(const json& value){
+ const json packet={{"event","gamepad.summon.result"},{"data",value}};
+ std::optional<std::wstring> wire;
+ ipc_post_json(0,packet,{},&wire);
+ for(const auto& [id,cw]:g_children)if(cw&&cw->view)ipc_post_json(id,packet,{},&wire);
+}
 // ACTUAL_SUMMON_REGISTRATION
 
 static void drainJobs(){auto pending=std::exchange(jobs,{});for(auto& job:pending)job();}
@@ -48,6 +81,7 @@ int main(){
   power={};power.generation=4;power.suspendSerial=1;power.observedNotificationSequence=3;power.publicationRevision=5;
   power.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
   g_hwnd=target.hwnd;queried=0;postSucceeds=true;summonEvents.clear();
+  prepareSummonWire={};afterSummonPost={};summonTargets.clear();g_children.clear();failSummonMain=false;
   try{body();require(jobs.empty()&&messages.empty());cases.push_back({{"name",name},{"ok",true}});}
   catch(const std::exception& e){cases.push_back({{"name",name},{"ok",false},{"error",e.what()},{"journalWrites",journalWrites},{"whitelist",files[SG_GAME_WHITELIST]},{"events",summonEvents}});}
   jobs.clear();for(auto payload:std::exchange(messages,{}))delete reinterpret_cast<SummonRegistrationReceipt*>(payload);
@@ -76,6 +110,29 @@ int main(){
   const auto& result=summonEvents.back().second;require(result.at("powerScope")==json::array({4,1,3})&&result.at("processCreated")=="700"&&result.at("summonGeneration")==12);
  });
  check("failed result post does not repeat committed transaction",[&]{enqueue();postSucceeds=false;drainJobs();drainMessages();newRules();require(journalWrites==2);requireEvents({});});
+ check("suspend during result conversion keeps durable rule but drops the stale UI receipt",[&]{
+  enqueue();drainJobs();prepareSummonWire=[] {revoke();};drainMessages();newRules();require(journalWrites==2);
+  requireEvents({"game.rules.changed"});require(summonTargets.empty());
+ });
+ check("new summon after the main post retires the old cached wire for the child",[&]{
+  enqueue();drainJobs();g_children.emplace(1,&summonChild);
+  afterSummonPost=[](int id){if(id==0)++g_summonRegistrationGeneration;};
+  drainMessages();newRules();requireEvents({"game.rules.changed","gamepad.summon.result"});require(summonTargets==std::vector<int>{0});
+ });
+ check("main COM refusal does not drop a current child receipt or repeat the write",[&]{
+  enqueue();drainJobs();g_children.emplace(1,&summonChild);failSummonMain=true;
+  afterSummonPost=[](int id){if(id==0)++power.publicationRevision;};
+  drainMessages();newRules();require(journalWrites==2);require(summonTargets==std::vector<int>{0,1});
+ });
+ check("notification advance during conversion rejects the old receipt even before revocation fanout",[&]{
+  enqueue();drainJobs();prepareSummonWire=[] {++power.observedNotificationSequence;};
+  drainMessages();newRules();requireEvents({"game.rules.changed"});require(summonTargets.empty());
+ });
+ check("child closing during the main COM post does not receive the receipt",[&]{
+  enqueue();drainJobs();g_children.emplace(1,&summonChild);
+  afterSummonPost=[](int id){if(id==0)g_children.clear();};
+  drainMessages();newRules();requireEvents({"game.rules.changed","gamepad.summon.result"});require(summonTargets==std::vector<int>{0});
+ });
  const bool ok=std::all_of(cases.begin(),cases.end(),[](const json& row){return row.at("ok").get<bool>();});
  std::cout<<json{{"status",ok?"PASS":"FAIL"},{"cases",cases},{"storage","in-memory filesystem ports"},{"actualRevocation",true}}.dump();return ok?0:1;
 }

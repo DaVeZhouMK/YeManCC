@@ -198,11 +198,18 @@ async function replay(m) {
     for (const data of outputs(admit(sample, at), at)) { noFrames(data); otherFields(data); }
   }
   checks.push('untagged legacy and malformed RTSS snapshots cannot suppress temperature, power or actual cap');
+  const unsupported = [{...raw, fpsSource:'future-collector'}, {fpsSource:'overlay-proxy', fps:'broken'}];
+  for (const sample of unsupported) {
+    const view=admit(sample, at);
+    assert.equal(view.fps, null);
+    for (const data of outputs(view, at)) { noFrames(data); otherFields(data); }
+  }
+  checks.push('unsupported FPS producers cannot veto independent temperature, power or limit data');
   const oldFpsOnly = {...admit(untagged, at),top:null};
   assert.equal(m.monitorSnapshotHasFreshData(oldFpsOnly, at),false);
   assert.equal(m.monitorSnapshotHasFreshData({...admit(raw, at),top:null}, at),true);
   checks.push('only HWiNFO FPS can keep an otherwise empty custom HUD sample fresh');
-  for (const sample of [untagged, packets['rtss-only'], raw]) {
+  for (const sample of [untagged, packets['rtss-only'], ...unsupported, raw]) {
     const hub = m.createMonitorDataHub({now: () => at,
       invoke: async cmd => {assert.equal(cmd, 'monitor.snapshot');throw Error('unknown: '+cmd);},
       readTextFile: async file => file.endsWith('fps-status.json') ? JSON.stringify(sample) :

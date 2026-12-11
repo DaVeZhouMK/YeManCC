@@ -1,9 +1,18 @@
 #include "monitor_gpu_memory_evidence.h"
 #include "monitor_lossless_output.h"
+#include "fixtures/monitor_lossless_window_seam.h"
 namespace ymcc::monitorlossless {
 static Output fixtureLossless;
 static bool useLiveLossless=false;
+static std::optional<monitor_lossless_fixture::Change> useSimulatedWin32;
+static monitor_lossless_fixture::Readback windowProbe{};
+static unsigned simulatedProbes=0;
 static Output targetFindOutput(DWORD pid,std::uint64_t birth,std::uint64_t poll){
+ if(useSimulatedWin32){
+  ++simulatedProbes;
+  windowProbe=monitor_lossless_fixture::find(pid,birth,poll,*useSimulatedWin32);
+  return windowProbe.proof;
+ }
  return useLiveLossless?findOutput(pid,birth,poll):pid==2077&&birth==99?fixtureLossless:Output{};
 }
 }
@@ -127,6 +136,89 @@ int main(int argc,char**argv){
   targetOrdinary(mirror,parse(b,nullptr,game.name),game,now+2000);
   check("even a running Lossless instance cannot admit the RTSS mirror",mirror.packet(now+2000).is_null());
   fixtureLossless={};
+ }
+ {
+  using ymcc::monitorlossless::fixtureLossless;
+  constexpr unsigned sensor=48+10*268,rows=48+12*268;
+  auto ls=targetBuffer("PresentMon [LosslessScaling.exe]");targetPut(ls,sensor,0xF0000FF0u);
+  targetPut(ls,rows+284,198.2);targetPut(ls,rows+316+284,165.3);targetPut(ls,rows+632+284,5.1);
+  targetPut(ls,12,1700000001ULL);
+  ymcc::monitorframe::Output out;out.bind(game.pid,game.processCreated,now-10000);
+  auto publish=[&](std::uint64_t delta){targetOrdinary(out,parse(ls,nullptr,game.name),game,now+delta);return out.packet(now+delta);};
+  fixtureLossless={42,33,98};const auto first=publish(1000);
+  const auto repeated=publish(1500);
+  check("stable Lossless proof can reuse poll at its original deadline",first.is_object()&&repeated.is_object()&&
+      repeated["fpsSource"]=="hwinfo-lossless-presented"&&first["fpsValidUntil"]==repeated["fpsValidUntil"]);
+  fixtureLossless={};check("lost output withdraws the Lossless FPS immediately",publish(1700).is_null());
+  fixtureLossless={42,33,98};check("same HWND cannot revive the retired Lossless poll",publish(1900).is_null());
+  targetPut(ls,12,1700000002ULL);targetPut(ls,rows+316+284,-1.);
+  const auto resumed=publish(2000);
+  check("new Lossless poll resumes with a new curve and without retired Low",resumed.is_object()&&
+      resumed["fpsSource"]=="hwinfo-lossless-presented"&&resumed["fps1"]==-1&&resumed["frameTimes"].size()==1);
+  fixtureLossless={44,33,98};check("replacement Lossless HWND cannot borrow current poll",publish(2300).is_null());
+  // Normal game receipts remain independent from the Lossless floor.
+  auto direct=correct;targetPut(direct,12,1700000002ULL);
+  targetOrdinary(out,parse(direct,nullptr,game.name),game,now+2400);
+  const auto gamePacket=out.packet(now+2400);
+  check("same-second direct game poll is not blocked by the Lossless floor",gamePacket.is_object()&&gamePacket["fpsSource"]=="hwinfo-presented");
+  targetPut(ls,12,1700000003ULL);fixtureLossless={44,33,98};
+  const auto replaced=publish(3000);
+  check("replacement Lossless HWND can publish a strictly newer poll",replaced.is_object()&&
+      replaced["fpsSource"]=="hwinfo-lossless-presented"&&replaced["frameTimes"].size()==1);
+  fixtureLossless={};
+ }
+ {
+  using namespace monitor_lossless_fixture;
+  using ymcc::monitorlossless::useSimulatedWin32;
+  using ymcc::monitorlossless::windowProbe;
+  using ymcc::monitorlossless::simulatedProbes;
+  constexpr unsigned sensor=48+10*268,rows=48+12*268;
+  TargetGame current{gamePid,gameBirth,game.name};
+  auto buffer=targetBuffer("PresentMon [LosslessScaling.exe]");targetPut(buffer,sensor,0xF0000FF0u);
+  targetPut(buffer,rows+284,198.2);targetPut(buffer,rows+316+284,155.3);targetPut(buffer,rows+632+284,5.1);
+  ymcc::monitorframe::Output proof;
+  proof.bind(current.pid,current.processCreated,now-10000);
+  const auto stamp=[&](unsigned delta){targetPut(buffer,12,1700000000ULL+delta);};
+  const auto publish=[&](Change change,unsigned delta){
+   useSimulatedWin32=change;
+   targetOrdinary(proof,parse(buffer,nullptr,current.name),current,now+delta);
+   useSimulatedWin32.reset();
+   return proof.packet(now+delta);
+  };
+  const auto lsPacket=[](const json& row){return row.is_object()&&row["fpsSource"]=="hwinfo-lossless-presented";};
+  stamp(1);const auto original=publish(Change::None,1000);
+  check("joined stable window proof publishes Lossless FPS and independent source",lsPacket(original)&&original["fps"]==198.2&&
+      original["fps1"]==155.3&&original["pid"]==gamePid&&windowProbe.queried&&windowProbe.opens==windowProbe.closes&&windowProbe.proof[0]);
+  check("joined output moving during process query withdraws cached FPS and text immediately",
+      publish(Change::OutputMoved,1200).is_null()&&proof.packetTextView(now+1200).empty()&&windowProbe.queried&&
+      windowProbe.opens==windowProbe.closes&&!windowProbe.proof[0]);
+  check("joined recovered window still cannot revive the same HWiNFO poll",publish(Change::None,1400).is_null()&&windowProbe.proof[0]);
+  stamp(2);targetPut(buffer,rows+316+284,-1.);
+  const auto recovered=publish(Change::None,2000);
+  check("joined fresh poll reopens with one frame sample and no old Low",lsPacket(recovered)&&recovered["frameTimes"].size()==1&&
+      recovered["fps1"]==-1&&recovered["fpsObservedAt"]==now+2000);
+  check("joined game PID change during overlay query retires the proof again",publish(Change::GameReused,2200).is_null()&&windowProbe.queried&&
+      windowProbe.opens==windowProbe.closes&&!windowProbe.proof[0]);
+  auto direct=correct;targetPut(direct,12,1700000002ULL);
+  useSimulatedWin32=Change::ForegroundLost;
+  const auto beforeDirect=simulatedProbes;
+  targetOrdinary(proof,parse(direct,nullptr,current.name),current,now+2400);
+  const auto directPacket=proof.packet(now+2400);
+  useSimulatedWin32.reset();
+  check("joined direct game Presented ignores retired Lossless poll and skips window probe",
+      directPacket.is_object()&&directPacket["fpsSource"]=="hwinfo-presented"&&simulatedProbes==beforeDirect);
+  stamp(3);const auto reentered=publish(Change::None,3000);
+  check("joined Lossless can return after direct game with a new poll",lsPacket(reentered)&&reentered["frameTimes"].size()==1);
+  check("joined minimized output invalidates pending publication",publish(Change::OutputMinimized,3100).is_null());
+  stamp(2);check("joined stale backwards poll cannot reopen when outside rollback grace",publish(Change::None,3400).is_null());
+  const auto rollback=publish(Change::None,2900);
+  check("joined plausible producer rollback starts a clean epoch",lsPacket(rollback)&&rollback["fpsObservedAt"]==now+2000&&
+      rollback["frameTimes"].size()==1&&rollback["fps1"]==-1);
+  stamp(4);check("joined fresh Lossless sample before original game exits",lsPacket(publish(Change::None,4000)));
+  check("joined original game exit withdraws FPS despite unchanged window PID",
+      publish(Change::GameExited,4100).is_null()&&proof.packetTextView(now+4100).empty()&&windowProbe.queried&&
+      !windowProbe.proof[0]&&windowProbe.opens==windowProbe.closes);
+  check("joined original game exit cannot revive same poll",publish(Change::None,4200).is_null());
  }
  for(const char* other:{"YeManCC.exe","msedgewebview2.exe","steamwebhelper.exe","GameBar.exe","XboxPcApp.exe","dwm.exe","Among Us.exe"}){
   const auto caption=std::string("PresentMon [")+other+"]";auto b=targetBuffer(caption.c_str());auto wrong=parse(b);ymcc::monitorframe::Output o;o.bind(game.pid,game.processCreated,now-10000);targetOrdinary(o,wrong,game,now);

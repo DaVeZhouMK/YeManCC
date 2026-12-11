@@ -7,6 +7,7 @@
 #include "overlay_power_wire.h"
 #include "overlay_native_anchor.h"
 #include "../sleep_power_remote_client.h"
+#include "../rtss_profile_text.h"
 #include <cwchar>
 
 using namespace ymcc::rtss;
@@ -178,7 +179,7 @@ static Reply applyOsdSupport(std::uint32_t ticket) {
         if (!slash) return Reply::ProfileUnavailable;
         slash[1] = 0;
         if (wcscat_s(global, L"Profiles\\Global") ||
-            GetPrivateProfileIntW(L"OSD", L"EnableOSD", 0, global) != 1)
+            !ymcc::rtssprofiletext::verifyOsdSupportEnabled(global))
             return Reply::OsdSupportUnconfirmed;
 
         HMODULE hooks = GetModuleHandleW(L"RTSSHooks.dll");

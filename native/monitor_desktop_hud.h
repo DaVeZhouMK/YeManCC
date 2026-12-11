@@ -62,7 +62,7 @@ struct Config {
  std::function<bool()> powerAllowed; // Pure shared sleep admission, no Windows query.
  std::function<std::function<void()>(const Json&)> captureTemplateCue;
  std::function<Json()> captureInteractionPower;
- void (*visibleFramePlaced)() noexcept=nullptr;
+ void (*visibleFramePlaced)(HWND) noexcept=nullptr;
  sleeppower::Reader readFramePower=nullptr;
 };
 class Carrier {
@@ -651,7 +651,7 @@ class Carrier {
    if(config.readFramePower&&!framePowerPermits(*s)){holdFrameForPower(s.get());return;}
    // The renderer's layout receipt and native window events can reach this
    // point without a new parent data IPC. Share the actual presentation edge.
-   if(config.visibleFramePlaced&&IsWindowVisible(s->hwnd))config.visibleFramePlaced();
+   if(config.visibleFramePlaced&&IsWindowVisible(s->hwnd))config.visibleFramePlaced(s->hwnd);
    if(resumed&&IsWindowVisible(s->hwnd)){++s->visibilityRevision;emit(s,"desktopHud.visibility");}
  }
  void send(const std::shared_ptr<State>& s,const Json& value){if((!s->pendingOwner||pendingCurrent(s))&&s->view&&!s->closed)s->view->PostWebMessageAsJson(wide(value.dump()).c_str());}

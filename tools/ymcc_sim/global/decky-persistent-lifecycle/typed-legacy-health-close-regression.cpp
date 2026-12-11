@@ -302,7 +302,8 @@ static bool showNativeNotification(const wchar_t* title,const wchar_t* body) noe
 }
 #include "typed-legacy-health-close-main-consumers.inc"
 inline Json resources(){const auto state=g_deckySidebarRuntime.snapshot();auto c=fixture::state(client->snapshot());const auto value=client->snapshot();c["enabled"]=value.enabled;c["canceled"]=value.canceled;c["processId"]=value.processId;return {{"runtime",deckySidebarStateJson(state)},{"client",c},{"jobs",jobs()},{"creations",measured::creations.load()},{"cancelApiCalls",measured::cancels.load()},{"broker",g_deckyMirrorBroker.status()}};}
-inline bool ipc_post_json(unsigned,const Json&){throw std::runtime_error("unexpected-non-health-ui-event");}
+inline bool ipc_post_json(unsigned,const Json&,const std::string& = {},std::optional<std::wstring>* = nullptr,
+                           const std::function<bool()>& = {}){throw std::runtime_error("unexpected-non-health-ui-event");}
 inline Json deckySidebarConnectionState(){return Json::object();}
 inline LRESULT CALLBACK window(HWND hwnd,UINT message,WPARAM wParam,LPARAM lParam){switch(message){
 #include "typed-legacy-health-close-ui-case.inc"

@@ -146,6 +146,7 @@ export class ReadOnlyMirrorRelay {
       this.revokeMutationPowerRead(true);
       this.requested = false; this.demandEpoch++; this.dirty = true; this.sourceEpoch++;
       this.pendingDisplay=null; this.deliveries.clear();
+      this.offeredSnapshots.clear();
       this.stopObserving();
       this.diagnostic('snapshot-demand',{subscribe:false,demandEpoch:this.demandEpoch});
     }
@@ -566,8 +567,12 @@ export class ReadOnlyMirrorRelay {
     // Only unchanged slider sources can survive an unrelated revision race; the original
     // owner still validates the fresh private source, identity, power and shared action lock.
     if(this.recoveryTimer!==null&&this.dirty&&!this.freshReadRequested){await failure('当前状态正在恢复，请等待新状态后操作；未重放');return;}
+    const demandEpoch=this.demandEpoch;
+    const demandCurrent=()=>demandEpoch===this.demandEpoch&&!this.snapshotDemandPaused;
+    if(!demandCurrent()){await failure('侧栏读取已暂停，请重新读取后操作');return;}
     const peerRevision=this.transportRevision; const epoch=this.epoch,powerEpoch=this.powerEpoch; const snapshot = await this.snapshot();
     if (!this.matches(event) || epoch !== this.epoch) return;
+    if(!demandCurrent()){await failure('侧栏读取已暂停，请重新读取后操作');return;}
     if (powerEpoch!==this.powerEpoch) { await failure('状态已变化，请重新读取后操作'); return; }
     if (!snapshot) return;
     const fanMutation = command === 'fan.setEnabled' || command === 'fan.setPreset' || command === 'fan.setChoice';
@@ -621,12 +626,13 @@ export class ReadOnlyMirrorRelay {
     this.mutationBusy = true; client.highest = sequence;
     const receipt = Promise.resolve().then(async () => {
       try {
+        if(!demandCurrent())return {type:'reply',runId:event.runId,id:request.id,ok:false,error:'侧栏读取已暂停，请重新读取后操作'};
         checkpoint();
         const result = await this.deps.execute!(command,structuredClone(args) as Record<string,unknown>,
           {generation:snapshot.generation,revision:snapshot.revision,gameIdentity:command === 'performance.setControls'||command === 'game.setField'||command === 'frame.setField'||command === 'global.setField' ? snapshot.game?.identity??'' : undefined,gameAdmission:command === 'game.setField' ? this.gameAdmissions.get(snapshot) : undefined,controlAdmission:this.controlAdmissions.get(snapshot),nativePeer,checkpoint,readPower});
         return {type:'reply',runId:event.runId,id:request.id,ok:true,result,notice:result.notice};
       } catch(error) {
-        const sourceChanged=['GAME_MIRROR_SOURCE_CHANGED','PERFORMANCE_MIRROR_SOURCE_CHANGED'].includes(String((error as {message?:unknown})?.message));
+        const sourceChanged=['GAME_MIRROR_SOURCE_CHANGED','PERFORMANCE_MIRROR_SOURCE_CHANGED','FRAME_MIRROR_SOURCE_CHANGED'].includes(String((error as {message?:unknown})?.message));
         return {type:'reply',runId:event.runId,id:request.id,ok:false,error:sourceChanged
           ? 'YMCC 原方案已变化；未保存，请查看更新后的侧栏再选择，不自动重试'
           : '镜像操作未确认；请查看 YMCC 当前状态，不自动重放'};

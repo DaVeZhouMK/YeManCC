@@ -94,7 +94,7 @@ export const fs = {
   sha256File: (path: string) => invoke<string>('fs.sha256File', { path }, { timeoutMs: 15000 }),
   readDir: (path: string, options?: { timeoutMs?: number; signal?: AbortSignal; powerScope?: SharedPowerWriteScope }) =>
     invoke<any[]>('fs.readDir', { path, ...(options?.powerScope?{powerScope:options.powerScope}:{}) }, options),
-  stat: (path: string) => invoke<any>('fs.stat', { path }),
+  stat: (path: string, options?: { allowMissing?: boolean }) => invoke<any>('fs.stat', { path, ...(options?.allowMissing ? { allowMissing: true } : {}) }),
   mkdir: (path: string, timeoutMs?: number, options: BootPreferenceWrite & {
     powerScope?: SharedPowerWriteScope; powerPublicationRevision?: number;
   } = {}) => {
@@ -241,7 +241,7 @@ export const shell = {
   },
   readCleanupCompletion: (receipt: ShellCleanupReceipt, signal?:AbortSignal) => invoke<{completed:boolean;disposition:ShellCleanupDisposition}>('shell.readCleanupCompletion', receipt, {timeoutMs:3000,signal}),
   pendingCleanupCompletions: (signal?:AbortSignal) => invoke<PendingShellCleanup[]>('shell.pendingCleanupCompletions', {}, {timeoutMs:3000,signal}),
-  open: (url: string, permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>, options?: { timeoutMs: number }) =>
+  open: (url: string, permit: Pick<NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>, 'wire' | 'current'>, options?: { timeoutMs: number }) =>
     permit.current() ? invoke<boolean>('shell.open', { url, ...permit.wire }, options) : Promise.resolve(false),
   execute: (program: string, args: string[] = [], bootContext?: MouseBootContext,
     permit?: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>) =>
@@ -278,6 +278,7 @@ export interface RtssStopIfNoGameResult {
 
 export interface RtssReloadResult {
   ok: boolean;
+  profileDispatchCompleted?: boolean;
   error?: string;
   win32Error?: number;
   path?: string;
@@ -310,10 +311,11 @@ export const rtss = {
   setAffinityExact: (pid: number, processCreated: string, path: string) => invoke<{
     ok: boolean; matched: boolean; applied: boolean; error: number; reason: string;
   }>('rtss.setAffinityExact', { pid, processCreated, path }, { timeoutMs: 5000 }),
-  reloadProfiles: (dllPath: string, options:RtssOverlayWrite & {refreshFrameLimitUi?:boolean;requireFrameLimitUi?:boolean}) => {
+  reloadProfiles: (dllPath: string, options:RtssOverlayWrite & {refreshFrameLimitUi?:boolean;requireFrameLimitUi?:boolean;requestedFrameLimitFps?:number}) => {
     const submitted=captureBootPreferenceWrite(options);
     return invoke<RtssReloadResult>('rtss.reloadProfiles', { dllPath,
       ...(options.refreshFrameLimitUi?{refreshFrameLimitUi:true,requireFrameLimitUi:options.requireFrameLimitUi===true}:{}),
+      ...(options.refreshFrameLimitUi&&options.requestedFrameLimitFps!==undefined?{requestedFrameLimitFps:options.requestedFrameLimitFps}:{}),
       ...(submitted.bootContext?{origin:submitted.origin,bootContext:submitted.bootContext}:{}),
       powerScope:options.powerScope,powerPublicationRevision:options.powerPublicationRevision });
   },

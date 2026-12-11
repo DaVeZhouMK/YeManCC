@@ -100,7 +100,19 @@ try{
  await scenario('summon-restart',()=>{emit('ipc:gamepad.summon');restart();},rows=>check('summon-and-restart-returned-mirror-owner',resultFor(rows,'gamepad-summon','summon')?.owner==='ymcc-frontend'&&resultFor(rows,'gamepad-restart','summon')?.owner==='ymcc-frontend'));
  await scenario('physical-only-blur',()=>emit('ipc:window.blur'),rows=>check('physical-only-blur-does-not-invent-stop-result',rows.length===0));
  await scenario('overlay-blur',()=>{emit('ipc:window.overlayPresentation',{active:true,session:'1'});emit('ipc:window.blur');},rows=>check('overlay-blur-keeps-original-early-return',rows.length===0));
- await scenario('strict-blur',()=>{emit('ipc:window.overlayPresentation',{active:false});emit('input:motion-telemetry',{hostFrame:{hostActive:true,firstFrame:true}});emit('ipc:window.blur');},rows=>check('admitted-target-blur-retains-original-stop',resultFor(rows,'clear-summon-state','stop')?.owner==='none'));
+ if(sharedWake)await scenario('host-blur-crossed-shared-power-scope',()=>{
+   emit('ipc:window.overlayPresentation',{active:false});
+   const active={hostActive:true,firstFrame:true};
+   const oldScope=sharedPower.sharedPowerWriteScope(sharedPower.getSharedPowerLifecycle());
+   assert(oldScope);
+   emit('input:motion-telemetry',{hostFrame:active,inputReceiptPowerScope:oldScope});
+   setPower({gamepadUiRestart:false});
+   const currentScope=sharedPower.sharedPowerWriteScope(sharedPower.getSharedPowerLifecycle());
+   assert(currentScope&&oldScope[2]!==currentScope[2]);
+   emit('input:motion-telemetry',{hostFrame:active,inputReceiptPowerScope:oldScope});
+   emit('ipc:window.blur');
+ },rows=>check('retired-target-does-not-close-current-summon-on-blur',!resultFor(rows,'clear-summon-state','stop')&&activeOwner?.snapshot().owner==='ymcc-frontend'));
+ await scenario('strict-blur',()=>{emit('ipc:window.overlayPresentation',{active:false});emit('input:motion-telemetry',{hostFrame:{hostActive:true,firstFrame:true},inputReceiptPowerScope:sharedPower.sharedPowerWriteScope(sharedPower.getSharedPowerLifecycle())});emit('ipc:window.blur');},rows=>check('admitted-target-blur-retains-original-stop',resultFor(rows,'clear-summon-state','stop')?.owner==='none'));
  await scenario('crash-both-events',()=>{emit('ipc:input-host.crash');emit('input-host:crash');},rows=>check('both-original-crash-events-get-returned-state',rows.filter(q=>isAfter(q)&&q.trigger==='input-host-crash'&&q.owner==='none').length===2));
  await scenario('remove-insert',()=>{emit('native-pad-removed');emit('native-pad-added');},rows=>{
    const removed=resultFor(rows,'native-pad-removed','source-removed'),inserted=resultFor(rows,'native-pad-added','source-inserted');

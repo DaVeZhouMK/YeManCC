@@ -1,4 +1,5 @@
 import { readonly, shallowReactive } from 'vue';
+import type { PredownloadWritePermit } from './updatePredownloadScheduler';
 /** UI seam only. A later provider must reuse the existing update manager's
  * download/validation ownership and must never install as a side effect. */
 export interface UpdatePredownloadSnapshot {
@@ -10,7 +11,7 @@ export interface UpdatePredownloadSnapshot {
 }
 export interface UpdatePredownloadProvider {
   read():Promise<UpdatePredownloadSnapshot>;
-  setEnabled(enabled:boolean):Promise<UpdatePredownloadSnapshot>;
+  setEnabled(enabled:boolean, permit?:PredownloadWritePermit):Promise<UpdatePredownloadSnapshot>;
   subscribe?(listener:(snapshot:UpdatePredownloadSnapshot)=>void):()=>void;
 }
 const state=shallowReactive({available:false,busy:false,enabled:false,phase:'unavailable' as UpdatePredownloadSnapshot['phase']|'unavailable',version:'',percent:0,message:'待接入'});
@@ -35,16 +36,17 @@ export function registerUpdatePredownloadProvider(next:UpdatePredownloadProvider
  void Promise.resolve().then(()=>next.read()).then(snapshot=>{if(ticket===epoch && readingRevision===statusRevision)accept(snapshot);}).catch(error=>{if(ticket===epoch && readingRevision===statusRevision){state.phase='failed';state.message=String(error instanceof Error?error.message:error);}}).finally(()=>{if(ticket===epoch)state.busy=false;});
  return()=>{if(ticket!==epoch)return;epoch++;provider=null;try{stop?.();}finally{Object.assign(state,{available:false,busy:false,enabled:false,phase:'unavailable',version:'',percent:0,message:'待接入'});}};
 }
-export async function setUpdatePredownloadEnabled(enabled:boolean):Promise<boolean> {
+export async function setUpdatePredownloadEnabled(enabled:boolean, permit?:PredownloadWritePermit):Promise<boolean> {
+ if(permit?.current()===false)return false;
  const current=provider,ticket=epoch;if(!current||!state.available)throw new Error('后台预下载尚未接入');if(state.busy)return false;
  state.busy=true;const writingRevision=statusRevision;
  try{
-  const result=await current.setEnabled(enabled);
-  if(ticket!==epoch)return false;
+  const result=await current.setEnabled(enabled,permit);
+  if(ticket!==epoch||permit?.current()===false)return false;
   if(writingRevision===statusRevision)accept(result);
   // A provider may publish its saved state before resolving the same request.
   return result?.enabled===enabled&&state.enabled===enabled;
  }
- catch(error){if(ticket===epoch && writingRevision===statusRevision){state.phase='failed';state.message=String(error instanceof Error?error.message:error);}throw error;}
+ catch(error){if(ticket!==epoch||permit?.current()===false)return false;if(writingRevision===statusRevision){state.phase='failed';state.message=String(error instanceof Error?error.message:error);}throw error;}
  finally{if(ticket===epoch)state.busy=false;}
 }

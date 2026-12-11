@@ -1,6 +1,6 @@
 import { watch } from 'vue';
 import { invoke, isNativeRuntime } from './ipc';
-import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, requestSharedPowerLifecycleReconcile, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, requestSharedPowerLifecycleReconcile, sharedPowerWriteScope } from './powerLifecycleState';
 import { APP_VERSION } from '@/version';
 import { ensureUpdateManager, refreshAdoptedUpdate, checkForUpdate, prepareUpdate, cancelBackgroundUpdate, updateInfo, updateSnapshot, probeBackgroundSuccessor, restoreBackgroundTarget, setBackgroundGamePaused, updateCacheState } from './updateManager';
 import { validateUpdateManifest } from './yeman';
@@ -32,13 +32,8 @@ export function startUpdatePredownload(): { stop(): void } {
     };
   }
   function captureWritePermit(): PredownloadWritePermit | null {
-    const power = getSharedPowerLifecycle(), powerScope = sharedPowerWriteScope(power), key = sharedPowerOperationKey(power);
-    const powerPublicationRevision = power?.publicationRevision;
-    if (!powerScope || !key || powerPublicationRevision === undefined || !Number.isSafeInteger(powerPublicationRevision) || powerPublicationRevision < 0) return null;
-    return { wire: { powerScope, powerPublicationRevision }, current: () => {
-      const live = getSharedPowerLifecycle();
-      return !ended && sharedPowerOperationKey(live) === key && live?.publicationRevision === powerPublicationRevision;
-    } };
+    const permit = captureSharedPowerPublicationPermit();
+    return permit && { wire: permit.wire, current: () => !ended && permit.current() };
   }
   const writePolicy = <T>(command: string, args: Record<string, unknown>, permit?: PredownloadWritePermit) => {
     if (!permit?.current()) return Promise.reject(new Error('电源状态已变化，后台更新写入未确认'));
@@ -55,7 +50,7 @@ export function startUpdatePredownload(): { stop(): void } {
   };
   const idleEvidence=()=>isSharedPowerLifecycleAdmitted(getSharedPowerLifecycle())&&isPolicyGameCurrent()&&!getPolicyGame();
   const canRun=()=>!updateCacheState.busy&&admission&&idleEvidence();
-  const canProbeSuccessor=()=>canRun()&&updatePredownloadState.enabled&&navigator.onLine!==false&&
+  const canProbeSuccessor=():boolean=>canRun()&&scheduler.hasEnabledPolicy()&&navigator.onLine!==false&&
     ['downloading','validating'].includes(updateSnapshot.phase || '');
   function refreshAdopted(): Promise<void | 'retired'> {
     const { operationId, phase, installerActive } = updateSnapshot;
@@ -126,7 +121,7 @@ export function startUpdatePredownload(): { stop(): void } {
     if (!updateCacheState.busy) scheduler.wake();
   }, { flush: 'sync' });
   const stopProbeState = watch(
-    () => [updateSnapshot.installerActive, updateSnapshot.phase, updateCacheState.busy, updatePredownloadState.enabled],
+    () => [updateSnapshot.installerActive, updateSnapshot.phase, updateCacheState.busy, updatePredownloadState.enabled, updatePredownloadState.busy],
     reconcileProbe, { flush: 'sync' },
   );
   let activityRevision=0;
@@ -264,6 +259,7 @@ export function startUpdatePredownload(): { stop(): void } {
     }
   },{observeSuspendSerial:true,observeNotificationSequence:true,onReadyRecheck:()=>{
     if(ended||suspending)return;
+    scheduler.wakeInitialization();
     if(retryActivityPolicy)void retryActivityPolicy(true);
     else retainActivityReady?.();
   }});
@@ -303,7 +299,7 @@ export function startUpdatePredownload(): { stop(): void } {
       }
       if(current()&&canProbeSuccessor()&&permit?.current()){
         const reader=successorManifestRead=new AbortController();
-        try{await probeBackgroundSuccessor(permit,current,reader.signal);}
+        try{await probeBackgroundSuccessor(permit,()=>current()&&scheduler.hasEnabledPolicy(),reader.signal);}
         finally{if(successorManifestRead===reader)successorManifestRead=null;}
       }
     }catch{/* Failed probe cannot cancel a healthy transfer. */}

@@ -6,8 +6,10 @@ import assert from 'node:assert/strict';
 const hash=bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
 
 export function assertPreHostBatchSelection(batch,expectedSelections,directedWin5){
-    if(directedWin5)assert.deepEqual(expectedSelections,['win5-return-exit2'],'Exact directed Win5 selection required');
-    else assert(Array.isArray(expectedSelections)&&expectedSelections.length===9&&new Set(expectedSelections).size===9&&!expectedSelections.includes('win5-return-exit2'),'Exact original nine selections required');
+    const win5Selections=['win5-return-exit2','win5-return-veto','win5-switch-veto'];
+    if(directedWin5)assert(Array.isArray(expectedSelections)&&expectedSelections.length===1&&
+        win5Selections.includes(expectedSelections[0]),'Exact directed Win5 selection required');
+    else assert(Array.isArray(expectedSelections)&&expectedSelections.length===9&&new Set(expectedSelections).size===9&&!expectedSelections.some(item=>win5Selections.includes(item)),'Exact original nine selections required');
     assert(batch.passed&&batch.error===null&&batch.notRun.length===0&&batch.incompleteStartedCases.length===0,'Incomplete pre-Host batch');
     assert.deepEqual(batch.selectedCases,expectedSelections,'Pre-Host selected cases differ');
     assert.deepEqual(batch.startedCases,expectedSelections,'Pre-Host started cases differ');

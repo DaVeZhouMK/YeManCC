@@ -15,7 +15,7 @@ export const supportingFunctions=[
   'legionMotionHardwareAdmitted','legionMotionCollectionAdmitted','legionMotionIdentityAdmitted',
   'legionMotionStableIdentity','legionMotionSelectedIdentityChanging',
   'legionMotionSourceForSelectedLocked','legionMotionPublish','legionMotionSnapshot',
-  'legionMotionSubmissionCurrent','inputCaptureControllerCalibration',
+  'legionMotionSubmissionCurrent','inputCaptureControllerCalibration','inputCaptureControllerCalibrationStamp',
   'inputCaptureLegionMotionSessionRevoke','inputCaptureLegionMotion',
 ];
 export function endBody(text,start){
@@ -42,13 +42,14 @@ function region(text,symbol,kind,start,end){const code=text.slice(start,end);ret
   startLine:text.slice(0,start).split('\n').length,endLine:text.slice(0,end).split('\n').length,
   startUtf8Byte:Buffer.byteLength(text.slice(0,start)),endUtf8ByteExclusive:Buffer.byteLength(text.slice(0,end))};}
 export function extract(text,symbol,kind='function',required=true){
-  const regex=kind==='struct'?new RegExp('^struct '+symbol+'\\s*\\{','gm'):
+  const regex=kind==='struct'?new RegExp('^struct '+symbol+'(?:\\s*:[^\\{;]+)?\\s*\\{','gm'):
+    kind==='class'?new RegExp('^class '+symbol+'\\s*\\{','gm'):
     new RegExp('^static\\s+(?:(?![;{}])[\\s\\S])*?\\b'+symbol+'\\s*\\(','gm');
   const found=[];
   for(const match of text.matchAll(regex)){
     const open=text.indexOf('{',match.index),semi=text.indexOf(';',match.index);
     if(open<0||(semi>=0&&semi<open))continue;
-    let end=endBody(text,open);if(kind==='struct'){assert.equal(text[end],';');++end;}
+    let end=endBody(text,open);if(kind==='struct'||kind==='class'){assert.equal(text[end],';');++end;}
     found.push(region(text,symbol,kind,match.index,end));
   }
   assert(found.length<=1,'Ambiguous actual source definition: '+symbol);
@@ -65,11 +66,17 @@ function ipcRegion(text,operation){
   const open=text.indexOf('{',text.indexOf('-> json',start));
   return region(text,operation,'ipc-source-only',start,endBody(text,open));
 }
-export function freeze(repo,out){
+export function freeze(repo,out,{reuseParentMainSnapshot=false}={}){
   const mainBytes=fs.readFileSync(path.join(repo,'native/main.cpp')),text=mainBytes.toString('utf8');
   const entries=[...supportingFunctions,...requiredFunctions].map(name=>extract(text,name,'function',false)).filter(Boolean);
   const missingFunctions=requiredFunctions.filter(name=>!entries.some(e=>e.symbol===name));
   const identity=extract(text,'HidHidePhysicalIdentity','struct');entries.push(identity);
+  const powerTypes=[extract(text,'PowerWriteAdmissionRejected','struct'),extract(text,'PowerPolicyWriteScope','class')];
+  entries.push(...powerTypes);
+  const powerPrototypes=['captureSharedPowerLifecycle','sharedPowerLifecycleCurrent','observeSharedPowerRevocation'].map(name=>{
+    const matches=[...text.matchAll(new RegExp('^static[^\\r\\n;]*\\b'+name+'\\s*\\([^;\\r\\n]*;','gm'))];
+    assert.equal(matches.length,1,'Shared-power prototype '+name);return matches[0][0];
+  });
   const constants=[];
   for(const name of ['kLegionBackPids','kLegionSPids','kLegionGyroSide','g_legionMotionEpochStartedAt']){
     const matches=[...text.matchAll(new RegExp('^static[^\\r\\n]*\\b'+name+'(?:\\[\\])?\\s*(?:=|\\{)[^;]*;','gm'))];
@@ -87,17 +94,27 @@ export function freeze(repo,out){
   const result=uiEntries.find(e=>e.symbol==='gyro.calibrate.result');
   const expression=/const saved = ([^;\r\n]+);/.exec(result.code);
   const savedExpression=expression?.[1]||null; // UI ownership is external; capture only, do not gate native tests.
-  fs.writeFileSync(path.join(out,'main.cpp.snapshot'),mainBytes);fs.writeFileSync(path.join(out,'GyroMotionView.vue.snapshot'),uiBytes);
+  const sourceSnapshot=reuseParentMainSnapshot?'../main.cpp.snapshot':'main.cpp.snapshot';
+  const snapshot=path.resolve(out,sourceSnapshot);
+  if(reuseParentMainSnapshot){
+    const file=fs.lstatSync(snapshot);
+    assert(file.isFile()&&!file.isSymbolicLink(),'Expected regular parent main snapshot');
+    assert.equal(fs.realpathSync(snapshot).toLowerCase(),snapshot.toLowerCase(),'Parent main snapshot path was redirected');
+    assert(fs.readFileSync(snapshot).equals(mainBytes),'Production changed before binding UI evidence');
+  }else{
+    fs.writeFileSync(snapshot,mainBytes,{flag:'wx'});
+  }
+  fs.writeFileSync(path.join(out,'GyroMotionView.vue.snapshot'),uiBytes);
   for(const [name,items] of [['actual-functions',entries],['source-anchors',anchors],['ui-anchors',uiEntries]]){
     fs.mkdirSync(path.join(out,name));for(const e of items)fs.writeFileSync(path.join(out,name,e.symbol+'.txt'),e.code);
   }
   const functions=entries.filter(e=>e.kind==='function');
   // Bodies are untouched. This is an extraction artifact, not a runnable stand-in.
   fs.writeFileSync(path.join(out,'production_functions.generated.h'),functions.map(e=>e.code).join('\n\n')+'\n');
-  fs.writeFileSync(path.join(out,'production_types.generated.h'),identity.code+'\n');
+  fs.writeFileSync(path.join(out,'production_types.generated.h'),powerPrototypes.join('\n')+'\n\n'+identity.code+'\n\n'+powerTypes.map(e=>e.code).join('\n\n')+'\n');
   fs.writeFileSync(path.join(out,'production_constants.generated.h'),constants.map(e=>e.code).join('\n')+'\n');
   const discoveredCalibrationHeaders=[...text.matchAll(/^#include\s+"([^"]*calibration[^"]*\.h)"/gm)].map(m=>m[1]);
-  const binding={source:'native/main.cpp',sourceSha256:sha(mainBytes),sourceBytes:mainBytes.length,
+  const binding={source:'native/main.cpp',sourceSnapshot,sourceSha256:sha(mainBytes),sourceBytes:mainBytes.length,
     requiredFunctions,missingFunctions,availableMethods:functions.length,
     functionsAndTypes:entries.map(({code,...e})=>e),constants:constants.map(({code,...e})=>e),
     anchors:anchors.map(({code,...e})=>e),uiSource:'src/views/GyroMotionView.vue',uiSourceSha256:sha(uiBytes),

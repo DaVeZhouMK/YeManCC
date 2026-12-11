@@ -6,6 +6,7 @@
 #include <atomic>
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <limits>
@@ -14,12 +15,14 @@
 #include <iostream>
 #include "input_shortcut_toggle.h"
 #include "input_startup_policy.h"
+#include "input_host_shared_power.h"
 using json=nlohmann::json;
 static ULONGLONG fixtureTick=1000;
 static ULONGLONG testNow(){return fixtureTick;}
 #define GetTickCount64 testNow
 static std::vector<json> events;
-static void appendNativeLifecycleLog(const char* event,json data){data["event"]=event;events.push_back(std::move(data));}
+static std::function<void(const char*)> fixtureLogHook;
+static void appendNativeLifecycleLog(const char* event,json data){data["event"]=event;events.push_back(std::move(data));if(fixtureLogHook)fixtureLogHook(event);}
 static void appendDomainLog(const char*,const char* event,json data){appendNativeLifecycleLog(event,std::move(data));}
 static std::string W2U(const std::wstring& s){return {s.begin(),s.end()};}
 static std::wstring U2W(const std::string& s){return {s.begin(),s.end()};}
@@ -30,6 +33,15 @@ static bool g_inputCaptureSensorsSuspended=false;
 enum class PowerLifecycle{Ready,Suspended};
 static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static std::atomic<bool> g_inputReady{true};
+static ymcc::sleeppower::RevocationMirrors fixturePowerMirrors;
+static std::atomic<std::shared_ptr<ymcc::inputHost::sharedPower::Scope>> g_sensorActivePower;
+static UINT64 fixturePublication=1;
+static int __cdecl readFixturePower(ymcc::sleeppower::SharedPowerV1* out,uint32_t size){
+ if(!out||size<sizeof(*out))return 0;
+ *out={};out->generation=7;out->publicationRevision=fixturePublication;out->flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;return 1;
+}
+static void replaceFixturePower(){fixturePowerMirrors.revoke();g_sensorActivePower.store(ymcc::inputHost::sharedPower::Scope::create(&readFixturePower,fixturePowerMirrors,true,ymcc::inputHost::sharedPower::Use::Lifecycle));}
+static bool inputCaptureSensorStopRequested(){return g_inputCaptureSensorsSuspended||g_powerLifecycle!=PowerLifecycle::Ready;}
 // PRODUCTION_META
 static InputCaptureSensorMeta fixtureMeta;
 static InputCaptureSensorMeta inputCaptureSensorMetaSnapshot(){return fixtureMeta;}
@@ -40,18 +52,23 @@ static bool machineIsRogAllyFamily(){return fixtureRog;}
 static CONFIGRET testLocate(DEVINST* p,DEVINSTID_W,ULONG){++fixtureLocateCalls;*p=1;return fixtureLocateResult;}
 static CONFIGRET testDisable(DEVINST,ULONG){++disables;return fixtureDisableResult;}
 static CONFIGRET testEnable(DEVINST,ULONG){++enables;return fixtureEnableResult;}
-static void testSleep(DWORD ms){fixtureTick+=ms;}
+static std::function<void(DWORD)> fixtureSleepHook;
+static void testSleep(DWORD ms){fixtureTick+=ms;if(fixtureSleepHook)fixtureSleepHook(ms);}
 #define CM_Locate_DevNodeW testLocate
 #define CM_Disable_DevNode testDisable
 #define CM_Enable_DevNode testEnable
 #define Sleep testSleep
-static void inputCaptureStartWinRtSensorsImpl(){++rebuilds;const auto gen=g_inputCaptureSink->activeBindingGeneration.load()+1;g_inputCaptureSink->ResetSamples();g_inputCaptureSink->SetBindingGeneration(gen);}
+static void inputCaptureStartWinRtSensorsImpl(const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& power){
+ if(power!=g_sensorActivePower.load()||!power||!power->current())throw std::runtime_error("rebuild did not carry original current scope");
+ ++rebuilds;const auto gen=g_inputCaptureSink->activeBindingGeneration.load()+1;g_inputCaptureSink->ResetSamples();g_inputCaptureSink->SetBindingGeneration(gen);
+}
 static std::string ascii_lower(std::string v);
 // PRODUCTION_JUDGE
 static unsigned checks=0;
 static void check(bool ok,const std::string& name){++checks;if(!ok)throw std::runtime_error(name);}
 static const json* findEvent(const char* name){for(auto it=events.rbegin();it!=events.rend();++it)if((*it)["event"]==name)return &*it;return nullptr;}
 static void reset(const char* family="winrt",UINT32 interval=10,const char* device="\\\\?\\ACPI#BOSC0200#1#{sensor}",bool rog=true){
+ fixtureLogHook={};fixtureSleepHook={};fixturePublication=1;replaceFixturePower();
  g_gyroJudgeTaskEnabled.store(false);g_gyroJudgeTaskEpoch.fetch_add(1);inputCaptureSensorHighMagKeepaliveStep();
  fixtureLocateResult=fixtureDisableResult=fixtureEnableResult=CR_SUCCESS;fixtureLocateCalls=0;
  fixtureTick=1000;events.clear();disables=enables=rebuilds=0;g_sensorRebindCount=0;fixtureRog=rog;
@@ -143,6 +160,18 @@ int main(){try{
     "no instance skip keeps unknown code distinct from API success zero");
  check(fixtureLocateCalls==0&&disables==0&&enables==0&&rebuilds==1&&(*skipped)["pnpReset"]==false,
     "skip emits existing fallback result without an extra PnP call");
+ reset();fixtureLogHook=[](const char* event){if(std::string_view(event)=="gyro-pnp-rearm-start")replaceFixturePower();};
+ failInitialAndMove();
+ check(fixtureLocateCalls==1&&disables==0&&enables==0&&rebuilds==0&&!findEvent("gyro-judge-rearm"),"same-generation revocation just before disable blocks device mutation and rebuild");
+ reset();fixtureSleepHook=[](DWORD ms){if(ms==1000)replaceFixturePower();};
+ failInitialAndMove();
+ check(disables==1&&enables==1&&rebuilds==0&&!findEvent("gyro-judge-rearm"),"revocation after successful disable still enables but forbids reconstruction and verdict");
+ reset();fixtureSleepHook=[](DWORD ms){if(ms==1000)++fixturePublication;};
+ failInitialAndMove();
+ check(disables==1&&enables==1&&rebuilds==1&&findEvent("gyro-judge-rearm"),"publication-only refresh preserves original repair admission");
+ reset();replaceFixturePower();inputCaptureSensorHighMagKeepaliveStep();
+ check(findEvent("gyro-judge-verdict")&&findEvent("gyro-judge-verdict")->value("reason","")=="sensor-power-scope-changed"&&disables==0,
+    "same-generation successor cannot complete the old observation");
  std::cout<<json{{"status","pass"},{"checks",checks},{"selection","pnp-evidence"},{"deviceIo",false}}.dump()<<std::endl;return 0;
 #endif
 #ifdef YMCC_CADENCE_HIGH_RATE_ONLY
@@ -171,7 +200,7 @@ int main(){try{
  check(findEvent("gyro-judge-skipped")&&findEvent("gyro-judge-skipped")->value("reason","")=="rog-only-policy","GPD/other families explicitly skip the ROG-only task");
  check(!g_gyroJudgeTaskEnabled&&!findEvent("gyro-judge-observe")&&disables==0&&rebuilds==0,"non-ROG high-rate motion never starts observation or repair");
  check(g_inputCaptureSink->gyroSequence>10000,"non-ROG raw motion delivery stays live after skipping the workaround");
- check(!inputCapturePnPReArmSensorDevice()&&disables==0&&enables==0,"non-ROG cannot invoke Bosch PnP even with the same sensor ID");
+ check(!inputCapturePnPReArmSensorDevice(nullptr,[]{return true;})&&disables==0&&enables==0,"non-ROG cannot invoke Bosch PnP even with the same sensor ID");
  activationCases();statusCases();
  const auto bootParams=ymcc::startupGyroPresetParams("fps",json{{"fps",{{"motionMode","off"},{"motionTrigger",""}}}});check(!admitted(bootParams)&&admitted(bootParams,true),"cold-start malformed held preset uses the same LT safety fallback");
  std::cout<<json{{"status","pass"},{"checks",checks},{"deviceIo",false},{"actualNativeConsumers",true}}.dump()<<std::endl;return 0;

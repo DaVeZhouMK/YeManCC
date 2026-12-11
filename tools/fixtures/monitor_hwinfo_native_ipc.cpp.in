@@ -44,7 +44,7 @@ static void ipc_on(const std::string& key,IpcFn fn){registered={key,std::move(fn
 static struct {int family=0;} g_machineIdentity;
 static std::string ymccFamilyName(int){return {};}
 // ASYNC_PREDICATE
-static IpcFn bind(){const auto* it=&registered;const auto& cmd=it->first;
+static IpcFn bind(){const auto* it=&registered;const auto& cmd=it->first; [[maybe_unused]] IpcFn vibration,receiverBound;
 // SELECT
     return fn;
 }

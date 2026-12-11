@@ -47,7 +47,7 @@ const writeJson=(name,value)=>fs.writeFileSync(path.join(run,name),JSON.stringif
 const sourceInputs={current:load(opts.current)};if(opts.baseline)sourceInputs.baseline=load(opts.baseline);
 const extracted=Object.fromEntries(Object.entries(sourceInputs).map(([name,s])=>[name,extractSource(s)]));
 const template=load(path.join(repo,'tools/fixtures/xinput_slot_identity_query_commit_fixture.cpp'));
-const deps=['deps/json/json.hpp','native/touch_haptic_dispatch.h','native/xinput_identity_refresh_policy.h'].map(f=>load(path.join(repo,f)));
+const deps=['deps/json/json.hpp','native/touch_haptic_dispatch.h','native/sleep_power_state.h','native/xinput_identity_refresh_policy.h'].map(f=>load(path.join(repo,f)));
 for(const name of ["HcControllerFeedbackCapabilityCatalog.h","HcControllerFeedbackCapabilityCatalog.generated.h"])deps.push(load(path.join(repo,'capabilities',name)));
 const inc=path.join(run,'extracted');fs.mkdirSync(inc,{recursive:true});for(const d of deps)fs.writeFileSync(path.join(inc,path.basename(d.file)),d.bytes);
 for(const [variant,x]of Object.entries(extracted))for(const r of x.ranges)fs.writeFileSync(path.join(inc,variant+'-'+r.name.replace(/[^a-zA-Z0-9_-]/g,'_')+'.txt'),r.code);

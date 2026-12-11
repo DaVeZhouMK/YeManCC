@@ -1,6 +1,18 @@
 // Browser IO is a closed memory boundary. Actual Vue controls and gamepad engine stay intact.
 export * from './runtimePorts';
 import {calls,record,copy,settings,state,invoke as invokeRuntimePort,updateSettings as updateRuntimeSettings} from './runtimePorts';
+import {captureSharedPowerPublicationPermit,getSharedPowerLifecycle,sharedPowerWriteScope} from '@/bridge/powerLifecycleState';
+export function captureTaskBatchPower(signal?:AbortSignal){
+ const permit=captureSharedPowerPublicationPermit();
+ if(!permit)throw Error('No fixture power permit');
+ const check=()=>{if(signal?.aborted||!permit.current())throw Error('Fixture power permit retired');};
+ check();
+ return {powerScope:permit.wire.powerScope,publicationRevision:permit.wire.powerPublicationRevision,check,async confirm(){check();}};
+}
+export function bindScheduledTaskPower(power:ReturnType<typeof captureTaskBatchPower>,revision=power.publicationRevision){
+ const check=()=>{power.check();if(power.publicationRevision!==revision)throw Error('Wrong fixture power publication');};
+ return {...power,check,async confirm(){check();await power.confirm();check();}};
+}
 // The page begins after the separately exercised startup pass has disabled the shortcut.
 state.gameBarControllerWindows=0;
 export const registry={
@@ -53,6 +65,7 @@ export const chooseFolder=async()=>{};
 export const togglePlay=async()=>{};
 export const refreshGameStatus=async()=>null;
 export const refreshGameStatusStrict=async()=>null;
+export const refreshSummonedGameStatus=async()=>null;
 export const subscribeGameStatus=()=>()=>{};
 export const detectedGameName=(game:any)=>game?.name||'';
 export const detectGame=async()=>null;

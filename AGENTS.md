@@ -1,3 +1,5 @@
+YMCC AI 工程任务先读 `docs/ai-task-entry.md`。
+
 <!-- YMCC-WIN5-FSE-NATIVE-ISOLATION-READER-20261118 -->
 Win5 160503日志两次同浮层开普通隔离停WM_INPUT、关后恢复且前端翻页完成；虚拟disabled/无Host。仅Win5+唯一XboxFSE+虚拟OFF+普通隔离准入精确同XUSB/root共享只读OVERLAPPED，复用OEM取消终结与OemIo债务；UI逐帧/BUS不抢完成，真实neutral优先旧Raw，旧UI缓存不覆UP，虚拟意图/保护/yield优先。新增3隔离HID头及common/main/旧scope局部接线；非FSE不打开新句柄。
 原最小夹具297项PASS，全部原FAIL保留；固定主线TestExport整包通过，Native7dbf9175/Exportba872f11，ZIP9bf7672f/113406988B在Deliverables/Win5-Xbox全屏隔离修复-20261118。权威Testing/YMCC/Evidence/XboxFseIsolationBuild-20261118/{修复说明.md,DELIVERY-VERIFICATION.json,FIX-HUNKS-STILL-IN-MAINLINE.json,publish-attempt-006.log}。后续虚拟fallback并行改动不追入此固定包；本方6段main修复仍exact。未部署、设备、Steam或睡眠动作；真机YMCC持续可控/游戏不漏/关闭归还仍待验，总目标ACTIVE。

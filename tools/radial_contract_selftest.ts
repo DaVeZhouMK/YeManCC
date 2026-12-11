@@ -2,6 +2,7 @@ import { radialItemIcon } from '../src/radial/presentation';
 import { ICONS } from '../src/icons';
 import assert from 'node:assert/strict';
 import { ACTIONS, defaultRadialSettings, normalizeRadialSettings } from '../src/radial/model';
+import { LEVEL_ARC, levelArcPoint, levelArcValue, normalizeRadialLevels } from '../src/radial/levels';
 import { WHEEL, primarySectors, childSectors, contains, hit, RadialSelection, dialValue, sector } from '../src/radial/geometry';
 let cases=0;const check=(value:unknown,message:string)=>{assert.ok(value,message);cases++;};
 const defaults=defaultRadialSettings().pages[0].items;check(defaults[6].action==='fan','default north position is fan Off plus three presets');check(defaults.flatMap(item=>[item,...(item.children??[])]).filter(item=>item.action==='windows.browser').length===1,'default menu exposes one browser');check(!ACTIONS.some(action=>action.value==='fan.control'),'ephemeral fan choices cannot be persisted');
@@ -72,6 +73,18 @@ for(const action of ACTIONS)check(!!ICONS[radialItemIcon({id:'icon-check',label:
 check(radialItemIcon({id:'legacy-tdp',label:'TDP',action:'tdp',enabled:true})==='gauge'&&radialItemIcon({id:'schedule',label:'性能调度',action:'page.schedule',enabled:true})==='gauge','TDP and performance use the local performance-page icon');
 
 check(radialItemIcon({id:'pages',label:'性能调度',action:'submenu',enabled:true,children:[{id:'runtime',label:'TDP',action:'performance.control',enabled:true}]})==='gauge','expanded performance group keeps the original local performance icon');
-console.log(JSON.stringify({pass:true,cases,productModules:['src/radial/model.ts','src/radial/geometry.ts'],hardwareValidated:false}));
+const withLevels=structuredClone(config);
+withLevels.pages[0].items[0].action='system.volume';
+withLevels.pages[0].items[1].children![0].action='display.brightness';
+const roundTrip=normalizeRadialSettings(JSON.parse(JSON.stringify(withLevels))).pages[0].items;
+check(roundTrip.length===8&&roundTrip[0].action==='system.volume'&&roundTrip[1].children?.[0].action==='display.brightness','level actions persist in primary and secondary slots without changing the layout');
+for(let percent=0;percent<=100;percent++)check(levelArcValue(...levelArcPoint(percent/100))===percent,'every visible arc position maps back to its exact percent');
+check(levelArcValue(LEVEL_ARC.x,LEVEL_ARC.y+LEVEL_ARC.radius)===null,'bottom opening ignores an initial touch');
+check(levelArcValue(LEVEL_ARC.x,LEVEL_ARC.y,true)===null,'crossing the arc centre does not jump the value');
+check(levelArcValue(...levelArcPoint(-.1),true)===0&&levelArcValue(...levelArcPoint(1.1),true)===100,'a captured drag clamps in the gap at both ends');
+const levels=normalizeRadialLevels({'system.volume':0,'display.brightness':null,'unexpected':30});
+check(levels['system.volume']===0&&levels['display.brightness']===null&&Object.keys(levels).length===2,'zero and unavailable are distinct, unknown controls are ignored');
+check(!Object.keys(normalizeRadialLevels({'system.volume':101,'display.brightness':55.5})).length,'wire values must be integral percentages');
+console.log(JSON.stringify({pass:true,cases,productModules:['src/radial/model.ts','src/radial/geometry.ts','src/radial/levels.ts'],hardwareValidated:false}));
 
 check(radialItemIcon(items[6])==='fan','new default fan control uses the local fan icon');

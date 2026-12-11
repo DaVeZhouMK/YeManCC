@@ -19,6 +19,8 @@ public:
         std::shared_ptr<ymcc::inputHost::sharedPower::Scope> publicPower;
         // Borrow the repair admission; sensor ownership must not cancel it.
         std::shared_ptr<ymcc::inputHost::sharedPower::Scope> sleepRepairPower{};
+        // Exact calibration publication; never installed as active sensor power.
+        std::shared_ptr<ymcc::inputHost::sharedPower::Scope> calibrationPower{};
     };
     struct Ticket { uint64_t id; ThreadRequest request; Result result=Result::Pending; const ThreadMailbox* owner=nullptr; const Scope scope{}; };
     using Handle=std::shared_ptr<Ticket>;

@@ -38,6 +38,7 @@ void operator delete(void* p,std::align_val_t)noexcept{_aligned_free(p);}
 void operator delete[](void* p,std::align_val_t)noexcept{_aligned_free(p);}
 void operator delete(void* p,size_t,std::align_val_t)noexcept{_aligned_free(p);}
 void operator delete[](void* p,size_t,std::align_val_t)noexcept{_aligned_free(p);}
+#ifndef YMCC_F5_FOCUSED
 #include "baseline.inc"
 #include "candidate.inc"
 #include "measured.inc"
@@ -141,7 +142,14 @@ static void rvalueParity(){
 #undef CHECK_RVALUE
  }
 }
-#ifdef YMCC_GENERIC_EVENT_WIRE_REUSE
+#else
+namespace ymcc::logging { static void addGamepadIpcFailureAction(json&,const json&,const std::string&){} }
+#include "candidate.inc"
+static std::vector<std::string> failures;
+static unsigned checks=0;
+static void check(bool ok,const char* message){++checks;if(!ok)failures.emplace_back(message);}
+#endif
+#if defined(YMCC_GENERIC_EVENT_WIRE_REUSE) && !defined(YMCC_MEDIA_NOTICE_FOCUSED) && !defined(YMCC_RADIAL_NOTICE_FOCUSED)
 static void powerHintReadbackScope(){
  using candidate::PowerLifecycle;
  const auto deliver=[](const char* event,unsigned generation,PowerLifecycle phase,bool readable,
@@ -154,7 +162,7 @@ static void powerHintReadbackScope(){
   candidate::fixtureReadbackPower.observedNotificationSequence=22;
 #ifdef YMCC_POWER_RESUME_READY_WIRE
   if(std::string_view(event)=="power.resume-ready")
-   candidate::ipc_emit_power_resume_ready(generation,suspendSerial,notificationSequence,true);
+   candidate::ipc_emit_power_resume_ready(generation,suspendSerial,notificationSequence,true,5);
   else
 #else
   (void)suspendSerial;(void)notificationSequence;
@@ -178,11 +186,143 @@ static void powerHintReadbackScope(){
  check(!deliver("power.resume-ready",17,PowerLifecycle::Ready,true,3,22).contains("readbackScope"),"old F5 cannot borrow a later same-generation suspend serial");
  check(!deliver("power.resume-ready",17,PowerLifecycle::Ready,true,4,21).contains("readbackScope"),"old F5 cannot borrow a later same-generation notification");
  check(!deliver("power.resume-ready",17,PowerLifecycle::Ready,true,4,22,true).contains("readbackScope"),"pending suspend cannot lend the old F5 a scope");
+ const auto ready=[](int targets){
+  candidate::reset(targets,false);
+  auto& power=candidate::fixtureReadbackPower;
+  power.generation=17;power.phase=static_cast<uint32_t>(PowerLifecycle::Ready);
+  power.flags=ymcc::sleeppower::kKnown;power.suspendSerial=4;power.observedNotificationSequence=22;
+ };
+ const auto scopeAt=[](size_t i){return json::parse(candidate::posts.at(i).second).at("data").contains("readbackScope");};
+ ready(2);
+ candidate::convertHook=[] { candidate::fixtureReadbackPower.flags|=ymcc::sleeppower::kNotificationPending; };
+ candidate::ipc_emit_power_resume_ready(17,4,22,true,5);
+ check(candidate::posts.size()==2&&!scopeAt(0)&&!scopeAt(1),"F5 revoked during conversion becomes passive for main and child");
+ ready(2);
+ candidate::postHook=[](int id){if(id==0)++candidate::fixtureReadbackPower.suspendSerial;};
+ candidate::ipc_emit_power_resume_ready(17,4,22,true,5);
+ check(candidate::posts.size()==2&&scopeAt(0)&&!scopeAt(1),"F5 scope is rechecked after main post before cached wire reaches child");
+ ready(2);
+ candidate::postHook=[](int id){if(id==0)++candidate::fixtureReadbackPower.publicationRevision;};
+ candidate::ipc_emit_power_resume_ready(17,4,22,true,5);
+ check(candidate::posts.size()==2&&scopeAt(0)&&scopeAt(1),"revision alone does not revoke the F5 readback scope");
+ ready(2);
+ candidate::postHook=[](int id){if(id==0)++candidate::fixtureReadyTicket;};
+ candidate::ipc_emit_power_resume_ready(17,4,22,true,5);
+ check(candidate::posts.size()==2&&scopeAt(0)&&!scopeAt(1),"replaced worker ticket with same shared scope cannot lend F5 authority");
+ ready(2);
+ candidate::postHook=[](int id){if(id==0)candidate::g_children.clear();};
+ candidate::ipc_emit_power_resume_ready(17,4,22,true,5);
+ check(candidate::posts.size()==1&&scopeAt(0),"a child retired during the main post never receives the F5 hint");
+ ready(2);
+ candidate::g_view->result=E_FAIL;
+ candidate::ipc_emit_power_resume_ready(17,4,22,true,5);
+ check(candidate::posts.size()==2&&scopeAt(0)&&scopeAt(1),"actual COM refusal is not retried via passive F5");
+ ready(2);
+ candidate::convertHook=[] { candidate::fixtureReadbackPower.flags|=ymcc::sleeppower::kNotificationPending; };
+ candidate::ipc_emit("power.resumed",json{{"generation",17}});
+ check(candidate::posts.empty(),"retired scoped Ready is not sent or downgraded into a legacy phase event");
+ ready(2);
+ candidate::fixtureReadbackPower.phase=static_cast<uint32_t>(PowerLifecycle::Resuming);
+ candidate::postHook=[](int id){if(id==0)++candidate::fixtureReadbackPower.observedNotificationSequence;};
+ candidate::ipc_emit("power.resuming",json{{"generation",17}});
+ check(candidate::posts.size()==1&&scopeAt(0),"new notification stops cached primary and pending alias delivery");
+ ready(2);
+ candidate::postHook=[](int id){if(id==1)++candidate::fixtureReadbackPower.suspendSerial;};
+ candidate::ipc_emit("power.resumed",json{{"generation",17}});
+ check(candidate::posts.size()==2&&scopeAt(0)&&scopeAt(1),"same-generation suspend after all primary posts suppresses ready alias");
+ ready(2);
+ candidate::fixtureReadbackPower.phase=static_cast<uint32_t>(PowerLifecycle::Suspending);
+ candidate::postHook=[](int id){if(id==0)++candidate::fixtureReadbackPower.publicationRevision;};
+ candidate::ipc_emit("power.suspending",json{{"generation",17}});
+ check(candidate::posts.size()==4&&scopeAt(0)&&scopeAt(1)&&scopeAt(2)&&scopeAt(3),"diagnostic revision alone preserves primary and pending alias");
+ ready(1);
+ auto& power=candidate::fixtureReadbackPower;
+ power.phase=static_cast<uint32_t>(PowerLifecycle::Suspending);power.flags|=ymcc::sleeppower::kNotificationPending;
+ candidate::ipc_emit("power.suspending",json{{"generation",17}});
+ check(candidate::posts.size()==2&&scopeAt(0)&&scopeAt(1),"current pending transition still informs renderer through both hints");
+ ready(2);
+ candidate::g_view->result=E_FAIL;
+ candidate::ipc_emit("power.resumed",json{{"generation",17}});
+ check(candidate::posts.size()==4&&scopeAt(0)&&scopeAt(1)&&scopeAt(2)&&scopeAt(3),"a COM refusal does not drop the independently emitted Ready alias");
 #endif
  check(!deliver("power.sourceChanged",17,PowerLifecycle::Ready,true).contains("readbackScope"),"unrelated power event has no readback scope");
  candidate::reset(1,false);
 }
 #endif
+#ifdef YMCC_F5_FOCUSED
+#ifdef YMCC_MEDIA_NOTICE_FOCUSED
+static void mediaNoticeBoundaries(){
+ using namespace candidate;
+ const json packet={{"event","steam.uiStateChanged"},{"data",{{"original",7}}}};
+ const auto ready=[] {
+  reset(1,false);
+  fixtureReadbackPower.generation=17;fixtureReadbackPower.suspendSerial=4;
+  fixtureReadbackPower.observedNotificationSequence=22;fixtureReadbackPower.phase=0;
+  fixtureReadbackPower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+  mediaIdentity=std::make_shared<FixtureIdentity>();mediaCacheHit=true;g_exitRequested=false;
+ };
+ const auto payloadMatches=[&](bool media){
+  if(posts.size()!=1)return false;
+  const auto wire=json::parse(posts.front().second);
+  return wire.at("event")==packet.at("event") && wire.at("data").at("original")==7 &&
+   wire.at("data").contains("mediaStateV1")==media;
+ };
+ ready();deliverFixtureMediaNotice(packet);
+ check(payloadMatches(true),"current scope delivers the optional media observation");
+ ready();convertHook=[] {fixtureReadbackPower.flags|=ymcc::sleeppower::kNotificationPending;};
+ deliverFixtureMediaNotice(packet);
+ check(payloadMatches(false),"pending during conversion must deliver the original notice only");
+ ready();convertHook=[] {mediaIdentity=std::make_shared<FixtureIdentity>();};
+ deliverFixtureMediaNotice(packet);
+ check(payloadMatches(false),"identity replacement during conversion must deliver the original notice only");
+ ready();convertHook=[] {++fixtureReadbackPower.publicationRevision;};deliverFixtureMediaNotice(packet);
+ check(payloadMatches(true),"publication revision alone preserves the optional observation");
+ ready();g_view->result=E_FAIL;deliverFixtureMediaNotice(packet);
+ check(payloadMatches(true)&&postCalls==1,"real COM refusal is not retried with a bare notice");
+ ready();mediaCacheHit=false;deliverFixtureMediaNotice(packet);
+ check(payloadMatches(false),"cache miss retains the existing readback notice");
+ ready();fixtureReadbackPower.flags|=ymcc::sleeppower::kNotificationPending;deliverFixtureMediaNotice(packet);
+ check(payloadMatches(false),"queued notice already closed at dispatch remains a bare notice");
+}
+#endif
+int main(int argc,char** argv){
+ if(argc!=2)return 2;
+#ifdef YMCC_RADIAL_NOTICE_FOCUSED
+ using namespace candidate;
+ const auto ready=[] {
+  reset(2,false);g_radialReadyDocument=1;g_exitRequested=false;
+  fixtureReadbackPower.generation=17;fixtureReadbackPower.suspendSerial=4;
+  fixtureReadbackPower.observedNotificationSequence=22;fixtureReadbackPower.publicationRevision=9;
+  fixtureReadbackPower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+ };
+ json request={{"source","settings"},{"powerGeneration",17},{"powerSuspendSerial",4},
+  {"powerNotificationSequence",22},{"powerPublicationRevision",uint64_t{9}},{"nativeDocument","1"}};
+ ready();deliverFixtureRadialNotice(request);
+ check(posts.size()==1&&posts.front().first==0&&json::parse(posts.front().second).at("data")==request,"original settings request only reaches main unchanged");
+ ready();convertHook=[] {fixtureReadbackPower.flags|=ymcc::sleeppower::kNotificationPending;};deliverFixtureRadialNotice(request);
+ check(posts.empty(),"pending during conversion retires radial request");
+ ready();convertHook=[] {++fixtureReadbackPower.observedNotificationSequence;};deliverFixtureRadialNotice(request);
+ check(posts.empty(),"same-generation notification advance retires radial request");
+ ready();convertHook=[] {++g_radialReadyDocument;};deliverFixtureRadialNotice(request);
+ check(posts.empty(),"document replacement during conversion retires radial request");
+ ready();convertHook=[] {++fixtureReadbackPower.publicationRevision;};deliverFixtureRadialNotice(request);
+ check(posts.empty(),"settings request remains exact-publication through conversion");
+ request["source"]="monitor";request.erase("powerPublicationRevision");
+ ready();convertHook=[] {++fixtureReadbackPower.publicationRevision;};deliverFixtureRadialNotice(request);
+ check(posts.size()==1,"monitor request retains scope-only behavior");
+ ready();convertHook=[] {g_exitRequested=true;};deliverFixtureRadialNotice(request);
+ check(posts.empty(),"exit before COM drops radial request");
+ ready();g_view->result=E_FAIL;deliverFixtureRadialNotice(request);
+ check(posts.size()==1&&postCalls==1,"COM refusal is not retried");
+#elif defined(YMCC_MEDIA_NOTICE_FOCUSED)
+ mediaNoticeBoundaries();
+#else
+ powerHintReadbackScope();
+#endif
+ std::ofstream(argv[1])<<json{{"correctnessPassed",failures.empty()},{"checks",checks},{"failures",failures}}.dump(2)<<'\n';
+ return failures.empty()?0:1;
+}
+#else
 int main(int argc,char** argv){
  if(argc<2)return 2;bool correctnessOnly=false,negative=false,negativeConversion=false;for(int i=2;i<argc;++i){controllerCopyElisionOnly|=std::string(argv[i])=="--copy-elision-only";correctnessOnly|=std::string(argv[i])=="--correctness-only";negative|=std::string(argv[i])=="--expect-negative";negativeConversion|=std::string(argv[i])=="--expect-conversion-negative";}
  rvalueParity();
@@ -222,3 +362,5 @@ int main(int argc,char** argv){
  std::ofstream(argv[1],std::ios::binary)<<result.dump(2);std::cout<<"cases="<<cases<<" checks="<<checks<<" failures="<<failures.size()<<" rows="<<rows.size()<<"\n";
  return (negative||negativeConversion)?(negativeDetected?0:1):(failures.empty()?0:1);
 }
+
+#endif

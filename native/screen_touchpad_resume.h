@@ -24,8 +24,6 @@ struct OwnerResumeRecovery {
     UINT64 failureSequenceAtStart=0;NativeInputFailure firstInputFailure;
 };
 inline OwnerResumeRecovery ownerResumeRecovery;
-inline bool (*ownerPowerCapture)(ymcc::sleeppower::SharedPowerV1&)=nullptr;
-inline bool (*ownerPowerCurrent)(const ymcc::sleeppower::SharedPowerV1&)=nullptr;
 struct OwnerFaultBudget {
     unsigned long long generation=0,suspendSerial=0;
     UINT64 settledFailure=0;unsigned repairs=0,episodes=0,runtimeRebuilds=0,channelResets=0;

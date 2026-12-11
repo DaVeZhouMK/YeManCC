@@ -13,7 +13,19 @@ static unsigned checks=0;static std::vector<std::string> failures;
 static void expect(bool ok,const std::string& text){++checks;if(!ok)failures.push_back(text);}
 struct Sink {std::atomic<std::uint64_t> activeBindingGeneration{73};};
 static std::shared_ptr<Sink> g_inputCaptureSink=std::make_shared<Sink>();
-static std::uint64_t power=7;static unsigned ticketCalls=0;static std::function<void()> ticketHook;
+static std::atomic<std::uint64_t> power{7},fixturePublication{1};
+static std::atomic<bool> fixtureSensorApiAdmitted{true};
+static ymcc::sleeppower::RevocationMirrors g_sharedPowerRevocations;
+static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* result,std::uint32_t bytes) noexcept {
+ if(bytes!=sizeof(*result))return 0;
+ *result={};result->generation=power.load();result->publicationRevision=fixturePublication.load();
+ result->flags=ymcc::sleeppower::kKnown|(fixtureSensorApiAdmitted.load()?ymcc::sleeppower::kHardwareAllowed:ymcc::sleeppower::kNotificationPending);
+ return 1;
+}
+static bool requestCensus(const inv::Ticket& ticket,ci::Census::Factory factory={}){
+ return ci::Census::request(ticket,&readSharedSystemPower,g_sharedPowerRevocations,std::move(factory));
+}
+static unsigned ticketCalls=0;static std::function<void()> ticketHook;
 static std::uint64_t currentPowerGeneration(){if(ticketHook)ticketHook();return power;}
 enum class YmccFamily { Unknown, OneXPlayer, MsiClaw, Ayanero, Lenovo, Asus, Gpd, ZotacGamingZone, Aokzoe, Ayn, Minisforum, SuiPlay };
 // Keep the original metadata-query defaults. Recovery cases opt into a resolved OneX.
@@ -142,13 +154,18 @@ static void deviceEvidenceCases(){
 }
 // @@PROVIDER@@
 // @@TICKET@@
+// @@REQUEST@@
 // @@QUERY@@
 static ymcc::sensors::ThreadMailbox g_sensorThreadMailbox;
 static std::function<void(unsigned)> g_sensorThreadCommandForTest;
 static unsigned winrtCensuses=0;
 static bool deviceChangePowerBlocked=false;
 static bool inputCaptureSensorStopRequested(){return deviceChangePowerBlocked||g_sensorThreadMailbox.stopRequested();}
-static void inputCaptureObserveWindowsInventory(const inv::Ticket&){++winrtCensuses;}
+// Independent WinRT work is counted here; its actual power owner has its own fixture.
+static std::shared_ptr<int> inventoryPermit;
+static void inputCaptureScheduleWindowsInventory(inv::Schedule& schedule,std::shared_ptr<int>&,const inv::Ticket& ticket){
+ if(schedule.claim(ticket.binding,ticket.power))++winrtCensuses;
+}
 static void inputCaptureRunWindowsSelection(){}
 static void inputCaptureRunWindowsSourceProbe(){}
 static void actorTail(inv::Schedule& inventorySchedule,bool shutdown=false){
@@ -172,6 +189,7 @@ static unsigned deviceChangeAdmissionCalls=0,deviceChangeColdStarts=0,deviceChan
 static unsigned deviceChangeOtherNotifications=0;
 static bool deviceChangeAdmissionUsedMissing=false,deviceChangeAppear=false,deviceChangeColdStartThrows=false;
 static std::function<void()> deviceChangeAdmissionHook;
+static std::function<void()> deviceChangeStartLogHook;
 struct DeviceChangeMeta {bool gyroPresent=false,accelPresent=false;};
 static DeviceChangeMeta deviceChangeMeta;
 static std::vector<std::string> deviceChangeEffects;
@@ -192,6 +210,7 @@ static bool inputCaptureWindowsSelectionHasWork(){return deviceChangeSelectionPe
 static DeviceChangeMeta inputCaptureSensorMetaSnapshot(){return deviceChangeMeta;}
 static void appendDomainLog(const char* domain,const char* event,const json& value){
  deviceChangeLogs.push_back({{"domain",domain},{"event",event},{"value",value}});
+ if(value.value("phase",std::string{})=="discover-missing"&&deviceChangeStartLogHook)deviceChangeStartLogHook();
 }
 struct DeviceChangeProvider {
  bool live=false,retired=true,stopOk=true,stopRetires=true;
@@ -250,7 +269,7 @@ static std::atomic<unsigned> factories{0};static std::vector<std::shared_ptr<Sha
 static ci::Census::Factory factory(std::shared_ptr<Shared> state){allStates.push_back(state);return [state](ISensorManager** out){++factories;if(state->factoryDenied){*out=nullptr;return E_ACCESSDENIED;}*out=new Manager(state);return S_OK;};}
 static inv::Ticket fresh(){ci::Census::cancel();ticketHook={};power=7;g_inputCaptureSink=std::make_shared<Sink>();return inputCaptureWindowsInventoryTicket();}
 static bool settled(const inv::Ticket& t){return await([&]{return !ci::Census::inspect(t,GetTickCount64()).workerRunning;},2500);}
-static json run(const std::shared_ptr<Shared>& state,const std::string& name){const auto t=fresh();const auto before=ci::Census::inspect(t,GetTickCount64()).observation.serial;expect(ci::Census::request(t,factory(state)),name+": census starts");expect(await([&]{const auto v=ci::Census::inspect(t,GetTickCount64());return v.observation.serial>before&&!v.workerRunning;}),name+": owned worker actually finishes");auto result=inputCaptureSensorApiInventoryStatus();expect(state->gyroReads==0&&state->accelReads==0&&state->samples==0&&state->writes==0&&state->permissions==0,name+": no sample reads, writes, permissions or subscriptions");expect(state->managers==0&&state->sensors==0&&state->reports==0,name+": actual COM references drain");if(!state->factoryDenied)expect(state->createdThread!=GetCurrentThreadId()&&state->createdThread==state->destroyedThread,name+": MTA owns COM lifetime");expect(result["deviceClass"]=="fixture-original-model"&&!result["automaticSelectionAllowed"].get<bool>()&&!result["samplesPublished"].get<bool>(),name+": identity and output policy remain independent");return result;}
+static json run(const std::shared_ptr<Shared>& state,const std::string& name){const auto t=fresh();const auto before=ci::Census::inspect(t,GetTickCount64()).observation.serial;expect(requestCensus(t,factory(state)),name+": census starts");expect(await([&]{const auto v=ci::Census::inspect(t,GetTickCount64());return v.observation.serial>before&&!v.workerRunning;}),name+": owned worker actually finishes");auto result=inputCaptureSensorApiInventoryStatus();expect(state->gyroReads==0&&state->accelReads==0&&state->samples==0&&state->writes==0&&state->permissions==0,name+": no sample reads, writes, permissions or subscriptions");expect(state->managers==0&&state->sensors==0&&state->reports==0,name+": actual COM references drain");if(!state->factoryDenied)expect(state->createdThread!=GetCurrentThreadId()&&state->createdThread==state->destroyedThread,name+": MTA owns COM lifetime");expect(result["deviceClass"]=="fixture-original-model"&&!result["automaticSelectionAllowed"].get<bool>()&&!result["samplesPublished"].get<bool>(),name+": identity and output policy remain independent");return result;}
 static bool writeOk=true;static unsigned writes=0;static std::map<std::wstring,std::string> files;
 static std::wstring yemancc_data_dir(){return L"fixture";}
 static std::string nativeLifecycleTimestamp(){return "fixture-time";}
@@ -332,7 +351,7 @@ static void deviceChangeCases(){
   g_sensorThread=events.thread;g_sensorThreadWake=events.wake;ResetEvent(events.thread);ResetEvent(events.wake);
   g_sensorThreadCommandForTest={};ticketHook={};power=7;deviceChangeNow=10000;
   g_inputCaptureSink=std::make_shared<Sink>();g_machineIdentity=Machine{};g_machineIdentity.resolved=true;g_machineIdentity.family=YmccFamily::OneXPlayer;
-  deviceChangePowerBlocked=false;deviceChangeLegacyNeeded=true;deviceChangeAdmissionHook={};
+  fixtureSensorApiAdmitted=true;deviceChangePowerBlocked=false;deviceChangeLegacyNeeded=true;deviceChangeAdmissionHook={};deviceChangeStartLogHook={};
   deviceChangeAdmissionCalls=deviceChangeColdStarts=deviceChangeWakeSteps=deviceChangeJudgeSteps=deviceChangeOtherNotifications=0;
   deviceChangeAdmissionUsedMissing=deviceChangeAppear=deviceChangeColdStartThrows=false;
   deviceChangeSelectionPending=deviceChangeExplicitLease=false;g_windowsSourceProbeBusy=false;
@@ -348,6 +367,19 @@ static void deviceChangeCases(){
   expect(deviceChangeColdStarts==0,reason+": original coldstart port is never invoked");
   expect(g_hcWindowsSensorApiProvider.stops==0&&g_msiSensorApiProvider.stops==0,reason+": existing Provider owners are not touched");
  };
+ {freshChange();event();const auto generation=power.load();g_sharedPowerRevocations.revoke();++fixturePublication;
+  deviceChangeNow+=250;expect(power==generation&&deviceChangeActorWait()==INFINITE,"same-generation Ready retires the queued device hint");
+  deviceChangeActorIdle();noReplacement("same-generation retired hint");
+  due();deviceChangeActorIdle();expect(deviceChangeColdStarts==1,"a fresh post-Ready device event can rediscover the missing source");}
+ {freshChange();fixtureSensorApiAdmitted=false;event();
+  expect(deviceChangeActorWait()==INFINITE&&WaitForSingleObject(events.wake,0)==WAIT_TIMEOUT,"held shared power cannot enqueue or wake the STA");
+  fixtureSensorApiAdmitted=true;deviceChangeActorIdle();noReplacement("event received during hold");}
+ {freshChange();due();g_hcWindowsSensorApiProvider.onStop=[]{g_sharedPowerRevocations.revoke();++fixturePublication;};
+  deviceChangeActorIdle();expect(deviceChangeColdStarts==0,"same-generation revocation during owner settlement blocks rediscovery");}
+ {freshChange();due();deviceChangeStartLogHook=[]{g_sharedPowerRevocations.revoke();++fixturePublication;};
+  deviceChangeActorIdle();expect(deviceChangeColdStarts==0,"revocation at discovery log blocks the final cold-start call");}
+ {freshChange();event();++fixturePublication;deviceChangeNow+=250;deviceChangeActorIdle();
+  expect(deviceChangeColdStarts==1,"metadata-only publication does not postpone or retire the device hint");}
  expect(Hint::mergeMs==250&&Hint::minAttemptIntervalMs==2000,"event timing matches independent 250ms merge and 2s attempt requirements");
  {freshChange();for(unsigned i=0;i<20;++i){deviceChangeNow+=10000;deviceChangeActorIdle();inputCaptureRediscoverMissingWindowsSensors();}
   noReplacement("no OS device event");expect(deviceChangeActorWait()==INFINITE&&deviceChangeLogs.empty(),"no event creates no periodic recovery wait or synthetic hint");}
@@ -482,11 +514,11 @@ static void deviceChangeCases(){
   deviceChangePowerBlocked=false;deviceChangeActorIdle();expect(deviceChangeJudgeSteps==1&&deviceChangeColdStarts==0,"actual idle preserves the highMag port before event deadline");
  }
  {freshChange();auto state=std::make_shared<Shared>();state->blockEnumeration=true;const auto scope=inputCaptureWindowsInventoryTicket();
-  expect(ci::Census::request(scope,factory(state)),"wait-formula case starts only the original fake-COM metadata census");
+  expect(requestCensus(scope,factory(state)),"wait-formula case starts only the original fake-COM metadata census");
   const bool entered=WaitForSingleObject(state->readEntered,1500)==WAIT_OBJECT_0;expect(entered,"wait-formula fake metadata worker reaches controlled COM port");
   expect(deviceChangeActorWait()==INFINITE,"an active metadata worker alone does not introduce polling");
   ci::Census::cancel();const auto beforeFactories=factories.load();
-  expect(!ci::Census::request(scope,factory(state))&&factories==beforeFactories&&ci::Census::pending(),"actual retry behind a cancelled live metadata worker marks pending without stacking another worker");
+  expect(!requestCensus(scope,factory(state))&&factories==beforeFactories&&ci::Census::pending(),"actual retry behind a cancelled live metadata worker marks pending without stacking another worker");
   expect(deviceChangeActorWait()==100,"actual formula preserves 100ms metadata wait without a device event");
   event();expect(deviceChangeActorWait()==100,"metadata wait and device hint share one minimum deadline");deviceChangeNow+=220;
   expect(deviceChangeActorWait()==30,"nearby device deadline wins over the existing metadata wait");
@@ -506,19 +538,44 @@ static void deviceChangeCases(){
   expect(deviceChangeColdStarts==1&&!deviceChangeLogs.empty()&&deviceChangeLogs.back()["value"]["phase"]=="discovery-exception","actual noexcept recovery catches a failing coldstart port without claiming success");
   deviceChangeNow+=20000;deviceChangeActorIdle();expect(deviceChangeColdStarts==1,"caught coldstart failure does not create a repeating recovery task");}
  {freshChange();Hint hint;const auto scope=inputCaptureWindowsInventoryTicket();
-  expect(!hint.note({},10000)&&hint.waitMs({},10000,1000)==1000,"raw hint rejects an absent owner/power ticket");
-  expect(hint.note(scope,10000)&&!hint.claim(scope,10249)&&hint.claim(scope,10250).has_value(),"actual header independently consumes an event only at its 250ms deadline");
+  expect(!hint.note({},10000,&readSharedSystemPower,g_sharedPowerRevocations)&&hint.waitMs({},10000,1000)==1000,"raw hint rejects an absent owner/power ticket");
+  expect(hint.note(scope,10000,&readSharedSystemPower,g_sharedPowerRevocations)&&!hint.claim(scope,10249)&&hint.claim(scope,10250).has_value(),"actual header independently consumes an event only at its 250ms deadline");
   expect(!hint.claim(scope,20000)&&hint.waitMs(scope,20000,INFINITE)==INFINITE,"actual header cannot mint work without another event");
  }
  g_windowsSensorDeviceChange.reset();g_sensorThreadMailbox.close();g_sensorThreadCommandForTest={};ticketHook={};
  deviceChangePowerBlocked=false;g_machineIdentity=Machine{};ci::Census::factoryForTest()={};ci::Census::cancel();
  expect(settled({}),"recovery fixture leaves no metadata worker alive");
 }
+static void sharedPowerCensusCases(){
+ {auto state=std::make_shared<Shared>();const auto before=run(state,"power cache");const auto t=inputCaptureWindowsInventoryTicket();
+  ++fixturePublication;
+  expect(inputCaptureSensorApiInventoryStatus()["metadataContextCurrent"]==true,"metadata-only publication preserves completed SensorAPI evidence");
+  fixtureSensorApiAdmitted=false;g_sharedPowerRevocations.revoke();const auto count=factories.load();
+  const auto held=inputCaptureSensorApiInventoryStatus();
+  expect(held["observationState"]=="source-retired"&&held["metadataContextCurrent"]==false&&held["candidateGroupsFromCurrentContext"].is_null()&&held["lastObservation"]==before["lastObservation"],"wake withdrawal retires cache without deleting SensorAPI history");
+  expect(!requestCensus(t,factory(state))&&factories==count,"no SensorAPI worker is admitted while power is held");
+  fixtureSensorApiAdmitted=true;++fixturePublication;
+  expect(inputCaptureSensorApiInventoryStatus()["metadataContextCurrent"]==false,"same-generation Ready cannot revive SensorAPI history");
+  expect(requestCensus(t,factory(state))&&settled(t),"same-generation Ready can enumerate fresh SensorAPI metadata");
+  const auto after=inputCaptureSensorApiInventoryStatus();
+  expect(after["metadataContextCurrent"]==true&&after["observationSerial"]!=before["observationSerial"],"only a new census qualifies after withdrawal");}
+ {auto state=std::make_shared<Shared>();state->blockEnumeration=true;const auto t=fresh();
+  expect(requestCensus(t,factory(state))&&WaitForSingleObject(state->readEntered,1500)==WAIT_OBJECT_0,"shared revocation test starts one blocked COM worker");
+  g_sharedPowerRevocations.revoke();++fixturePublication;
+  const auto count=factories.load();auto next=std::make_shared<Shared>();
+  expect(!requestCensus(t,factory(next))&&factories==count&&!ci::Census::stopped(),"same-stamp withdrawal never overlaps an owned COM worker");
+  const auto waiting=ci::Census::inspect(t,GetTickCount64());
+  expect(waiting.workerRetireRequested&&waiting.pendingCurrentContext,"same-stamp revocation reports the retained worker and pending Ready");
+  SetEvent(state->release);expect(settled(t),"revoked COM worker returns before replacement");
+  const auto retired=inputCaptureSensorApiInventoryStatus();
+  expect(retired["observationState"]=="source-retired"&&retired["lastObservation"]["reportedTotal"].is_null(),"worker cannot read the COM collection after returning into a retired scope");
+  expect(requestCensus(t,factory(next))&&settled(t),"replacement SensorAPI worker starts only after old handle signals");}
+}
 int main(int argc,char** argv){if(argc!=2)return 2;
  deviceEvidenceCases();deviceExportCases();zoneDeviceEvidenceCases();
  auto trap=std::make_shared<Shared>();ci::Census::factoryForTest()=factory(trap);
  {const auto count=factories.load();for(unsigned i=0;i<20;++i){const auto q=inputCaptureSensorApiInventoryStatus();expect(q["recorded"]==false&&q["lastObservation"].is_null(),"unobserved SDK census remains unknown");}expect(factories==count,"cache-only queries cannot create a COM worker");ci::Census::cancel();settled(inputCaptureWindowsInventoryTicket());}
- {auto s=std::make_shared<Shared>();s->ambiguous=true;const auto q=run(s,"multiple SDK objects");const auto& b=q["lastObservation"];expect(q["metadataContextCurrent"]==true&&b["enumerationComplete"]==true&&b["reportedTotal"]==3,"all SDK sensor objects, including extra gyro, are enumerated");expect(b["observedGyroCandidates"]==2&&b["observedAccelCandidates"]==1,"multiple kinds retain actual candidate counts");expect(b["candidates"][0]["sourceId"].get<std::string>().find("sensorapi:{")==0,"GUID IDs remain API-qualified");expect(b["candidates"][0]["devicePath"]!=b["candidates"][0]["sourceId"],"provider path is not invented from sensor GUID");expect(b["candidates"][0]["standardGyroFieldsAdvertised"]==true&&b["candidates"][0]["actualStandardLayoutDecoded"]==false,"advertised fields are not reported as actual decoded samples");const auto count=factories.load();expect(!ci::Census::request(inputCaptureWindowsInventoryTicket(),factory(s)),"completed same scope is not enumerated repeatedly");expect(factories==count,"same-scope census has no repeated COM activation");}
+ {auto s=std::make_shared<Shared>();s->ambiguous=true;const auto q=run(s,"multiple SDK objects");const auto& b=q["lastObservation"];expect(q["metadataContextCurrent"]==true&&b["enumerationComplete"]==true&&b["reportedTotal"]==3,"all SDK sensor objects, including extra gyro, are enumerated");expect(b["observedGyroCandidates"]==2&&b["observedAccelCandidates"]==1,"multiple kinds retain actual candidate counts");expect(b["candidates"][0]["sourceId"].get<std::string>().find("sensorapi:{")==0,"GUID IDs remain API-qualified");expect(b["candidates"][0]["devicePath"]!=b["candidates"][0]["sourceId"],"provider path is not invented from sensor GUID");expect(b["candidates"][0]["standardGyroFieldsAdvertised"]==true&&b["candidates"][0]["actualStandardLayoutDecoded"]==false,"advertised fields are not reported as actual decoded samples");const auto count=factories.load();expect(!requestCensus(inputCaptureWindowsInventoryTicket(),factory(s)),"completed same scope is not enumerated repeatedly");expect(factories==count,"same-scope census has no repeated COM activation");}
  {auto s=std::make_shared<Shared>();s->combined=true;const auto b=run(s,"combined SDK object")["lastObservation"];expect(b["reportedTotal"]==1&&b["observedGyroCandidates"]==1&&b["observedAccelCandidates"]==1,"one real SDK object can advertise both kinds without duplicate synthetic objects");}
  {auto s=std::make_shared<Shared>();s->ambiguous=true;s->duplicateIds=true;const auto b=run(s,"duplicate IDs")["lastObservation"];expect(b["candidates"][0]["duplicateGuid"]==true&&b["candidates"][1]["duplicateGuid"]==true,"duplicate GUIDs remain explicit");expect(b["providers"][0]["duplicateIds"]==true&&b["providers"][0]["physicalPairProven"]==false,"provider grouping is not physical pairing proof");}
  {auto s=std::make_shared<Shared>();s->noSensors=true;const auto b=run(s,"observed empty SDK collection")["lastObservation"];expect(b["reportedTotal"]==0&&b["enumerationComplete"]==true&&b["candidates"].empty(),"real successful zero is distinct from unknown");}
@@ -534,10 +591,10 @@ int main(int argc,char** argv){if(argc!=2)return 2;
  }
  {auto s=std::make_shared<Shared>();run(s,"query race");unsigned n=0;ticketHook=[&]{if(++n==2)++power;};const auto q=inputCaptureSensorApiInventoryStatus();ticketHook={};expect(q["contextStableAtCheck"]==false&&q["metadataContextCurrent"]==false,"context change during actual native query is rejected");}
  {auto s=std::make_shared<Shared>();run(s,"IPC and export");registerIpc();const auto count=factories.load();const auto q=handlers.at("gyro.sensorApiInventory.get")(json::object());expect(q["scope"]=="windows-sensorapi-metadata"&&factories==count,"actual IPC handler only reads cache");SetLastError(71);const auto path=exportWindowsSensorEvidence();expect(!path.empty()&&GetLastError()==71,"actual export preserves Win32 last error");const auto evidence=json::parse(files.at(path));expect(evidence["nativeEvidenceVersion"]==3&&evidence["sensorApiInventory"]["lastObservation"]["reportedTotal"]==2,"existing Windows evidence file includes actual SDK census");expect(factories==count,"actual export cannot enumerate or sample");writeOk=false;expect(exportWindowsSensorEvidence().empty(),"failed export cannot reuse an old evidence path");writeOk=true;}
- {auto blocked=std::make_shared<Shared>();blocked->blockEnumeration=true;auto t=fresh();expect(ci::Census::request(t,factory(blocked)),"blocked metadata request starts");expect(WaitForSingleObject(blocked->readEntered,1500)==WAIT_OBJECT_0,"worker enters blocked enumeration, not GetData");const auto started=GetTickCount64();ci::Census::cancel();expect(GetTickCount64()-started<100,"cancel returns without waiting for blocked COM");auto next=std::make_shared<Shared>();const auto newTicket=fresh();const auto count=factories.load();const bool second=ci::Census::request(newTicket,factory(next));expect(!second&&factories==count,"no new worker can stack above a cancelled but live metadata call");const auto v=ci::Census::inspect(newTicket,GetTickCount64());expect(v.workerRunning&&v.workerRetireRequested&&v.pendingCurrentContext,"blocked worker remains owned and pending new scope is explicit");SetEvent(blocked->release);expect(settled(newTicket),"old metadata worker exits only after actual COM call returns");if(!second){expect(ci::Census::request(newTicket,factory(next)),"pending scope can start after old actual handle completes");expect(settled(newTicket),"new metadata request completes without overlapping workers");}expect(blocked->managers==0&&next->managers==0,"blocked and replacement COM owners drain");}
- {auto blocked=std::make_shared<Shared>();blocked->blockEnumeration=true;const auto t=fresh();expect(ci::Census::request(t,factory(blocked)),"same-scope cancellation request starts");expect(WaitForSingleObject(blocked->readEntered,1500)==WAIT_OBJECT_0,"same-scope worker enters actual blocked call");ci::Census::cancel();auto replacement=std::make_shared<Shared>();const auto count=factories.load();expect(!ci::Census::request(t,factory(replacement))&&factories==count,"same-scope cancelled live worker cannot overlap a retry");expect(ci::Census::inspect(t,GetTickCount64()).pendingCurrentContext,"same-scope cancelled worker keeps retry pending instead of stranding the metadata schedule");SetEvent(blocked->release);expect(settled(t),"same-scope cancelled handle eventually exits");expect(ci::Census::request(t,factory(replacement)),"same-scope retry starts after actual old exit");expect(settled(t),"same-scope retry completes");}
- {auto blocked=std::make_shared<Shared>();blocked->blockEnumeration=true;auto t=fresh();expect(ci::Census::request(t,factory(blocked)),"over-budget worker starts");expect(WaitForSingleObject(blocked->readEntered,1500)==WAIT_OBJECT_0,"over-budget worker reaches actual COM call");Sleep(1510);const auto v=ci::Census::inspect(t,GetTickCount64());expect(v.workerRunning&&v.workerOverBudget,"elapsed budget never pretends a live thread has exited");SetEvent(blocked->release);expect(settled(t),"over-budget handle eventually signals");expect(ci::Census::inspect(t,GetTickCount64()).observation.state==inv::State::TimedOut,"late COM completion is labelled timed-out rather than complete");}
- {auto blocked=std::make_shared<Shared>();blocked->blockEnumeration=true;auto t=fresh();std::weak_ptr<Sink> old=g_inputCaptureSink;expect(ci::Census::request(t,factory(blocked)),"weak-owner request starts");expect(WaitForSingleObject(blocked->readEntered,1500)==WAIT_OBJECT_0,"weak-owner worker reaches actual COM call");t.binding.activeBinding.reset();g_inputCaptureSink.reset();expect(old.expired(),"metadata cache, queued scope and live worker do not retain a retired sensor sink");SetEvent(blocked->release);expect(settled({}),"weak-owner worker drains after release");expect(ci::Census::inspect({},GetTickCount64()).observation.state==inv::State::Retired,"retired owner cannot publish a current census");}
+ {auto blocked=std::make_shared<Shared>();blocked->blockEnumeration=true;auto t=fresh();expect(requestCensus(t,factory(blocked)),"blocked metadata request starts");expect(WaitForSingleObject(blocked->readEntered,1500)==WAIT_OBJECT_0,"worker enters blocked enumeration, not GetData");const auto started=GetTickCount64();ci::Census::cancel();expect(GetTickCount64()-started<100,"cancel returns without waiting for blocked COM");auto next=std::make_shared<Shared>();const auto newTicket=fresh();const auto count=factories.load();const bool second=requestCensus(newTicket,factory(next));expect(!second&&factories==count,"no new worker can stack above a cancelled but live metadata call");const auto v=ci::Census::inspect(newTicket,GetTickCount64());expect(v.workerRunning&&v.workerRetireRequested&&v.pendingCurrentContext,"blocked worker remains owned and pending new scope is explicit");SetEvent(blocked->release);expect(settled(newTicket),"old metadata worker exits only after actual COM call returns");if(!second){expect(requestCensus(newTicket,factory(next)),"pending scope can start after old actual handle completes");expect(settled(newTicket),"new metadata request completes without overlapping workers");}expect(blocked->managers==0&&next->managers==0,"blocked and replacement COM owners drain");}
+ {auto blocked=std::make_shared<Shared>();blocked->blockEnumeration=true;const auto t=fresh();expect(requestCensus(t,factory(blocked)),"same-scope cancellation request starts");expect(WaitForSingleObject(blocked->readEntered,1500)==WAIT_OBJECT_0,"same-scope worker enters actual blocked call");ci::Census::cancel();auto replacement=std::make_shared<Shared>();const auto count=factories.load();expect(!requestCensus(t,factory(replacement))&&factories==count,"same-scope cancelled live worker cannot overlap a retry");expect(ci::Census::inspect(t,GetTickCount64()).pendingCurrentContext,"same-scope cancelled worker keeps retry pending instead of stranding the metadata schedule");SetEvent(blocked->release);expect(settled(t),"same-scope cancelled handle eventually exits");expect(requestCensus(t,factory(replacement)),"same-scope retry starts after actual old exit");expect(settled(t),"same-scope retry completes");}
+ {auto blocked=std::make_shared<Shared>();blocked->blockEnumeration=true;auto t=fresh();expect(requestCensus(t,factory(blocked)),"over-budget worker starts");expect(WaitForSingleObject(blocked->readEntered,1500)==WAIT_OBJECT_0,"over-budget worker reaches actual COM call");Sleep(1510);const auto v=ci::Census::inspect(t,GetTickCount64());expect(v.workerRunning&&v.workerOverBudget,"elapsed budget never pretends a live thread has exited");SetEvent(blocked->release);expect(settled(t),"over-budget handle eventually signals");expect(ci::Census::inspect(t,GetTickCount64()).observation.state==inv::State::TimedOut,"late COM completion is labelled timed-out rather than complete");}
+ {auto blocked=std::make_shared<Shared>();blocked->blockEnumeration=true;auto t=fresh();std::weak_ptr<Sink> old=g_inputCaptureSink;expect(requestCensus(t,factory(blocked)),"weak-owner request starts");expect(WaitForSingleObject(blocked->readEntered,1500)==WAIT_OBJECT_0,"weak-owner worker reaches actual COM call");t.binding.activeBinding.reset();g_inputCaptureSink.reset();expect(old.expired(),"metadata cache, queued scope and live worker do not retain a retired sensor sink");SetEvent(blocked->release);expect(settled({}),"weak-owner worker drains after release");expect(ci::Census::inspect({},GetTickCount64()).observation.state==inv::State::Retired,"retired owner cannot publish a current census");}
  {auto state=std::make_shared<Shared>();const auto t=fresh();ci::Census::factoryForTest()=factory(state);inv::Schedule schedule;g_sensorThreadMailbox.open();
   const auto posted=g_sensorThreadMailbox.submit(ymcc::sensors::ThreadRequest::Start);const auto count=factories.load();actorTail(schedule);expect(factories==count,"actual actor tail defers SDK census while a command remains queued");
   const auto active=g_sensorThreadMailbox.take();expect(active==posted,"actual actor command is retained for acknowledgement");g_sensorThreadMailbox.complete(active);actorTail(schedule);expect(settled(t)&&factories==count+1,"actual actor schedules SDK metadata only after command acknowledgement");
@@ -548,5 +605,6 @@ int main(int argc,char** argv){if(argc!=2)return 2;
  ci::Census::factoryForTest()={};ci::Census::cancel();settled({});for(const auto& s:allStates)expect(s->gyroReads==0&&s->accelReads==0&&s->writes==0&&s->permissions==0&&s->managers==0&&s->sensors==0&&s->reports==0,"all SDK metadata transports remain inert and COM-balanced");
  const auto originalChecksBeforeDeviceChange=checks;deviceChangeCases();
  const auto deviceChangeChecks=checks-originalChecksBeforeDeviceChange;
+ sharedPowerCensusCases();
  const json report={{"status",failures.empty()?"pass":"fail"},{"originalChecksBeforeDeviceChange",originalChecksBeforeDeviceChange},{"deviceChangeChecks",deviceChangeChecks},{"actualDeviceChangeHelpers",true},{"actualActorAndWndProcDeviceChangeSlices",true},{"physicalRecoveryVerified",false},{"checks",checks},{"failures",failures},{"actualSdkMetadataCensus",true},{"actualNativeQueryAndExport",true},{"actualDeviceEvidenceTemplate",true},{"actualDeviceExportPackagingManifest",true},{"realWindowsOpsCompiledOnly",true},{"hardwareIo",false},{"normalAppStarted",false},{"newProductionDlls",json::array()}};std::ofstream(argv[1])<<report.dump(2);std::cout<<checks<<" checks / "<<failures.size()<<" failures\n";return failures.empty()?0:1;
 }

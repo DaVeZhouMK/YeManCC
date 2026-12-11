@@ -433,6 +433,7 @@ int main(int argc,char**argv){
 #include <utility>
 #include <vector>
 #include "input_idle_diagnostics.h"
+#include "monitor_identity.h"
 #include "json.hpp"
 using json=nlohmann::json;
 namespace fake {

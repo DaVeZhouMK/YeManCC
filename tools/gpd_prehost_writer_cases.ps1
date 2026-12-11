@@ -13,13 +13,26 @@ function Get-GpdPreHostWriterSelection {
     if(!$Selection -or ($Selection.Count -eq 1 -and [string]::IsNullOrWhiteSpace($Selection[0]))){throw 'Empty GPD pre-Host selection'}
     if($Selection.Count -eq 1 -and $Selection[0] -ceq 'all'){$Selection=$allowed}
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    foreach($item in $Selection){if(($allowed -cnotcontains $item -and $item -cne 'win5-return-exit2') -or !$seen.Add($item)){throw ('Unknown or duplicate GPD pre-Host selection: '+$item)}}
+    foreach($item in $Selection){if(($allowed -cnotcontains $item -and $item -cnotin @('win5-return-exit2','win5-return-veto','win5-switch-veto')) -or !$seen.Add($item)){throw ('Unknown or duplicate GPD pre-Host selection: '+$item)}}
     $positive=@([regex]::Matches($body,'"(GPD (?:prehost|firstqueue) [^"\r\n]+)"')|ForEach-Object{$_.Groups[1].Value}|Where-Object{
         $_ -cnotin @('GPD prehost live writer refuses settle and inverse and new ticket','GPD prehost old inverse still blocks at130s','GPD prehost rejection retains original return for ')
     })
     if(!$positive.Count){throw 'GPD pre-Host original assertion names are missing'}
     $expected=[ordered]@{}
     foreach($item in $Selection){
+        if($item -ceq 'win5-switch-veto'){
+            $switchRows=@([regex]::Matches($body,'"(Win5 switch [^"\r\n]+)"')|ForEach-Object{$_.Groups[1].Value})
+            if($switchRows.Count -ne 9){throw 'Win5 switch assertion inventory changed'}
+            $expected[$item]=@($positive[0])+$switchRows
+            continue
+        }
+        if($item -ceq 'win5-return-veto'){
+            $shared=@([regex]::Matches($body,'"(Win5 prehost [^"\r\n]+)"')|ForEach-Object{$_.Groups[1].Value})
+            $veto=@([regex]::Matches($body,'"(Win5 veto [^"\r\n]+)"')|ForEach-Object{$_.Groups[1].Value})
+            if($shared.Count -ne 17 -or $veto.Count -ne 8){throw 'Win5 veto assertion inventory changed'}
+            $expected[$item]=@($positive[0])+@($shared[0..5])+$veto
+            continue
+        }
         if($item -ceq 'win5-return-exit2'){
             $fieldNames=@([regex]::Matches($body,'"(Win5 prehost [^"\r\n]+)"')|ForEach-Object{$_.Groups[1].Value})
             if($fieldNames.Count -ne 17){throw 'Win5 directed assertion inventory changed'}

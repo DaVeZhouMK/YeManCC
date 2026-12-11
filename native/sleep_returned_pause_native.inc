@@ -83,7 +83,11 @@ static bool sgWorkDeliveryCovers(const SgWorkItem& pending,const SgWorkItem& ite
     if(pending.pauseCanceledDelivery||pending.kind!=item.kind||pending.generation!=item.generation)return false;
     if(!pending.wakeBoundaryMatches(item.wakeSleepSequence,item.wakeSuspendSerial))return false;
     // A later S4 witness can survive an entry that supersedes this queued wake.
-    if(pending.wakeOriginal107<item.wakeOriginal107)return false;
+    if(pending.wakeOriginal107<item.wakeOriginal107||!pending.gameWakeCanCover(item))return false;
+    // Keep the incoming resource/Ready delivery. An older wake can cover it
+    // only if it also covers the incoming game's current kernel boundary.
+    if(item.gameWakeKernelCurrent(item.wakeGameKnownEntry)&&
+       !pending.gameWakeKernelCurrent(item.wakeGameKnownEntry))return false;
     if(item.kind!=SgWork::Suspend)return true;
     if((pending.pauseOrdinaryWitness&&!sgOrdinaryPauseCurrent(pending))||
        (pending.pauseEntryFileTime&&!sgReturnedPauseCurrent(pending)))return false;
@@ -114,7 +118,9 @@ static bool sgRetainWorkDeliveryLocked(const SgWorkItem& item,bool returned) {
         if(!item.wakeBoundaryMatches(sequence,serial))return false;
         auto& retained=g_sgRetainedWorkDelivery[slot];
         if(retained.order&&(!retained.item.wakeBoundaryMatches(sequence,serial)||
-            retained.item.wakeOriginal107<item.wakeOriginal107))retained={};
+            retained.item.wakeOriginal107<item.wakeOriginal107||!retained.item.gameWakeCanCover(item)||
+            (item.gameWakeKernelCurrent(item.wakeGameKnownEntry)&&
+             !retained.item.gameWakeKernelCurrent(item.wakeGameKnownEntry))))retained={};
     }
     if(slot>=g_sgRetainedWorkDelivery.size()||g_sgRetainedWorkDelivery[slot].order||g_sgRetainedWorkOrder==~0ull)
         throw std::bad_alloc();

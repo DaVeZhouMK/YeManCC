@@ -3,41 +3,196 @@
 param(
     [Parameter(Mandatory)][string]$CandidateRepo,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}\z')][string]$ExpectedCommit,
-    [Parameter(Mandatory)][string]$ScratchRoot
+    [Parameter(Mandatory)][string]$ScratchRoot,
+    [switch]$FullPackage
 )
 
 $ErrorActionPreference = 'Stop'
-$CandidateRepo = (Resolve-Path -LiteralPath $CandidateRepo).Path
-$ScratchRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ScratchRoot)
-$prefix = [IO.Path]::TrimEndingDirectorySeparator($CandidateRepo) + [IO.Path]::DirectorySeparatorChar
-if ($ScratchRoot.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $ScratchRoot)) {
-    throw 'ScratchRoot must be a new directory outside the candidate repository.'
+foreach ($name in 'GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_COMMON_DIR') {
+    if ([Environment]::GetEnvironmentVariable($name, 'Process')) { throw "Clear $name before running an isolated rehearsal." }
 }
+$CandidateRepo = (Resolve-Path -LiteralPath $CandidateRepo).ProviderPath
+$ScratchRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ScratchRoot)
+foreach ($protected in @($CandidateRepo, (Split-Path -Parent $PSScriptRoot))) {
+    $dir = [IO.Path]::TrimEndingDirectorySeparator($protected)
+    if ($ScratchRoot.Equals($dir, [StringComparison]::OrdinalIgnoreCase) -or
+        $ScratchRoot.StartsWith($dir + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'ScratchRoot must be outside both the candidate repository and the source of this entry point.'
+    }
+}
+for ($dir = [IO.DirectoryInfo]::new($ScratchRoot); $dir; $dir = $dir.Parent) {
+    if ($dir.Exists -and ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "ScratchRoot must not traverse a junction or symbolic link: $($dir.FullName)"
+    }
+}
+if (Test-Path -LiteralPath $ScratchRoot) { throw 'ScratchRoot must be a new directory.' }
 $resolved = & git -C $CandidateRepo rev-parse --verify "$ExpectedCommit^{commit}"
 if ($LASTEXITCODE -ne 0 -or $resolved -cne $ExpectedCommit) { throw 'Candidate commit is not available in the source repository.' }
 
 New-Item -ItemType Directory -Path $ScratchRoot | Out-Null
 $source = Join-Path $ScratchRoot 'Mainline/YeManCC-source/YeManCC'
-New-Item -ItemType Directory -Path (Split-Path -Parent $source) | Out-Null
-# Share immutable objects only; do not read or copy the working tree.
-& git clone --shared --no-checkout -- $CandidateRepo $source
-if ($LASTEXITCODE -ne 0) { throw 'Local release clone failed.' }
-& git -C $source checkout --detach $ExpectedCommit
-if ($LASTEXITCODE -ne 0) { throw 'Local release checkout failed.' }
-$head = & git -C $source rev-parse HEAD
-if ($LASTEXITCODE -ne 0 -or $head -cne $ExpectedCommit) { throw 'Local release checkout drifted.' }
-foreach ($relative in 'node_modules','src/version.ts','native/version.h') {
-    if (Test-Path -LiteralPath (Join-Path $source $relative)) { throw "Checkout is not clean: $relative" }
+$receiptName = if ($FullPackage) { 'local-ci-full-package.json' } else { 'local-ci-precheck.json' }
+$steps = [Collections.Generic.List[object]]::new()
+$receipt = [ordered]@{
+    status = 'FAIL'; commit = $ExpectedCommit; checkout = $source; version = $null
+    started = [DateTimeOffset]::UtcNow; toolset = $null; frontend = 'NOT_RUN'; github = 'NOT_RUN'
+    nativeCompile = 'NOT_RUN'; packageBuild = 'NOT_RUN'; packageReadback = 'NOT_RUN'; fixtureValidation = 'NOT_RUN'
+    steps = $steps
+}
+$previousEnv = @{}
+$inCheckout = $false
+
+function Invoke-RehearsalPhase([string]$Name, [scriptblock]$Body) {
+    $started = [DateTimeOffset]::UtcNow
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $result = 'FAIL'
+    Write-Host "[$($started.ToString('o'))] $Name"
+    try {
+        & $Body
+        $result = 'PASS'
+    } finally {
+        $steps.Add([ordered]@{ name = $Name; started = $started; seconds = [math]::Round($clock.Elapsed.TotalSeconds, 3); status = $result })
+    }
 }
 
-$msvc = & (Join-Path $source 'tools/enter-release-msvc.ps1') -EvidenceDir $ScratchRoot
-$msvc | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ScratchRoot 'msvc.json') -Encoding utf8
-& (Join-Path $source 'tools/test-release-frontend.ps1') -EvidenceDir $ScratchRoot
-$changes = & git -C $source status --porcelain --untracked-files=no
-if ($LASTEXITCODE -ne 0 -or $changes) { throw 'Precheck modified tracked candidate sources.' }
-$receipt = [pscustomobject]@{
-    status = 'PASS_LOCAL_CI_PRECHECK_ONLY'; commit = $head; checkout = $source
-    toolset = $msvc.toolset; frontend = 'PASS'; github = 'NOT_RUN'; nativeCompile = 'NOT_RUN'; packageBuild = 'NOT_RUN'
+function Set-RehearsalEnv([string]$Name, [string]$Value) {
+    if (!$previousEnv.ContainsKey($Name)) { $previousEnv[$Name] = [Environment]::GetEnvironmentVariable($Name, 'Process') }
+    [Environment]::SetEnvironmentVariable($Name, $Value, 'Process')
 }
-$receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ScratchRoot 'local-ci-precheck.json') -Encoding utf8
-$receipt
+
+function Assert-RehearsalCheckout([switch]$AfterBuild) {
+    $head = & git -C $source rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or $head -cne $ExpectedCommit) { throw 'Local release checkout drifted.' }
+    $changes = @(& git -C $source status --porcelain=v1 --untracked-files=no)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the rehearsal checkout status.' }
+    if (!$AfterBuild) {
+        if ($changes.Count) { throw 'Tracked candidate sources changed before the FastRelease build.' }
+        return
+    }
+    $receipt['postBuildTrackedChanges'] = $changes
+    # FastRelease refreshes tracked payloads in its disposable checkout. Permit
+    # only in-place writes to known generated files, never edits to source,
+    # deletions or staging. The immutable Git tree (not these bytes) is archived.
+    $generatedOutputs = @(
+        'CustomSteamLibrary/CustomSteamLibrary.exe', 'CustomSteamLibrary/SteamArtworkLab.exe',
+        'CustomSteamLibrary/package-manifest.json',
+        'PowerControl/battery-host/YeManBatteryHost.dll', 'PowerControl/battery-host/battery-host.payload.json',
+        'PowerControl/decky/plugins/ymcc-sidebar/dist/index.js',
+        'PowerControl/light-setter/YeManLightSetter.dll', 'PowerControl/light-setter/YeManLightSetter.exe',
+        'PowerControl/light-setter/YeManLightSetter.pdb',
+        'PowerControl/redist/HIDMaestroSetup.dll', 'PowerControl/redist/HIDMaestroSetup.exe',
+        'PowerControl/redist/HIDMaestroSetup.deps.json', 'PowerControl/redist/HIDMaestroSetup.runtimeconfig.json',
+        'PowerControl/redist/HIDMaestroSetup.manifest.json'
+    )
+    foreach ($change in $changes) {
+        if (!$change.StartsWith(' M ', [StringComparison]::Ordinal) -or $change.Substring(3) -cnotin $generatedOutputs) {
+            throw "Unexpected tracked change during FastRelease: $change"
+        }
+    }
+}
+
+try {
+    Invoke-RehearsalPhase 'checkout' {
+        New-Item -ItemType Directory -Path (Split-Path -Parent $source) | Out-Null
+        # Share Git objects, not working files. Keep the candidate ref alive for the whole run.
+        & git clone --shared --no-checkout -- $CandidateRepo $source
+        if ($LASTEXITCODE -ne 0) { throw 'Local release clone failed.' }
+        & git -C $source remote remove origin
+        if ($LASTEXITCODE -ne 0) { throw 'Could not remove the local clone remote.' }
+        & git -C $source checkout --detach $ExpectedCommit
+        if ($LASTEXITCODE -ne 0) { throw 'Local release checkout failed.' }
+        Assert-RehearsalCheckout
+        foreach ($relative in 'node_modules','src/version.ts','native/version.h') {
+            if (Test-Path -LiteralPath (Join-Path $source $relative)) { throw "Checkout is not clean: $relative" }
+        }
+    }
+    Push-Location -LiteralPath $source
+    $inCheckout = $true
+    Set-RehearsalEnv YEMAN_WORKSPACE_ROOT $ScratchRoot
+
+    $version = Invoke-RehearsalPhase 'candidate-inputs' {
+        . (Join-Path $source 'tools/release-version-readback.ps1')
+        $candidateVersion = Assert-YmccExportSourceVersion -ProjectRoot $source -ExpectedCommit $ExpectedCommit
+        if (!(Test-Path -LiteralPath (Join-Path $source "docs/release-notes/v$candidateVersion.md") -PathType Leaf)) {
+            throw "Release notes missing for $candidateVersion."
+        }
+        & (Join-Path $source 'tools/verify-fan-release-inputs.ps1') -ExpectedCommit $ExpectedCommit | Out-Host
+        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $source 'tools/verify-source-release-inputs.ps1') | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'Clean Git release inputs are missing or changed.' }
+        $candidateVersion
+    }
+    $receipt.version = $version
+
+    $msvc = Invoke-RehearsalPhase 'msvc' {
+        $envFile = Join-Path $ScratchRoot 'local-msvc.env'
+        $info = & (Join-Path $source 'tools/enter-release-msvc.ps1') -EvidenceDir $ScratchRoot -GitHubEnvFile $envFile
+        foreach ($line in Get-Content -LiteralPath $envFile) {
+            $separator = $line.IndexOf('=')
+            if ($separator -le 0) { throw 'Invalid compiler environment entry.' }
+            Set-RehearsalEnv $line.Substring(0, $separator) $line.Substring($separator + 1)
+        }
+        # MSVC x64 is the compiler lane, not an override of managed OutputPath.
+        Set-RehearsalEnv Platform ''
+        $info | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ScratchRoot 'msvc.json') -Encoding utf8
+        $info
+    }
+    $receipt.toolset = $msvc.toolset
+    if ($FullPackage) {
+        Invoke-RehearsalPhase 'managed-output-lane' {
+            $properties = & dotnet msbuild InputHost/YeManInputHost.csproj -nologo -p:Configuration=Release -getProperty:Platform,PlatformTarget,OutputPath
+            if ($LASTEXITCODE -ne 0) { throw 'InputHost output-lane evaluation failed.' }
+            $properties = ($properties -join "`n") | ConvertFrom-Json
+            if ($properties.Properties.PlatformTarget -ne 'x64' -or $properties.Properties.OutputPath -ne 'bin\Release\net10.0-windows\') {
+                throw 'InputHost must use the same x64 output lane as the hosted release.'
+            }
+        }
+    }
+    Invoke-RehearsalPhase 'frontend-precheck' {
+        $fixtureDir = Join-Path $ScratchRoot 'ReleaseFixtureTemp'
+        New-Item -ItemType Directory -Path $fixtureDir | Out-Null
+        Set-RehearsalEnv YMCC_LOCAL_RELEASE_FIXTURE_ROOT $fixtureDir
+        & (Join-Path $source 'tools/test-release-frontend.ps1') -EvidenceDir $fixtureDir
+        Assert-RehearsalCheckout
+    }
+    $receipt.frontend = 'PASS'
+    if ($FullPackage) {
+        Invoke-RehearsalPhase 'fastrelease-build-and-package' {
+            $receipt.nativeCompile = 'NOT_CONFIRMED'; $receipt.packageBuild = 'NOT_CONFIRMED'
+            & (Join-Path $source 'tools/publish.ps1') -WorkspaceRoot $ScratchRoot -FastRelease -ExpectedVersion $version -ExpectedCommit $ExpectedCommit
+            if ($LASTEXITCODE -ne 0) { throw "FastRelease failed: $LASTEXITCODE" }
+            $receipt.nativeCompile = 'PASS'; $receipt.packageBuild = 'PASS'
+        }
+        Invoke-RehearsalPhase 'package-readback' {
+            $receipt.packageReadback = 'NOT_CONFIRMED'
+            Assert-RehearsalCheckout -AfterBuild
+            $manifest = Get-Content -LiteralPath (Join-Path $ScratchRoot 'Release/version.json') -Raw -Encoding utf8 | ConvertFrom-Json
+            if ($manifest.version -cne $version -or $manifest.releaseMode -cne 'fast' -or $manifest.fixtureValidation -cne 'NOT_RUN') {
+                throw 'Local package does not declare the candidate version and FastRelease scope.'
+            }
+            $identityPath = Join-Path $ScratchRoot 'Build/Validation/ExportIdentity/PACKAGE-VERSION-READBACK.json'
+            $identity = Get-Content -LiteralPath $identityPath -Raw -Encoding utf8 | ConvertFrom-Json
+            $zipPath = Join-Path $ScratchRoot 'Release/Packages/YeManCC.zip'
+            $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+            if ($identity.version -cne $version -or $identity.zipSha256 -ine $hash -or $manifest.sha256 -ine $hash) {
+                throw 'Local program ZIP hash or version disagrees with FastRelease readback.'
+            }
+            & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $source 'tools/fan_host_path_gate.ps1') -ProjectRoot $source -ReleaseZip $zipPath
+            if ($LASTEXITCODE -ne 0) { throw 'Local program ZIP failed the Fan Host V2 gate.' }
+            $receipt['programZip'] = $zipPath
+            $receipt['identity'] = $identity
+            $receipt.packageReadback = 'PASS'
+        }
+        $receipt.status = 'PASS_LOCAL_FULL_PACKAGE'
+    } else {
+        $receipt.status = 'PASS_LOCAL_CI_PRECHECK_ONLY'
+    }
+} catch {
+    $receipt['error'] = $_.Exception.Message
+    throw
+} finally {
+    if ($inCheckout) { Pop-Location }
+    foreach ($name in $previousEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $previousEnv[$name], 'Process') }
+    $receipt['completed'] = [DateTimeOffset]::UtcNow
+    $receipt | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $ScratchRoot $receiptName) -Encoding utf8
+}
+[pscustomobject]$receipt

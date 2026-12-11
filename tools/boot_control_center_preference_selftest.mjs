@@ -14,16 +14,24 @@ function select(text, ...names) {
 }
 const power = select(source('src/views/PowerView.vue').split('<script setup lang="ts">')[1].split('</script>')[0], 'onBootToggle', 'retryBootToggle');
 const bridge = select(source('src/bridge/yeman.ts'), 'bootMirrorWriteTail', 'bootMirrorPreferenceUnconfirmed', 'queueBootMirrorWrite', 'bindScheduledTaskPower', 'guardBootMirrorPower', 'commitBootMirrorPreference', 'setBootMirrorPreference', 'healBootMirror');
-function fixture({ desired = false, task = false, known = true, taskFailure = false, lateTaskFailure = false, saveFailure = false } = {}) {
+function fixture({ desired = false, task = false, known = true, taskFailure = false, lateTaskFailure = false, saveFailure = false, rotateAfterSave = false } = {}) {
   const calls = [];
-  let refresh = Promise.resolve();
+  let refresh = Promise.resolve(), publication = 7, displayed = 7;
   const context = vm.createContext({
     busy: { value: false }, bootOn: { value: task }, bootMirrorKnown: { value: known }, errMsg: { value: '' }, bootRetry: { value: null },
     canRefresh: () => true, captureKeyFeedbackControlChange: () => cue => calls.push(['cue', cue]),
     startupFeedbackEpoch: 1, ownsStartupFeedback: epoch => epoch === 1,
     BOOT_CONTROL_CENTER_TASK: 'control-center',
-    getSharedPowerLifecycle: () => ({ publicationRevision: 7 }),
-    captureTaskBatchPower() { return { powerScope: [1, 0, 0], publicationRevision: 7, check() {}, async confirm() {} }; },
+    getSharedPowerLifecycle: () => ({ publicationRevision: publication }),
+    captureTaskBatchPower() { return { powerScope: [1, 0, 0], publicationRevision: publication, check() {}, async confirm() {} }; },
+    bootRetryCurrent: undefined,
+    beginTaskSwitch(key) {
+      assert.equal(key,'boot');
+      const original=displayed;
+      if(original!==publication)return;
+      return {origin:{current:()=>original===publication},permit:context.captureTaskBatchPower()};
+    },
+    taskSwitchState(key,known) { assert.equal(key,'boot');context.bootMirrorKnown.value=known; },
     withFirstTaskPower(signal, run) { return run(context.captureTaskBatchPower()); },
     getSettingsGeneration() { return 1; }, assertSettingsGeneration(generation) { assert.equal(generation, 1); },
     async toggleTask(name, on) {
@@ -45,19 +53,20 @@ function fixture({ desired = false, task = false, known = true, taskFailure = fa
     },
     async readSettingsSection() { calls.push(['read']); return { bootControlCenter: desired }; },
     async updateSettings(mutator, _options, admission) {
-      assert.equal(admission.powerPublicationRevision, 7);
+      assert.equal(admission.powerPublicationRevision, publication);
       admission.check();
       const settings = { startupDesired: { bootControlCenter: desired } };
       mutator(settings);
       calls.push(['save', settings.startupDesired.bootControlCenter]);
       if (saveFailure) throw Error('storage denied');
       desired = settings.startupDesired.bootControlCenter;
+      if (rotateAfterSave) ++publication;
     },
   });
   vm.runInContext(ts.transpileModule(power + '\n' + bridge + '\n' +
     'globalThis.press = onBootToggle; globalThis.retry = typeof retryBootToggle === "function" ? retryBootToggle : null; globalThis.heal = typeof healBootMirror === "function" ? healBootMirror : null;',
     { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
-  return { context, calls, state: () => [desired, task], async press(on) { await context.press(on, () => calls.push(['accept'])); await refresh; } };
+  return { context, calls, rotate({reread=false}={}) {++publication;if(reread)displayed=publication;}, state: () => [desired, task], async press(on) { await context.press(on, () => calls.push(['accept'])); await refresh; } };
 }
 
 const unknown = fixture({ known: false });
@@ -110,4 +119,16 @@ assert.equal(lostConfirmation.context.bootRetry.value, null);
 assert.equal(lostConfirmation.context.errMsg.value, '');
 await lostConfirmation.context.retry({});
 assert.equal(lostConfirmation.calls.length, 5, 'no retry should remain after success');
-console.log('PASS: control-center task persistence, serialization and same-direction retry');
+const stale=fixture();stale.rotate();await stale.press(true);
+assert(!stale.calls.some(([call])=>['task','save','accept'].includes(call)), 'stale presentation submitted a control-center task write');
+const staleRetry=fixture({desired:true,task:true,lateTaskFailure:true});
+await staleRetry.press(false);assert.equal(staleRetry.context.bootRetry.value,false);
+const beforeRetry=staleRetry.calls.length;staleRetry.rotate({reread:true});await staleRetry.context.retry({});
+assert.equal(staleRetry.calls.length,beforeRetry,'old retry borrowed a successor Ready');
+const committed=fixture({rotateAfterSave:true});
+await committed.press(true);
+assert.deepEqual(committed.state(),[true,true], 'already committed task or preference must not be reverted');
+assert.equal(committed.context.bootOn.value,true,'independent read should reflect the committed scheduler state');
+assert.equal(committed.context.bootRetry.value,null,'revoked receipt must not grant a retry');
+assert(!committed.calls.some(([call])=>call==='accept'),'late success was credited to a retired gesture');
+console.log('PASS: control-center task persistence, serialization and same-direction retry; stale switch/retry denied');

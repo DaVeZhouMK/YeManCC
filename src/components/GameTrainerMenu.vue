@@ -9,7 +9,9 @@ import { captureAndLockGameTarget, type LockedGameTarget } from '@/bridge/gameQu
 import { focusGamepadElement, getGamepadPopupPlacement, getGamepadViewportSafeArea } from '@/gamepad/focus';
 import { topGamepadModal } from '@/gamepad/controlScope';
 import { openCheatEngine, openGameTrainerManager } from '@/bridge/gameTrainer';
-import { getUiSetting, loadUiSettings, setUiSettings } from '@/bridge/uiSettings';
+import { getUiSetting, refreshUiScopedSwitch, setUiScopedSwitch } from '@/bridge/uiSettings';
+import { captureSharedPowerPublicationPermit } from '@/bridge/powerLifecycleState';
+import { subscribeTrainerLifecycle } from '@/bridge/trainerLifecycle';
 
 const props = defineProps<{ gameName: string; busy: boolean; hint: string; hasGame: boolean; game?: DetectedGame | null; message?: string; error?: string; origin: KeyFeedbackScope | null }>();
 const emit = defineEmits<{
@@ -26,6 +28,8 @@ let scannerOpenFeedback: KeyFeedbackScope | null = null;
 const style = ref<Record<string, string>>({ position: 'fixed' });
 const autoEnabled = ref(getUiSetting('trainerAutoPrepare'));
 const saving = ref(false);
+const autoPreferenceReady = ref(false);
+let trainerReady = false, autoPreferenceEpoch = 0, stopAutoPreference: (() => void) | undefined;
 const opening = ref(false);
 const ceScanAvailable = ref(false);
 const launchLabel = computed(() => props.busy ? '取消等待启动' : props.hasGame ? `启动 ${props.gameName} 游戏修改器` : '未识别到游戏');
@@ -104,21 +108,51 @@ function pageCommand(event: Event): void {
 function keydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') back(event);
 }
-function syncSettings(): void { autoEnabled.value = getUiSetting('trainerAutoPrepare'); }
-function toggleAuto(event: MouseEvent): void | Promise<void> {
-  if (saving.value || !ownsPanel()) return;
-  const desired = !autoEnabled.value;
-  return feedbackOnChange(event, 'switch', desired, () => autoEnabled.value, () => saveAuto(desired));
-}
-async function saveAuto(desired: boolean): Promise<void> {
+function readAutoPreference(): void {
+  if (closed || !trainerReady || saving.value || autoPreferenceReady.value) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
+  const epoch = autoPreferenceEpoch;
+  const current = () => !closed && trainerReady && epoch === autoPreferenceEpoch && permit.current();
   saving.value = true;
-  try {
-    await setUiSettings({ trainerAutoPrepare: desired });
-    if (closed) return;
-    syncSettings();
-    emit('status', { message: autoEnabled.value ? '已开启自动下载修改器' : '已关闭自动下载修改器，已下载文件仍可启动' });
-  } catch (error) { if (!closed) emit('status', { error: `修改自动下载设置失败：${(error as Error).message}` }); }
-  finally { saving.value = false; }
+  void refreshUiScopedSwitch('trainerAutoPrepare', permit).then(saved => {
+    if (!current()) return;
+    autoEnabled.value = saved;
+    autoPreferenceReady.value = true;
+  }).catch(() => { /* Leave disabled until confirmed Ready can read again. */ }).finally(() => {
+    saving.value = false;
+    if (!current()) readAutoPreference();
+  });
+}
+function onAutoPreferenceChanged(): void {
+  if (!autoPreferenceReady.value || getUiSetting('trainerAutoPrepare') === autoEnabled.value) return;
+  autoPreferenceReady.value = false;
+  readAutoPreference();
+}
+function toggleAuto(event: MouseEvent): void | Promise<void> {
+  if (saving.value || !trainerReady || !autoPreferenceReady.value || !ownsPanel()) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
+  const epoch = autoPreferenceEpoch, desired = !autoEnabled.value;
+  const current = () => !closed && trainerReady && epoch === autoPreferenceEpoch && permit.current();
+  let confirmed: boolean | null = null;
+  return feedbackOnChange(event, 'switch', desired, () => current() && ownsPanel() ? confirmed : null, async () => {
+    saving.value = true;
+    autoPreferenceReady.value = false;
+    try {
+      const saved = await setUiScopedSwitch('trainerAutoPrepare', desired, permit);
+      if (!current()) return;
+      confirmed = autoEnabled.value = saved;
+      autoPreferenceReady.value = true;
+      if (ownsPanel()) emit('status', saved !== desired ? { error: '自动下载设置保存回读不一致' } :
+        { message: saved ? '已开启自动下载修改器' : '已关闭自动下载修改器，已下载文件仍可启动' });
+    } catch (error) {
+      if (current() && ownsPanel()) emit('status', { error: `修改自动下载设置失败：${(error as Error).message}` });
+    } finally {
+      saving.value = false;
+      readAutoPreference();
+    }
+  });
 }
 function actionFeedback(event: MouseEvent): () => void {
   const origin = captureKeyFeedbackPopupActivation(event);
@@ -185,8 +219,13 @@ onMounted(() => {
   if (items.value) menuResize.observe(items.value);
   window.addEventListener('scroll', anchorScrolled, true);
   window.addEventListener('resize', position);
-  window.addEventListener('ui-settings:changed', syncSettings);
-  void loadUiSettings().then(syncSettings).catch(() => {});
+  window.addEventListener('ui-settings:changed', onAutoPreferenceChanged);
+  window.addEventListener('ui-settings:loaded', onAutoPreferenceChanged);
+  stopAutoPreference = subscribeTrainerLifecycle(() => {
+    ++autoPreferenceEpoch;
+    trainerReady = false;
+    autoPreferenceReady.value = false;
+  }, () => { trainerReady = true; readAutoPreference(); }, readAutoPreference);
   void isGameValueScanAvailable().then(value => { if (!closed) { ceScanAvailable.value = value; void nextTick(position); } }).catch(() => {});
 });
 onBeforeUnmount(() => {
@@ -198,7 +237,9 @@ onBeforeUnmount(() => {
   menuResize?.disconnect(); menuResize = null;
   window.removeEventListener('scroll', anchorScrolled, true);
   window.removeEventListener('resize', position);
-  window.removeEventListener('ui-settings:changed', syncSettings);
+  stopAutoPreference?.();
+  window.removeEventListener('ui-settings:changed', onAutoPreferenceChanged);
+  window.removeEventListener('ui-settings:loaded', onAutoPreferenceChanged);
 });
 </script>
 
@@ -214,7 +255,7 @@ onBeforeUnmount(() => {
         <button type="button" class="trainer-menu-action" data-gp-row="1" data-gp-col="0" data-key-feedback-own-cue :disabled="opening" @click="openTool($event, 'manager')"><AppIcon name="folder" /><span><strong>打开修改器管理器</strong><small>Game Cheats Manager</small></span></button>
         <button v-if="ceScanAvailable" type="button" class="trainer-menu-action" data-gp-row="2" data-gp-col="0" data-trainer-value-scan data-key-feedback-own-cue :disabled="(!game && !getGameValueSessionTarget()) || opening" @click="openScanner"><AppIcon name="search" /><span><strong>简单改数值</strong><small>填数字 · 变化一次 · 一起修改</small></span></button>
         <button type="button" class="trainer-menu-action" data-gp-row="3" data-gp-col="0" data-trainer-ce data-key-feedback-own-cue :disabled="opening" @click="openTool($event, 'ce')"><AppIcon name="bolt" /><span><strong>启动 Cheat Engine</strong><small>与修改器管理器共用 CE 配置</small></span></button>
-        <button type="button" class="trainer-menu-action" data-gp-row="4" data-gp-col="0" :disabled="saving" :aria-pressed="autoEnabled" data-key-feedback-own-cue @click="toggleAuto"><AppIcon name="rotate" /><span><strong>{{ autoEnabled ? '关闭自动下载修改器' : '开启自动下载修改器' }}</strong><small>{{ autoEnabled ? '识别游戏后，在额度内后台下载' : '自动下载已关闭' }}</small></span></button>
+        <button type="button" class="trainer-menu-action" data-gp-row="4" data-gp-col="0" :disabled="saving || !autoPreferenceReady" :aria-pressed="autoEnabled" data-key-feedback-own-cue @click="toggleAuto"><AppIcon name="rotate" /><span><strong>{{ autoEnabled ? '关闭自动下载修改器' : '开启自动下载修改器' }}</strong><small>{{ autoEnabled ? '识别游戏后，在额度内后台下载' : '自动下载已关闭' }}</small></span></button>
         </div>
         <button type="button" class="trainer-menu-cancel" data-gp-row="5" data-gp-col="0" data-key-feedback-own-cue @click="dismiss"><span class="controller-key trainer-key-b" data-controller-key="B">B</span>关闭页面</button>
       </section>

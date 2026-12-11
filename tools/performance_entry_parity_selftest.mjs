@@ -120,6 +120,29 @@ await check('Production slider queues dispatch after saving, with the edited ban
   assert.deepEqual(calls,['queued','receipt'],'same-value retry dispatches without a settings publication');
  }
 });
+await check('Production slider cannot borrow a new RTSS publication after saving',async()=>{
+ let dispatches=0;
+ const f=createPerformanceMemoryFixture({ports:{
+  beforeSettingsCommit(next){
+   if(next.rtss.frameRates.ac.fps===80){
+    const original=f.readRuntimePower();
+    f.publishRuntimePower({publicationRevision:original.publicationRevision+1});
+   }
+  },
+  frameRateService:({repository})=>({...frames,
+   ensureGlobalFrameRates:()=>repository.readSettingsSection('rtss').then(value=>value.frameRates),
+   async applyIndependentFrameRates(){dispatches++;return true;},publishFrameRatesChanged(){},
+  }),
+ }});
+ const stop=f.observePower();
+ try {
+  await new Promise(resolve=>setImmediate(resolve));
+  const editor=vueEditor(f,'effective');const result=await editor.saveFrame(80);
+  assert.equal(f.settings.rtss.frameRates.ac.fps,80);
+  assert.equal(result.frameRateSaved,true);assert.equal(result.frameRateApplied,false);
+  assert.equal(dispatches,0);assert.match(editor.notice,/已保存.*RTSS 帧率下发未确认/);
+ } finally {stop();}
+});
 await check('TDP consistency: invalid CPU in exported automatic bank is visibly paused while TDP30 remains independent',()=>{
  const controls=models.normalizeContinuousControls(undefined);controls.ac.tdp=30;controls.ac.tdpCeiling=30;controls.ac.cpuValid=false;
  const snapshot={bank:controls.ac,side:'ac',actualSide:'ac',configured:true};

@@ -317,6 +317,7 @@ def main():
          'tools/focus_shortcut_input_evidence_selftest.py','tools/virtual_sample_tree_perf_selftest.py','deps/json/json.hpp','native/steam_light_gamepad_runtime.h','native/light_foreground_handoff.h','native/game_process_inventory.h','native/sleep_power_state.h','native/msi_native_foreground_isolation_runtime.h']
   inputs={path:(REPO/path).read_bytes() for path in paths}
   inputs['native/sleep_power_observation.h']=(REPO/'native/sleep_power_observation.h').read_bytes()
+  inputs['native/monitor_identity.h']=(REPO/'native/monitor_identity.h').read_bytes()
   for header in ['native/sleep_power_revocation.h','native/sleep_power_dispatch.h']:inputs[header]=(REPO/header).read_bytes()
   retired_policy='Retired by user direction 2026-11-13.' in inputs['native/steam_light_gamepad_runtime.h'].decode('utf-8-sig')
   result['retiredSourcePolicy']=retired_policy

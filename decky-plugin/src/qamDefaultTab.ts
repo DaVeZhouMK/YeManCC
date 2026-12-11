@@ -54,28 +54,32 @@ export function installConsoleDefault(dfl:any,host:any,id:number,owns:()=>boolea
   }catch{dispose();return inactive;}
   // Observe the real MenuStore transition once, below Toggle and Navigation.
   // Checking a connection does not require owning the console or selecting it.
-  // A missing afterPatch keeps the original selection-only behavior intact.
+  // A missing patch API keeps the original selection-only behavior intact.
   const open=Object.getOwnPropertyDescriptor(prototype,'OpenSideMenu');
-  if(typeof dfl.afterPatch==='function'&&typeof open?.value==='function'&&open.writable&&open.configurable){
-    const observation:any[]=[],opening=new WeakMap<object,boolean>();
+  if(typeof dfl.replacePatch==='function'&&typeof dfl.callOriginal==='symbol'&&
+     typeof open?.value==='function'&&open.writable&&open.configurable){
+    const opening=new WeakSet<object>();
     try{
-      observation.push(dfl.beforePatch(prototype,'OpenSideMenu',function consoleCheckBefore(this:any,args:any[]){
-        try{if(args[0]===dfl.SideMenu.QuickAccess)opening.set(this,checkable(this)&&this.GetOpenSideMenu()!==dfl.SideMenu.QuickAccess);}catch{}
-      }));
-      observation.push(dfl.afterPatch(prototype,'OpenSideMenu',function consoleCheckAfter(this:any,args:any[],result:any){
+      const observation:{original:Function}=dfl.replacePatch(prototype,'OpenSideMenu',function consoleCheckOpen(this:any,args:any[]){
         try{
-          if(args[0]!==dfl.SideMenu.QuickAccess)return result;
-          const opened=opening.get(this);opening.delete(this);
-          // Consuming the receipt before dispatch coalesces nested calls. A new
-          // call replaces an unfinished receipt if an earlier Steam call threw.
-          if(opened&&checkable(this)&&this.GetOpenSideMenu()===dfl.SideMenu.QuickAccess&&
+          if(args[0]!==dfl.SideMenu.QuickAccess||!checkable(this)||opening.has(this)||
+             this.GetOpenSideMenu()===dfl.SideMenu.QuickAccess)return dfl.callOriginal;
+        }catch{return dfl.callOriginal;}
+        // Only the outer observation owns the transition. Release it even
+        // when Steam throws; a nested call cannot overwrite its start state.
+        opening.add(this);
+        let result:any;
+        try{result=Reflect.apply(observation.original,this,args);}
+        finally{opening.delete(this);}
+        try{
+          if(checkable(this)&&this.GetOpenSideMenu()===dfl.SideMenu.QuickAccess&&
             typeof host.dispatchEvent==='function'&&typeof host.Event==='function')
             host.dispatchEvent(new host.Event('ymcc-decky-connection-check'));
         }catch{/* Observation must never change Steam's action or its return value. */}
         return result;
-      }));
-      patches.push(...observation);
-    }catch{for(const patch of observation.reverse())try{patch.unpatch();}catch{}}
+      });
+      patches.push(observation);
+    }catch{/* Preserve the selection-only hooks. */}
   }
   function dispose(){if(stopped)return;stopped=true;for(const patch of patches.reverse())try{patch.unpatch();}catch{}patches.length=0;}
   return {get active(){return !stopped&&owns();},dispose};

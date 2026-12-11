@@ -9,6 +9,10 @@ inline constexpr wchar_t kProfileScopeArgument[]=L"--ymcc-rtss-profile-scope-v1"
 // UpdateProfiles returned; scoped request retired before GUI refresh. It is
 // not a retryable UpdateProfiles failure or proof that the window refreshed.
 inline constexpr DWORD kProfileDispatchedUiRetired=0x214D5301;
+// UpdateProfiles returned; no window notification was attempted.
+inline constexpr DWORD kProfileDispatchedUiNotAttempted=0x214D5302;
+// UpdateProfiles returned; the window send did not complete successfully.
+inline constexpr DWORD kProfileDispatchedUiSendIncomplete=0x214D5303;
 class ProfilePower final {
     HANDLE owner_=nullptr,cancel_=nullptr;
     static HANDLE inherited(const wchar_t* text) noexcept {

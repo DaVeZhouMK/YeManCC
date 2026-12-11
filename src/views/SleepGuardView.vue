@@ -22,6 +22,7 @@ import {
   getPowerBtnIdx,
   setPowerBtnIdx,
   assertPowerButtonPolicy,
+  assertPowerButtonBattery,
   readSleepTimeoutPolicyConflict,
   PW,
   getActiveScheme,
@@ -79,6 +80,9 @@ const powerButtonReadbackInFlight = ref(false);
 const retiredPowerButtonWrites = new Map<boolean, PowerBtnIdx>();
 const sleepPowerPlanOptimizationEnabled = ref<boolean | null>(null);
 let sleepPlanRevision = 0;
+let sleepPlanWriting = false;
+const sleepPlanReadInFlight = ref<number | null>(null);
+let sleepPlanLastReadKey: string | undefined;
 const staticWakeAutoScanEnabled = ref<boolean | null>(null);
 const staticWakePreferenceLoading = ref(true);
 let staticWakePreferenceRevision = 0;
@@ -86,8 +90,18 @@ const staticWakeStatus = ref<StaticWakeStatus | null>(null);
 const staticWakeLoading = ref(false);
 const staticWakeAction = ref<'scan' | 'restore' | null>(null);
 const staticWakeError = ref('');
+const staticWakeStatusReadFailed = ref(false);
 const staticWakePendingRequest = ref<{ requestId: string; action: 'scan' | 'restore'; scope: StaticWakeActionAdmission } | null>(null);
 let staticWakeRevision = 0;
+let staticWakeStatusReadKey: string | undefined;
+// Keep a comparison baseline, never the old scope's coverage or authority.
+let staticWakeLastObservedScanEpoch: number | undefined;
+let staticWakeWarningScanEpoch: number | undefined;
+function setStaticWakeActionError(message: string) {
+  staticWakeError.value = message;
+  // A partial read of the next scan cannot move an existing warning's baseline.
+  staticWakeWarningScanEpoch = message ? staticWakeLastObservedScanEpoch : undefined;
+}
 let staticWakeViewActive = true;
 let staticWakeRefreshPending = false;
 type StaticWakeReceiptRead = { requestId: string; powerKey?: string; controller: AbortController; followup?: { powerKey?: string } };
@@ -115,9 +129,9 @@ function staticWakeScopeAdvanced(before: StaticWakeActionAdmission, after: Stati
 function reconcileSleepPowerReceipts(power: SharedPowerLifecycleSnapshot): void {
   const powerKey = staticWakeReadbackKey(power);
   if (wakePasswordMixed.value && wakePasswordMixed.value.key !== powerKey) wakePasswordMixed.value = null;
-  if (staticWakePendingRequest.value && powerKey) {
-    void refreshStaticWakeStatus(powerKey);
-  }
+  reconcileStaticWakeReadScope(powerKey);
+  if (powerKey && powerKey !== sleepPlanLastReadKey && sleepPowerPlanOptimizationEnabled.value === null)
+    void refreshSleepPlanPreference();
   observeSleepTimeoutScope(powerKey);
   void reconcileSleepTimeouts();
   observePowerButtonScope(powerKey);
@@ -140,21 +154,27 @@ const staticWakeNeedsRestore = computed(() => {
   if (staticWakeRestorePending.value) return true;
   const s = staticWakeStatus.value;
   const preference = staticWakeAutoScanEnabled.value;
-  return preference === false && (!!s?.enabled || (s?.restorePending ?? 0) > 0 || staticWakeError.value !== '');
+  return preference === false && (!!s?.enabled || (s?.restorePending ?? 0) > 0 || staticWakeStatusReadFailed.value || staticWakeError.value !== '');
 });
 const staticWakeSummary = computed(() => {
   if (staticWakeAction.value) return staticWakeAction.value === 'scan' ? '正在扫描并屏蔽支持项…' : '正在恢复本功能修改项…';
-  if (staticWakeError.value) return staticWakeError.value;
+  const pending = staticWakePendingRequest.value;
+  if (pending) {
+    const label = pending.action === 'restore' ? '上次恢复结果' : '上次扫描结果';
+    return staticWakeStatusReadFailed.value && !staticWakeLoading.value ? `${label}未确认，屏蔽状态读取失败` : `正在确认${label}…`;
+  }
   if (staticWakeLoading.value) return '正在读取屏蔽状态…';
+  if (staticWakeStatusReadFailed.value) return '屏蔽状态读取失败，当前状态未确认';
   const s = staticWakeStatus.value;
-  if (!s) return '屏蔽状态未知';
-  const journalBlock = staticWakeJournalBlock(s.lastError);
-  if (journalBlock) return journalBlock;
-  if (staticWakeAutoScanEnabled.value === true && !s.enabled && s.restorePending > 0)
-    return '自动扫描受阻 · 待恢复 ' + s.restorePending;
+  if (!s) return staticWakeError.value || '屏蔽状态未知';
+  const automaticScanBlocked = staticWakeAutoScanEnabled.value === true && !s.enabled && s.restorePending > 0;
+  const blocker = staticWakeJournalBlock(s.lastError) || staticWakeRestoreDeviceBlock(s);
+  if (blocker) return automaticScanBlocked ? `自动扫描受阻 · ${blocker}` : blocker;
+  if (automaticScanBlocked) return '自动扫描受阻 · 待恢复 ' + s.restorePending;
+  if (staticWakeError.value) return staticWakeError.value;
   if (!s.enabled && s.phase === 'idle' && !s.restorePending && !s.failed && !s.lastError)
     return staticWakeAutoScanEnabled.value === null ? '自动扫描设置未知' :
-      staticWakeAutoScanEnabled.value ? (s.lastScanEpoch > 0 ? '本功能修改项已恢复 · 自动扫描仍开启' : '已开启自动扫描 · 等待单次扫描') :
+      staticWakeAutoScanEnabled.value ? '自动扫描已开启 · 当前未屏蔽' :
       s.lastScanEpoch > 0 ? '本功能修改项已恢复' : '自动扫描已关闭';
   const phase = staticWakeRestorePending.value ? '恢复待完成' :
     s.phase === 'partial' || s.restorePending > 0 || s.failed > 0 || s.lastError ? '部分完成' : s.phase === 'applied' ? '已应用支持项' : '尚未应用';
@@ -171,6 +191,7 @@ const wakePasswordMixed = ref<{ key: string; ac: boolean; unconfirmed?: boolean 
 let wakePasswordRevision = 0;
 let wakePasswordWriting = false;
 let wakePasswordPairObserved = false;
+const wakePasswordUnconfirmed = ref<boolean | null>(null);
 
 // Windows 11“屏幕、睡眠和休眠超时”卡片：数值统一使用分钟，0=从不。
 const timeoutExpanded = ref(false);
@@ -270,25 +291,24 @@ function toggleTimeoutExpanded(event?: MouseEvent): void {
 const hibernateOn = ref<boolean | null>(null); // null=未检测（不强制设默认值）
 const fullS4Available = ref<boolean | null>(null);
 const sleepCapabilities = ref<{ modern: boolean | null; classic: boolean | null } | null>(null);
-// Both native consumers need original S0 entry evidence. Saving an off
+// All three S0 repair options need original S0 entry evidence. Saving an off
 // preference remains allowed if current support is unavailable or unknown.
-const canEnableS0Repairs = computed(() => !hibReadbackPending.value && sleepCapabilities.value?.modern === true);
+// S4's registry switch can remain unreadable even after the scoped capability
+// receipt arrives. Scope invalidation clears sleepCapabilities independently.
+const sleepCapabilityPending = computed(() => hibLoading.value || (hibReadbackPending.value && !sleepCapabilities.value));
+const canEnableS0Repairs = computed(() => !sleepCapabilityPending.value && sleepCapabilities.value?.modern === true);
 const s0RepairCapabilityHint = computed(() => {
-  if (hibReadbackPending.value) return '睡眠能力待确认，暂不能开启此项。';
+  if (sleepCapabilityPending.value) return '睡眠能力待确认，暂不能开启此项。';
   return sleepCapabilities.value?.modern === false
     ? '此设备未报告支持 S0；此项不适用于 S3 睡眠或 S4 休眠。'
     : '尚未确认 S0 现代待机支持，暂不能开启此项。';
 });
-// The timeout preference can be saved independently of capability. Native
-// admits the retry only from the original Windows S0 power-button evidence.
 const sleepTimeoutCapabilityHint = computed(() => {
-  if (hibReadbackPending.value) return '睡眠能力待确认；此项仅适用于 S0 现代待机。';
-  if (sleepCapabilities.value?.modern === true) return '适用于 S0 现代待机，不适用于 S3 睡眠或 S4 休眠。';
-  if (sleepCapabilities.value?.modern === false) return '系统未报告支持 S0；不适用于 S3 睡眠或 S4 休眠。';
-  return '尚未确认 S0 现代待机支持；没有对应的 Windows 入睡事件时不会重试。';
+  if (canEnableS0Repairs.value) return '适用于 S0 现代待机，不适用于 S3 睡眠或 S4 休眠。';
+  return s0RepairCapabilityHint.value + (cfg.retryOnSleepTimeout ? ' 已保存的开关仍可关闭。' : '');
 });
 const sleepCapabilityLabel = computed(() => {
-  if (hibLoading.value || hibReadbackPending.value) return '待确认';
+  if (sleepCapabilityPending.value) return '待确认';
   const caps = sleepCapabilities.value;
   if (!caps || (caps.modern === null && caps.classic === null)) return '未知';
   if (caps.modern === null) return `${caps.classic ? 'S3 传统睡眠' : '未报告支持 S3'}；S0 支持情况未知`;
@@ -322,7 +342,7 @@ const s0RepairButtonScope = computed(() => {
     '这里只说明电源计划设置，不代表当前供电；是否补救仍以 Windows 本轮证据为准，人工唤醒优先。'];
 });
 const powerButtonSleepHint = computed(() => {
-  if (hibLoading.value || hibReadbackPending.value) return '';
+  if (sleepCapabilityPending.value) return '';
   const supply = powerButtonHintSupply(0);
   if (!supply) return '';
   const { modern, classic } = sleepCapabilities.value ?? { modern: null, classic: null };
@@ -519,6 +539,9 @@ function finishHibernateStateWrite(ownsReceipt: () => boolean) {
   if (!ownsReceipt()) {
     invalidateHibernateState();
     void reconcileHibernateState();
+  } else if (hibernateOn.value === null && hibernateSupported.value !== false) {
+    // Do not replay a write whose resulting switch state could not be read.
+    hibReadbackPending.value = true;
   }
   void reconcileHibernateSize();
 }
@@ -633,14 +656,20 @@ async function onWakePassword(enabled: boolean, accepted: () => void) {
   const scope = sharedPowerWriteScope(submitted);
   const operationKey = staticWakeReadbackKey(submitted);
   const publication = submitted?.publicationRevision;
-  if (wakePasswordOn.value === enabled && !(enabled && wakePasswordMixed.value?.key === operationKey && operationKey)) return;
+  if (wakePasswordOn.value === enabled && wakePasswordUnconfirmed.value === null &&
+      !(enabled && wakePasswordMixed.value?.key === operationKey && operationKey)) return;
   if (!scope || !operationKey || publication === undefined) {
     msg.value = '电源状态未确认或已变化，请在唤醒后重试';
     return;
   }
-  const ownsReceipt = () => ownsSleepProtectionFeedback(feedbackEpoch) &&
-    staticWakeReadbackKey(getSharedPowerLifecycle()) === operationKey;
-  const markMixedUnconfirmed = () => {
+  const ownsReceipt = () => {
+    const current = getSharedPowerLifecycle();
+    return staticWakeViewActive && staticWakeReadbackKey(current) === operationKey &&
+      current?.publicationRevision === publication;
+  };
+  const markUnconfirmed = () => {
+    if (!staticWakeViewActive) return;
+    wakePasswordUnconfirmed.value = enabled;
     const mixed = wakePasswordMixed.value;
     if (mixed?.key === operationKey) wakePasswordMixed.value = { ...mixed, unconfirmed: true };
   };
@@ -654,7 +683,7 @@ async function onWakePassword(enabled: boolean, accepted: () => void) {
       expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence,
       powerPublicationRevision: publication,
     } });
-    if (!ownsReceipt()) return;
+    if (!ownsReceipt()) { markUnconfirmed(); return; }
     const validIndex = (value: number) => value === 0 || value === 1;
     // Native reports an aggregate for a known pair; require it to agree with both indexes.
     if (!state || typeof state.ok !== 'boolean' || typeof state.known !== 'boolean' ||
@@ -667,8 +696,9 @@ async function onWakePassword(enabled: boolean, accepted: () => void) {
     // This is an observed scheme pair, not the remembered UI preference.
     if (state.known) {
       wakePasswordPairObserved = true;
+      wakePasswordUnconfirmed.value = null;
       wakePasswordMixed.value = state.mixed ? { key: operationKey, ac: state.ac === 1 } : null;
-    } else markMixedUnconfirmed();
+    } else markUnconfirmed();
     if (!state.ok) {
       wakePasswordOn.value = state.known ? state.enabled : previous;
       msg.value = '唤醒密码设置失败：错误 ' + state.win32Error +
@@ -678,12 +708,12 @@ async function onWakePassword(enabled: boolean, accepted: () => void) {
       return;
     }
     wakePasswordOn.value = state.enabled;
-    accepted();
+    if (ownsSleepProtectionFeedback(feedbackEpoch)) accepted();
     if (state.reactivationError) msg.value = '电源方案已保存，但未能重新应用（错误 ' + state.reactivationError + '）。';
     else if (state.preferenceSaved === false) msg.value = '电源计划已设置，但开关状态记忆保存失败；下次打开可能显示默认值。';
   } catch (e) {
+    markUnconfirmed();
     if (!ownsReceipt()) return;
-    markMixedUnconfirmed();
     wakePasswordOn.value = previous;
     msg.value = '唤醒密码设置失败：' + (e as Error).message;
   } finally {
@@ -698,6 +728,18 @@ function onStaticWakeUpdated(): void {
   void refreshStaticWakeStatus();
 }
 
+function reconcileStaticWakeReadScope(powerKey: string | undefined) {
+  const changed = staticWakeStatusReadKey !== powerKey;
+  if (changed) {
+    staticWakeStatusReadKey = undefined;
+    staticWakeStatus.value = null;
+    staticWakeStatusReadFailed.value = false;
+    ++staticWakeRevision;
+    staticWakeLoading.value = false;
+  }
+  if (powerKey && (changed || staticWakePendingRequest.value)) void refreshStaticWakeStatus(powerKey);
+}
+
 async function refreshStaticWakeStatus(powerKey?: string) {
   if (!staticWakeViewActive) return;
   // A late manual ACK can precede a newer completion; read once after it settles.
@@ -705,7 +747,7 @@ async function refreshStaticWakeStatus(powerKey?: string) {
   const pending = staticWakePendingRequest.value;
   const readPower = getSharedPowerLifecycle();
   const readPowerKey = staticWakeReadbackKey(readPower);
-  if (pending && !readPowerKey) return; // Ready notification will reconcile the original request.
+  if (!readPowerKey) return; // Ready notification will reconcile the status and any original request.
   if (pending && staticWakeReceiptRead?.requestId === pending.requestId) {
     if (powerKey && powerKey === readPowerKey && powerKey !== staticWakeReceiptRead.powerKey) {
       staticWakeReceiptRead.controller.abort();
@@ -718,34 +760,37 @@ async function refreshStaticWakeStatus(powerKey?: string) {
   }
   const receiptRead: StaticWakeReceiptRead | undefined = pending ? { requestId: pending.requestId, powerKey: readPowerKey, controller: new AbortController() } : undefined;
   if (receiptRead) staticWakeReceiptRead = receiptRead;
+  if (staticWakeStatusReadKey !== readPowerKey) staticWakeStatus.value = null;
+  staticWakeStatusReadKey = readPowerKey;
   const revision = ++staticWakeRevision;
   const ownsStatusRead = () => staticWakeViewActive && revision === staticWakeRevision &&
-    (!receiptRead || readPowerKey === staticWakeReadbackKey(getSharedPowerLifecycle()));
+    readPowerKey === staticWakeReadbackKey(getSharedPowerLifecycle());
   staticWakeLoading.value = true;
   try {
     const status = await getStaticWakeStatus(pending?.requestId, receiptRead?.controller.signal);
     if (!ownsStatusRead()) return;
-    const prior = staticWakeStatus.value;
+    staticWakeLastObservedScanEpoch = Math.max(staticWakeLastObservedScanEpoch ?? 0, status.lastScanEpoch);
     staticWakeStatus.value = status;
+    staticWakeStatusReadFailed.value = false;
     const operation = status.operation;
     // A registered operation must settle before the UI releases it. A missing
     // receipt can retire only after Native's original write scope has expired.
     if (pending && operation?.requestId === pending.requestId && operation.action === pending.action && operation.state === 'completed') {
       staticWakePendingRequest.value = null;
-      staticWakeError.value = operation.ok ? '' : staticWakeFailure(pending.action, status);
+      setStaticWakeActionError(operation.ok ? '' : staticWakeFailure(pending.action, status));
     } else if (pending && operation?.requestId === pending.requestId && operation.state === 'unknown' &&
         readPowerKey && staticWakeReadbackKey(getSharedPowerLifecycle()) === readPowerKey &&
         staticWakeScopeAdvanced(pending.scope, captureStaticWakeActionAdmission(readPower))) {
       staticWakePendingRequest.value = null;
-      staticWakeError.value = '上次操作结果未确认，电源状态已变化';
-    } else if (!pending && (staticWakeError.value === '屏蔽状态读取失败' ||
-        (prior && status.lastScanEpoch > prior.lastScanEpoch && status.enabled && status.phase === 'applied' &&
-          !status.restorePending && !status.failed && !status.lastError))) {
+      setStaticWakeActionError('上次操作结果未确认，电源状态已变化');
+    } else if (!pending && staticWakeWarningScanEpoch !== undefined && status.lastScanEpoch > staticWakeWarningScanEpoch && status.enabled && status.phase === 'applied' &&
+        !status.restorePending && !status.failed && !status.lastError) {
       // A newer successful scan supersedes the old action error, not its receipt.
-      staticWakeError.value = '';
+      setStaticWakeActionError('');
     }
   } catch {
-    if (ownsStatusRead() && !staticWakeError.value) staticWakeError.value = '屏蔽状态读取失败';
+    // Preserve the old restore hint and any pending request, but don't display stale coverage as current.
+    if (ownsStatusRead()) staticWakeStatusReadFailed.value = true;
   } finally {
     if (staticWakeViewActive && revision === staticWakeRevision) staticWakeLoading.value = false;
     if (receiptRead && staticWakeReceiptRead === receiptRead) {
@@ -764,7 +809,10 @@ async function refreshStaticWakePreference() {
   staticWakePreferenceLoading.value = true;
   try {
     const enabled = await getStaticWakeAutoScanEnabled();
-    if (staticWakeViewActive && revision === staticWakePreferenceRevision) staticWakeAutoScanEnabled.value = enabled;
+    if (staticWakeViewActive && revision === staticWakePreferenceRevision) {
+      staticWakeAutoScanEnabled.value = enabled;
+      return enabled;
+    }
   } catch {
     if (staticWakeViewActive && revision === staticWakePreferenceRevision) staticWakeAutoScanEnabled.value = null;
   } finally {
@@ -773,12 +821,30 @@ async function refreshStaticWakePreference() {
 }
 
 async function refreshSleepPlanPreference() {
+  if (!staticWakeViewActive || sleepPlanWriting || sleepPlanReadInFlight.value !== null) return;
+  const key = staticWakeReadbackKey(getSharedPowerLifecycle());
+  if (!key) return;
   const revision = ++sleepPlanRevision;
+  sleepPlanLastReadKey = key;
+  sleepPlanReadInFlight.value = revision;
+  const ownsRead = () => staticWakeViewActive && revision === sleepPlanRevision &&
+    staticWakeReadbackKey(getSharedPowerLifecycle()) === key;
   try {
     const enabled = await getSleepPowerPlanOptimizationEnabled(true);
-    if (staticWakeViewActive && revision === sleepPlanRevision) sleepPowerPlanOptimizationEnabled.value = enabled;
+    if (ownsRead()) sleepPowerPlanOptimizationEnabled.value = enabled;
   } catch {
-    if (staticWakeViewActive && revision === sleepPlanRevision) sleepPowerPlanOptimizationEnabled.value = null;
+    if (ownsRead()) sleepPowerPlanOptimizationEnabled.value = null;
+  } finally {
+    if (sleepPlanReadInFlight.value === revision) {
+      sleepPlanReadInFlight.value = null;
+      // If Ready advanced while this read was running, hand off only the read.
+      // A same-scope failure waits for the user or the existing Ready path.
+      if (staticWakeViewActive && revision === sleepPlanRevision &&
+          staticWakeReadbackKey(getSharedPowerLifecycle()) !== key) {
+        sleepPowerPlanOptimizationEnabled.value = null;
+        void refreshSleepPlanPreference();
+      }
+    }
   }
 }
 
@@ -845,7 +911,10 @@ async function refresh() {
   const powerKey = staticWakeReadbackKey(getSharedPowerLifecycle());
   if (!hibStateWriting) observeHibernateScope(powerKey);
   if (!powerKey && !hibStateWriting) hibReadbackPending.value = true;
-  const hibernateRefresh = hibStateWriting ? undefined : hibReadbackPending.value ? reconcileHibernateState() :
+  // The size commit owns its S4 preflight. A routine refresh must not supersede
+  // it; a new power scope still uses the existing pending readback path.
+  const sizeCommitOwnsHibernateRead = hibSizePending.value !== null && !hibReadbackPending.value;
+  const hibernateRefresh = hibStateWriting || sizeCommitOwnsHibernateRead ? undefined : hibReadbackPending.value ? reconcileHibernateState() :
     refreshHibernateState(() => !!powerKey && staticWakeReadbackKey(getSharedPowerLifecycle()) === powerKey);
   void refreshStaticWakeStatus();
   void refreshStaticWakePreference();
@@ -873,7 +942,12 @@ async function refresh() {
       hibSizeReadbackPending.value = true;
       void reconcileHibernateSize();
     } else {
-      rememberHibernateSize(hibSizeRes.status === 'fulfilled' ? hibSizeRes.value : null, sizePowerKey);
+      const size = hibSizeRes.status === 'fulfilled' ? hibSizeRes.value : null;
+      rememberHibernateSize(size, sizePowerKey);
+      if (size === null) {
+        hibSizeReadbackPending.value = true;
+        retireHibernateSizeDraft();
+      }
     }
   }
   if (memRes.status === 'fulfilled') memGB.value = memRes.value;
@@ -889,10 +963,14 @@ async function onSleepTimeout(field: 'screen' | 'sleep' | 'hibernate', ac: boole
   const feedbackEpoch = staticWakeFeedbackEpoch;
   const powerKey = staticWakeReadbackKey(getSharedPowerLifecycle());
   if (powerKey !== timeoutReadPowerKey.value) return;
-  const ownsReceipt = () => !!powerKey && ownsSleepProtectionFeedback(feedbackEpoch) &&
-    staticWakeReadbackKey(getSharedPowerLifecycle()) === powerKey;
-  if (!ownsReceipt()) return;
   const submitted = captureSleepPowerWrite({}, true);
+  const publication = submitted.publicationBinding;
+  const ownsReceipt = () => {
+    const current = getSharedPowerLifecycle();
+    return !!powerKey && !!publication && ownsSleepProtectionFeedback(feedbackEpoch) &&
+      staticWakeReadbackKey(current) === powerKey && current?.publicationRevision === publication.revision;
+  };
+  if (!ownsReceipt()) return;
   const ownsPlan = async () => {
     if (!ownsReceipt()) return false;
     const scheme = await getActiveScheme().catch(() => '');
@@ -918,8 +996,13 @@ async function onSleepTimeout(field: 'screen' | 'sleep' | 'hibernate', ac: boole
         return;
       }
     }
-    if (!await ownsPlan() || !ownsReceipt()) return;
+    if (!await ownsPlan() || !ownsReceipt()) {
+      if (ownsSleepProtectionFeedback(feedbackEpoch) && !ownsReceipt())
+        msg.value = '电源状态已变化，未提交空闲超时设置。';
+      return;
+    }
     const receipt = await setSleepTimeout(field, ac, value, { ...submitted, requireActiveYemanPlan: true });
+    const previousApplyUnconfirmed = timeoutApplyUnconfirmed.value;
     if (receipt?.saved === true && staticWakeViewActive) timeoutApplyUnconfirmed.value = true;
     if (!await ownsPlan() || !ownsReceipt()) {
       deferReadback();
@@ -927,7 +1010,8 @@ async function onSleepTimeout(field: 'screen' | 'sleep' | 'hibernate', ac: boole
     }
     if (receipt?.saved !== true) throw new Error('未确认保存');
     sleepTimeouts[key] = value;
-    timeoutApplyUnconfirmed.value = !receipt.applied;
+    // This receipt only verifies the edited field. Only a full retry can clear an earlier warning.
+    timeoutApplyUnconfirmed.value = previousApplyUnconfirmed || !receipt.applied;
     msg.value = receipt.applied ? '' : '超时设置已保存，当前方案尚未应用。';
   } catch (e) {
     if (staticWakeViewActive && e && typeof e === 'object' && 'sleepTimeoutApplyUnconfirmed' in e && e.sleepTimeoutApplyUnconfirmed === true)
@@ -950,15 +1034,21 @@ async function onSleepTimeout(field: 'screen' | 'sleep' | 'hibernate', ac: boole
     busy.value = false;
     void reconcileSleepTimeouts();
   }
-  accepted?.();
+  if (ownsReceipt()) accepted?.();
 }
 
 async function retrySleepTimeoutActivation() {
   if (!timeoutApplyUnconfirmed.value || busy.value || timeoutLoading.value || timeoutReadbackPending.value ||
       powerButtonReadbackPending.value || !isYemanScheme.value) return;
-  const current = sleepPowerReceiptOwner();
-  if (!current()) return;
+  const ownsReceipt = sleepPowerReceiptOwner();
+  if (!ownsReceipt()) return;
+  // Hold the publication from the click, not a newer one observed after the reads.
+  const submitted = captureSleepPowerWrite({}, true);
+  const publication = submitted.publicationBinding;
+  if (!publication) return;
+  const current = () => ownsReceipt() && getSharedPowerLifecycle()?.publicationRevision === publication.revision;
   busy.value = true;
+  let dispatchWarning: string | null = null;
   try {
     const before = await refreshSleepTimeouts(current);
     if (!current()) return;
@@ -973,7 +1063,27 @@ async function retrySleepTimeoutActivation() {
       msg.value = beforeConflict;
       return;
     }
-    await reactivateCurrentScheme(captureSleepPowerWrite({}, true), PW.YEMAN, current);
+    const requiresFullS4 = (before.acHibernate ?? 0) > 0 || (before.dcHibernate ?? 0) > 0;
+    const fullS4Confirmed = async () => {
+      if (!requiresFullS4) return true;
+      const enabled = await refreshHibernateState(current);
+      return current() && enabled === true && canUseHibernate.value;
+    };
+    const verifyBeforeRefresh = async () => {
+      const latest = await refreshSleepTimeouts(current);
+      if (!current()) throw new Error('电源方案刷新请求已失效');
+      if (values.some(([key]) => typeof latest?.[key] !== 'number')) {
+        dispatchWarning = '部分空闲超时未能读回，未重新应用。';
+      } else if (values.some(([key, value]) => latest?.[key] !== value)) {
+        dispatchWarning = '空闲超时在重新应用前发生变化，未刷新电源方案。';
+      } else if (await fullS4Confirmed()) {
+        dispatchWarning = await readSleepTimeoutPolicyConflict(before, current);
+      } else if (current()) {
+        dispatchWarning = '完整 S4 休眠未确认，未重新应用空闲超时。';
+      }
+      if (dispatchWarning || !current()) throw new Error(dispatchWarning ?? '电源方案刷新请求已失效');
+    };
+    await reactivateCurrentScheme(submitted, PW.YEMAN, current, undefined, verifyBeforeRefresh);
     if (!current()) return;
     const observed = await refreshSleepTimeouts(current);
     if (!current()) return;
@@ -985,22 +1095,30 @@ async function retrySleepTimeoutActivation() {
       msg.value = '空闲超时在刷新期间发生变化，尚未确认应用。';
       return;
     }
+    if (!await fullS4Confirmed()) {
+      if (current()) msg.value = '电源方案已刷新，完整 S4 休眠未确认。';
+      return;
+    }
+    if (!current()) return;
     const afterConflict = await readSleepTimeoutPolicyConflict(before, current);
     if (!current()) return;
-    const active = await getActiveScheme();
-    if (!current()) return;
-    if (active.toLowerCase() !== PW.YEMAN.toLowerCase()) throw new Error('活动电源方案已变更或未确认');
     if (afterConflict) {
       msg.value = afterConflict;
       return;
     }
+    if (!current()) return;
+    const active = await getActiveScheme();
+    if (!current()) return;
+    if (active.toLowerCase() !== PW.YEMAN.toLowerCase()) throw new Error('活动电源方案已变更或未确认');
     timeoutApplyUnconfirmed.value = false;
     msg.value = '';
   } catch {
     if (current()) {
-      msg.value = '未能确认应用空闲超时设置。';
-      invalidatePowerButtonReadback();
-      void reconcilePowerButtons();
+      msg.value = dispatchWarning ?? '未能确认应用空闲超时设置。';
+      if (!dispatchWarning) {
+        invalidatePowerButtonReadback();
+        void reconcilePowerButtons();
+      }
     }
   } finally {
     busy.value = false;
@@ -1013,16 +1131,23 @@ function ownsSleepProtectionFeedback(epoch: number) {
 
 async function setSleepGuardOption(option: SleepGuardOption, value: boolean, accepted: () => void) {
   if (!staticWakeViewActive || busy.value || !sleepGuardReady.value || cfg[option] === value) return;
-  if (value && (option === 'retryOnEntryFailure' || option === 'retryOnNonUserWake') && !canEnableS0Repairs.value) return;
+  if (value && option !== 'pauseGameOnSleep' && !canEnableS0Repairs.value) return;
   const epoch = staticWakeFeedbackEpoch;
-  const key = staticWakeReadbackKey(getSharedPowerLifecycle());
-  const ownsPower = () => staticWakeReadbackKey(getSharedPowerLifecycle()) === key;
+  const submitted = getSharedPowerLifecycle();
+  const key = staticWakeReadbackKey(submitted);
+  const publication = submitted?.publicationRevision;
+  const ownsReceipt = () => {
+    const current = getSharedPowerLifecycle();
+    // The bridge checked its own result, but this continuation can run after
+    // a new publication in the same Ready scope. Do not confirm the old click.
+    return staticWakeReadbackKey(current) === key && current?.publicationRevision === publication;
+  };
   const deferReadback = () => {
     sleepGuardReady.value = false;
     sleepGuardReadbackPending.value = true;
   };
   ++sleepGuardReadRevision;
-  if (!key || sleepGuardConfigPowerKey !== key) {
+  if (!key || publication === undefined || sleepGuardConfigPowerKey !== key) {
     deferReadback();
     void reconcileSleepGuardConfig();
     return;
@@ -1031,14 +1156,14 @@ async function setSleepGuardOption(option: SleepGuardOption, value: boolean, acc
   busy.value = true;
   msg.value = '';
   try {
-    await sleepGuardSetConfig({ mode: 'custom', [option]: value });
+    await sleepGuardSetConfig({ mode: 'custom', [option]: value }, { requireReadyPublication: true });
     if (!staticWakeViewActive) return;
-    if (!ownsPower()) { deferReadback(); return; }
+    if (!ownsReceipt()) { deferReadback(); return; }
     cfg[option] = value;
     if (ownsSleepProtectionFeedback(epoch)) accepted();
   } catch {
     if (staticWakeViewActive) {
-      if (!ownsPower()) { deferReadback(); return; }
+      if (!ownsReceipt()) { deferReadback(); return; }
       msg.value = '睡眠保护设置结果未确认';
       deferReadback();
     }
@@ -1059,10 +1184,35 @@ function staticWakeJournalBlock(error: string): string {
   return '';
 }
 
+function staticWakeRestoreDeviceBlock(status: StaticWakeStatus): string {
+  if (status.restorePending <= 0) return '';
+  const phase = ['restore-read: ', 'restore-prewrite-read: ', 'restore-write: ', 'restore-readback: ']
+    .find(prefix => status.lastError.startsWith(prefix));
+  if (phase) {
+    const count = ' · 待恢复 ' + status.restorePending;
+    switch (status.lastError.slice(phase.length)) {
+      case 'device-label-not-found': return '恢复受阻：当前设备列表找不到原名称' + count;
+      case 'device-label-not-unique': return '恢复受阻：当前有多个设备使用原名称' + count;
+      case 'device-instance-id-mismatch': return '恢复受阻：同名设备的实例与原记录不匹配' + count;
+    }
+  }
+  switch (status.lastError) {
+    case 'restore-read: device-name-or-instance-identity-changed':
+    case 'restore-prewrite-read: device-name-or-instance-identity-changed':
+    case 'restore-write: device-identity-ambiguous':
+    case 'restore-readback: device-name-or-instance-identity-changed':
+      return '恢复受阻：无法确认原设备身份 · 待恢复 ' + status.restorePending;
+    default:
+      return '';
+  }
+}
+
 function staticWakeFailure(action: 'scan' | 'restore', status: StaticWakeStatus): string {
   if (status.lastError === 'power-admission-retired') return '电源状态已变化，请在唤醒后重试';
   const journalBlock = staticWakeJournalBlock(status.lastError);
   if (journalBlock) return journalBlock;
+  const deviceBlock = staticWakeRestoreDeviceBlock(status);
+  if (deviceBlock) return deviceBlock;
   return (action === 'scan' ? '屏蔽未完成' : '恢复未完成') +
     ' · 失败 ' + status.failed + ' · 待恢复 ' + status.restorePending +
     ' · 设备 ' + status.devices + ' · 软件 ' + status.software + ' · 定时器 ' + status.timers;
@@ -1070,7 +1220,7 @@ function staticWakeFailure(action: 'scan' | 'restore', status: StaticWakeStatus)
 
 async function applyStaticWake(action: 'scan' | 'restore', gesture: ReturnType<typeof captureStaticWakeGesture>, onAccepted?: () => void) {
   if (!gesture || staticWakeReadbackKey(getSharedPowerLifecycle()) !== gesture.key) {
-    if (staticWakeViewActive) staticWakeError.value = action === 'restore' ? '恢复待完成，电源状态已变化' : '电源状态未确认，扫描未开始';
+    if (staticWakeViewActive) setStaticWakeActionError(action === 'restore' ? '恢复待完成，电源状态已变化' : '电源状态未确认，扫描未开始');
     return;
   }
   if (staticWakePendingRequest.value) return;
@@ -1082,7 +1232,7 @@ async function applyStaticWake(action: 'scan' | 'restore', gesture: ReturnType<t
     ++staticWakeRevision; // Invalidate reads started before this explicit action.
     staticWakeLoading.value = false;
     staticWakeAction.value = action;
-    staticWakeError.value = '';
+    setStaticWakeActionError('');
   }
   try {
     const result = await (action === 'scan' ? scanStaticWakeSources(requestId, admission) : restoreStaticWakeSources(requestId, admission));
@@ -1094,12 +1244,15 @@ async function applyStaticWake(action: 'scan' | 'restore', gesture: ReturnType<t
     // The exact direct receipt can retire the retry button. Later journal reads only reconcile state.
     if (result.ok) onAccepted?.();
     staticWakeStatus.value = result.status;
+    staticWakeLastObservedScanEpoch = Math.max(staticWakeLastObservedScanEpoch ?? 0, result.status.lastScanEpoch);
+    staticWakeStatusReadFailed.value = false;
+    staticWakeStatusReadKey = key;
     staticWakePendingRequest.value = null;
-    if (!result.ok) staticWakeError.value = staticWakeFailure(action, result.status);
+    if (!result.ok) setStaticWakeActionError(staticWakeFailure(action, result.status));
   } catch {
     if (!staticWakeViewActive) return;
     // A local IPC timeout does not cancel native. Never retry/scan in the background.
-    if (ownsDirectReceipt()) staticWakeError.value = action === 'scan' ? '扫描结果未确认，请查看普通日志' : '恢复结果未确认，请查看普通日志';
+    if (ownsDirectReceipt()) setStaticWakeActionError(action === 'scan' ? '扫描结果未确认，请查看普通日志' : '恢复结果未确认，请查看普通日志');
     staticWakeRefreshPending = true; // One read also catches completion delivered before the local timeout.
   } finally {
     if (staticWakeViewActive) {
@@ -1135,16 +1288,28 @@ async function onStaticWakeAutoScan(v: boolean, accepted: () => void) {
   if (!staticWakeViewActive || busy.value || staticWakePreferenceLoading.value || staticWakePendingRequest.value ||
       staticWakeAutoScanEnabled.value === null || staticWakeAutoScanEnabled.value === v) return;
   const epoch = staticWakeFeedbackEpoch;
+  const submitted = getSharedPowerLifecycle();
+  const key = staticWakeReadbackKey(submitted);
+  const publication = submitted?.publicationRevision;
+  if (!key || publication === undefined) return;
   const gesture = v ? null : captureStaticWakeGesture();
   ++staticWakePreferenceRevision;
   busy.value = true;
+  let preferenceAcknowledged = false;
   try {
-    await setStaticWakeAutoScanEnabled(v);
+    await setStaticWakeAutoScanEnabled(v, { requireReadyPublication: true });
+    if (!staticWakeViewActive) return;
+    const current = getSharedPowerLifecycle();
+    // The bridge may have accepted the save just before this continuation lost its publication.
+    // Read the preference back, but do not let that obsolete receipt start a new restore.
+    if (staticWakeReadbackKey(current) !== key || current?.publicationRevision !== publication)
+      throw new Error('自动扫描设置保存结果未确认');
+    preferenceAcknowledged = true;
     ++staticWakePreferenceRevision; // Retire reads begun during the save before a long restore.
     if (staticWakeViewActive) {
       staticWakeAutoScanEnabled.value = v;
       if (ownsSleepProtectionFeedback(epoch)) accepted();
-      staticWakeError.value = '';
+      setStaticWakeActionError('');
       msg.value = '';
     }
     // Native cancels the old delay on OFF and schedules one 60s delay on ON.
@@ -1152,9 +1317,11 @@ async function onStaticWakeAutoScan(v: boolean, accepted: () => void) {
     if (!v) await applyStaticWake('restore', gesture);
   } catch {
     if (staticWakeViewActive) {
-      msg.value = '自动扫描设置保存失败，结果未确认';
+      msg.value = '自动扫描设置保存结果未确认';
       staticWakeAutoScanEnabled.value = null;
-      await refreshStaticWakePreference();
+      const observed = await refreshStaticWakePreference();
+      if (!preferenceAcknowledged && !v && staticWakeViewActive && observed === false)
+        msg.value = '自动扫描已关闭；如有待恢复项，请手动恢复。';
     }
   } finally {
     ++staticWakePreferenceRevision;
@@ -1169,25 +1336,40 @@ async function onSleepPowerPlanOptimization(v: boolean, accepted: () => void) {
   if (!staticWakeViewActive || busy.value || staticWakePendingRequest.value ||
       sleepPowerPlanOptimizationEnabled.value === null || sleepPowerPlanOptimizationEnabled.value === v) return;
   const epoch = staticWakeFeedbackEpoch;
+  const submitted = getSharedPowerLifecycle();
+  const key = staticWakeReadbackKey(submitted);
+  const publication = submitted?.publicationRevision;
+  if (!key || publication === undefined) return;
+  const ownsReceipt = () => {
+    const current = getSharedPowerLifecycle();
+    return staticWakeReadbackKey(current) === key && current?.publicationRevision === publication;
+  };
   ++sleepPlanRevision;
+  sleepPlanReadInFlight.value = null;
+  sleepPlanWriting = true;
   busy.value = true;
   try {
-    await setSleepPowerPlanOptimizationEnabled(v);
-    if (staticWakeViewActive) {
-      sleepPowerPlanOptimizationEnabled.value = v;
-      if (ownsSleepProtectionFeedback(epoch)) accepted();
-      msg.value = '';
+    await setSleepPowerPlanOptimizationEnabled(v, { requireReadyPublication: true });
+    if (!staticWakeViewActive) return;
+    if (!ownsReceipt()) {
+      sleepPowerPlanOptimizationEnabled.value = null;
+      return;
     }
-    // Power-plan repair is independent of the automatic wake-source switch.
+    sleepPowerPlanOptimizationEnabled.value = v;
+    if (ownsSleepProtectionFeedback(epoch)) accepted();
+    msg.value = '';
   } catch {
     if (staticWakeViewActive) {
-      msg.value = '睡眠电源修复设置结果未确认';
+      if (ownsReceipt()) msg.value = '睡眠电源修复设置结果未确认';
       sleepPowerPlanOptimizationEnabled.value = null;
-      await refreshSleepPlanPreference();
     }
   } finally {
-    ++sleepPlanRevision;
-    if (staticWakeViewActive) busy.value = false;
+    sleepPlanWriting = false;
+    if (staticWakeViewActive) {
+      busy.value = false;
+      // Read the persisted preference when Ready; never replay the save or repair.
+      if (sleepPowerPlanOptimizationEnabled.value === null) void refreshSleepPlanPreference();
+    }
   }
 }
 
@@ -1270,8 +1452,14 @@ async function onPwrBtn(ac: boolean, value: string | number, accepted?: () => vo
   const idx = value as PowerBtnIdx;
   if (idx === 1 && !canAssignPowerButtonHibernate.value) return;
   const epoch = staticWakeFeedbackEpoch;
-  const key = staticWakeReadbackKey(getSharedPowerLifecycle());
-  const ownsReceipt = () => !!key && ownsSleepProtectionFeedback(epoch) && staticWakeReadbackKey(getSharedPowerLifecycle()) === key;
+  const original = getSharedPowerLifecycle();
+  const key = staticWakeReadbackKey(original);
+  const publication = original?.publicationRevision;
+  const ownsReceipt = () => {
+    const current = getSharedPowerLifecycle();
+    return !!key && publication !== undefined && ownsSleepProtectionFeedback(epoch) &&
+      staticWakeReadbackKey(current) === key && current?.publicationRevision === publication;
+  };
   if (!ownsReceipt()) return;
   const ownsButtonPlan = async () => {
     if (!ownsReceipt()) return false;
@@ -1302,8 +1490,12 @@ async function onPwrBtn(ac: boolean, value: string | number, accepted?: () => vo
       if (enabled === null) throw new Error('休眠状态未确认，未修改电源按钮');
       if (!enabled) {
         if (!await ownsButtonPlan() || !ownsReceipt()) return;
-        await assertPowerButtonPolicy(ac, idx, submitted);
-        if (!ownsReceipt()) return;
+        if (!ac) {
+          await assertPowerButtonBattery(submitted);
+          if (!ownsReceipt()) return;
+        }
+        await assertPowerButtonPolicy(ac, idx, submitted, true);
+        if (!await ownsButtonPlan() || !ownsReceipt()) return;
         const sizeToPreserve = cachedHibernateSize(key);
         hibernateDispatched = true;
         beginHibernateStateWrite();
@@ -1348,8 +1540,8 @@ async function onPwrBtn(ac: boolean, value: string | number, accepted?: () => vo
     if (!ownsReceipt()) return;
     const observed = await getPowerBtnIdx(ac).catch(() => null);
     if (!ownsReceipt()) return;
-    const policyConflict = (e as Error)?.name === 'PowerButtonPolicyConflict';
-    if (policyConflict) msg.value = '电源按钮设置失败：' + (e as Error).message;
+    const policyUnconfirmed = (e as Error)?.name === 'PowerButtonPolicyConflict' || (e as Error)?.name === 'PowerButtonPolicyUnconfirmed';
+    if (policyUnconfirmed) msg.value = '电源按钮设置失败：' + (e as Error).message;
     if (dispatched && (!await ownsButtonPlan() || !ownsReceipt())) {
       if (ownsReceipt() && observed === idx) markPowerButtonApplyUnconfirmed();
       return;
@@ -1362,7 +1554,7 @@ async function onPwrBtn(ac: boolean, value: string | number, accepted?: () => vo
       markPowerButtonApplyUnconfirmed();
       return;
     }
-    if (!policyConflict) msg.value = '电源按钮设置失败：' + (e as Error).message + '（需要管理员权限修改电源方案）';
+    if (!policyUnconfirmed) msg.value = '电源按钮设置失败：' + (e as Error).message + '（需要管理员权限修改电源方案）';
     return;
   } finally {
     if (hibernateDispatched) finishHibernateStateWrite(ownsReceipt);
@@ -1378,7 +1570,7 @@ async function onPwrBtn(ac: boolean, value: string | number, accepted?: () => vo
     }
     if (powerButtonReadbackPending.value) void reconcilePowerButtons();
   }
-  accepted?.();
+  if (ownsReceipt()) accepted?.();
 }
 
 let pwrActivateTimer: number | null = null;
@@ -1405,6 +1597,22 @@ function schedulePwrActivate(submitted: SleepPowerWrite, key: string | undefined
       if (revision === pwrActivateRevision) powerButtonActivationPending.value = false;
     };
     if (!current()) { finish(); return; }
+    let verifiedBeforeRefresh = false;
+    const verifyFullS4 = async () => {
+      if (!current() || !buttons.some(([, index]) => index === 1)) return;
+      const enabled = await refreshHibernateState(current);
+      if (!current()) return;
+      if (enabled !== true || hibernateSupported.value !== true || fullS4Available.value !== true) {
+        const error = new Error('完整 S4 休眠未确认。');
+        error.name = 'PowerButtonHibernateUnconfirmed';
+        throw error;
+      }
+    };
+    const verifyBeforeRefresh = buttons.some(([, index]) => index === 1 || index === null) ? async () => {
+      // Resolve unknown indexes first, then require full S4 after the plan probe.
+      await verifyFullS4();
+      verifiedBeforeRefresh = true;
+    } : undefined;
     const verifyButtons = async () => {
       for (const button of buttons) {
         if (!current()) return;
@@ -1414,14 +1622,16 @@ function schedulePwrActivate(submitted: SleepPowerWrite, key: string | undefined
         if (observed === null || (expected !== null && observed !== expected))
           throw new Error('电源按钮已变化或无法确认');
         button[1] = observed;
-        await assertPowerButtonPolicy(ac, observed, submitted);
+        await assertPowerButtonPolicy(ac, observed, submitted, true);
       }
+      if (verifiedBeforeRefresh) await verifyFullS4();
     };
-    void reactivateCurrentScheme(submitted, PW.YEMAN, current, verifyButtons).then(() => {
+    void reactivateCurrentScheme(submitted, PW.YEMAN, current, verifyButtons, verifyBeforeRefresh).then(() => {
       if (current()) powerButtonApplyUnconfirmed.value = false;
     }, async e => {
       if (!current()) return;
-      if ((e as Error)?.name === 'PowerButtonPolicyConflict')
+      if ((e as Error)?.name === 'PowerButtonPolicyConflict' || (e as Error)?.name === 'PowerButtonPolicyUnconfirmed' ||
+          (e as Error)?.name === 'PowerButtonHibernateUnconfirmed')
         msg.value = '电源按钮尚未确认应用：' + (e as Error).message;
       // A failed activation may mean Windows switched plans without a power event.
       invalidatePowerButtonReadback();
@@ -1469,9 +1679,12 @@ async function onHibernate(v: boolean, accepted: () => void, origin: KeyFeedback
   if (v) {
     const powerKey = staticWakeReadbackKey(getSharedPowerLifecycle());
     const sizeToPreserve = cachedHibernateSize(powerKey);
-    const ownsReceipt = sleepPowerReceiptOwner();
-    if (!ownsReceipt()) return;
+    const ownsFeedback = sleepPowerReceiptOwner();
     const submitted = captureSleepPowerWrite({}, true);
+    const publication = submitted.publicationBinding;
+    const ownsReceipt = () => !!publication && ownsFeedback() &&
+      getSharedPowerLifecycle()?.publicationRevision === publication.revision;
+    if (!ownsReceipt()) return;
     msg.value = '';
     busy.value = true;
     beginHibernateStateWrite();
@@ -1519,14 +1732,32 @@ async function confirmHibernateOff(event: MouseEvent) {
   }
   const power = captureKeyFeedbackPopupActivation(event);
   const ownsFeedback = sleepPowerReceiptOwner();
-  const ownsReceipt = () => ownsFeedback() && staticWakeReadbackKey(getSharedPowerLifecycle()) === key;
+  const submitted = captureSleepPowerWrite({}, true);
+  const publication = submitted.publicationBinding;
+  const ownsScope = () => ownsFeedback() && staticWakeReadbackKey(getSharedPowerLifecycle()) === key;
+  const ownsReceipt = () => !!publication && ownsScope() &&
+    getSharedPowerLifecycle()?.publicationRevision === publication.revision;
   if (!ownsReceipt()) return;
   let committed = false;
   msg.value = '';
   busy.value = true;
   beginHibernateStateWrite();
   try {
-    await setHibernate(false, captureSleepPowerWrite({}, true));
+    const before = await refreshHibernateState(ownsReceipt);
+    if (!ownsScope()) return;
+    if (!ownsReceipt()) {
+      msg.value = '电源状态已变化，请重新确认关闭休眠。';
+      return;
+    }
+    if (before === false) {
+      msg.value = 'Windows 已关闭系统休眠。';
+      return;
+    }
+    if (before !== true || hibernateSupported.value === false) {
+      msg.value = '当前系统休眠状态未确认，未执行关闭。';
+      return;
+    }
+    await setHibernate(false, submitted);
     if (!ownsReceipt()) return;
     const enabled = await refreshHibernateState(ownsReceipt);
     if (!ownsReceipt()) return;
@@ -1620,8 +1851,12 @@ async function onHibSize(v: number) {
   cancelHibernateSizeDraft();
   if (!edit || !canUseHibernate.value || busy.value || confirmOff.value || hibSizeReadbackPending.value || v !== draft || v === hibSize.value) return;
   const epoch = staticWakeFeedbackEpoch;
-  const ownsReceipt = () => ownsSleepProtectionFeedback(epoch) &&
-    staticWakeReadbackKey(getSharedPowerLifecycle()) === edit.powerKey;
+  const publication = edit.submitted.publicationBinding;
+  const ownsReceipt = () => {
+    const current = getSharedPowerLifecycle();
+    return !!publication && ownsSleepProtectionFeedback(epoch) &&
+      staticWakeReadbackKey(current) === edit.powerKey && current?.publicationRevision === publication.revision;
+  };
   if (!ownsReceipt()) return;
   msg.value = '';
   busy.value = true;
@@ -1655,9 +1890,12 @@ async function onHibSize(v: number) {
     ++hibSizeRevision;
     hibSizePending.value = null;
     busy.value = false;
-    if (dispatched && staticWakeViewActive && !ownsReceipt()) {
-      rememberHibernateSize(null);
-      hibSizeReadbackPending.value = true;
+    if (staticWakeViewActive && !ownsReceipt()) {
+      if (dispatched) {
+        rememberHibernateSize(null);
+        hibSizeReadbackPending.value = true;
+      }
+      // A scope change may have deferred the new scope's size read even before a write.
       void reconcileHibernateSize();
     }
   }
@@ -1720,14 +1958,23 @@ refresh();
        <p class="sleep-warning" role="status">上次睡眠保护设置尚未读回。</p>
        <button type="button" :disabled="busy||sleepGuardReadbackInFlight" @click="reconcileSleepGuardConfig">重新读取睡眠保护设置</button>
       </div>
-      <Toggle :model-value="wakePasswordOn === true" label="唤醒需要密码" description="仅适用于野蛮系统电源" :disabled="busy||wakePasswordOn===null" :commit="onWakePassword" />
+      <Toggle :model-value="wakePasswordOn === true" label="唤醒需要密码" description="仅适用于野蛮系统电源" :disabled="busy||wakePasswordOn===null" :aria-describedby="wakePasswordUnconfirmed===null ? undefined : 'sleep-wake-password-unconfirmed'" :commit="onWakePassword" />
+      <div v-if="wakePasswordUnconfirmed!==null" class="sleep-static-action sleep-password-unconfirmed">
+       <p id="sleep-wake-password-unconfirmed" class="sleep-warning" role="status">上次尝试{{wakePasswordUnconfirmed ? '开启' : '关闭'}}唤醒密码，结果未确认。开关显示上次已知值。</p>
+       <button type="button" data-key-feedback-own-cue :disabled="busy||!timeoutReadPowerKey" @click="onWakePassword(true, () => {})">设为需要密码</button>
+       <button type="button" data-key-feedback-own-cue :disabled="busy||!timeoutReadPowerKey" @click="onWakePassword(false, () => {})">设为不需要密码</button>
+      </div>
       <div v-if="wakePasswordMixed" class="sleep-static-action sleep-password-mixed">
        <span role="status">{{ wakePasswordMixed.unconfirmed ? '上次确认：' : '' }}{{ wakePasswordMixed.ac ? '插电：需要密码 · 电池：不需要密码' : '插电：不需要密码 · 电池：需要密码' }}</span>
-       <button type="button" :disabled="busy" @click="onWakePassword(true, () => {})">两档均要求密码</button>
+       <button v-if="wakePasswordUnconfirmed===null" type="button" :disabled="busy" @click="onWakePassword(true, () => {})">两档均要求密码</button>
       </div>
-      <Toggle :model-value="sleepPowerPlanOptimizationEnabled === true" label="睡眠电源修复" description="启动及电源变动时修正睡眠设置" :disabled="busy||sleepPowerPlanOptimizationEnabled===null||!!staticWakePendingRequest" :commit="onSleepPowerPlanOptimization" />
+      <Toggle :model-value="sleepPowerPlanOptimizationEnabled === true" label="睡眠电源修复" description="启动及电源变动时修正睡眠设置" :disabled="busy||!timeoutReadPowerKey||sleepPowerPlanOptimizationEnabled===null||!!staticWakePendingRequest" :commit="onSleepPowerPlanOptimization" />
+      <div v-if="sleepPowerPlanOptimizationEnabled === null" class="sleep-static-action">
+       <p class="sleep-warning" role="status">睡眠电源修复设置尚未确认。</p>
+       <button type="button" :disabled="busy||!timeoutReadPowerKey||sleepPlanReadInFlight!==null" @click="refreshSleepPlanPreference">重新读取电源修复设置</button>
+      </div>
       <div class="sleep-static-wake">
-       <Toggle :model-value="staticWakeAutoScanEnabled === true" label="自动扫描并屏蔽" description="开启后及开机、唤醒1分钟后单次扫描" :disabled="busy||staticWakeAutoScanEnabled===null||staticWakePreferenceLoading||!!staticWakePendingRequest" aria-describedby="sleep-static-wake-status" :commit="onStaticWakeAutoScan" />
+       <Toggle :model-value="staticWakeAutoScanEnabled === true" label="自动扫描并屏蔽" description="开启后及开机、唤醒1分钟后单次扫描" :disabled="busy||!timeoutReadPowerKey||staticWakeAutoScanEnabled===null||staticWakePreferenceLoading||!!staticWakePendingRequest" aria-describedby="sleep-static-wake-status" :commit="onStaticWakeAutoScan" />
        <div v-if="staticWakeNeedsRestore||staticWakePendingRequest?.action==='restore'" class="sleep-static-action"><button :disabled="busy||staticWakeLoading||!!staticWakePendingRequest" data-key-feedback-own-cue @click="onStaticWakeRestore">{{staticWakeAction==='restore'?'恢复中…':'重试恢复'}}</button></div>
        <p id="sleep-static-wake-status" role="status" aria-label="静态唤醒屏蔽状态" :title="staticWakeSummary">{{staticWakeSummary}}</p>
       </div>
@@ -1736,7 +1983,7 @@ refresh();
       </div>
       <Toggle class="sleep-action-help" :model-value="cfg.retryOnEntryFailure" label="入睡失败重试" description="仅适用于 S0 现代待机：物理电源键发起睡眠且确认入睡失败时重试，人工唤醒优先。" :disabled="busy||!sleepGuardReady||(!canEnableS0Repairs&&!cfg.retryOnEntryFailure)" :aria-describedby="canEnableS0Repairs ? s0RepairButtonScopeId : 'sleep-entry-failure-capability'" :commit="(value,accepted)=>setSleepGuardOption('retryOnEntryFailure', value,accepted)" />
       <p v-if="!canEnableS0Repairs" id="sleep-entry-failure-capability" class="sleep-warning" role="status" aria-label="入睡失败重试适用性">{{s0RepairCapabilityHint}}{{cfg.retryOnEntryFailure ? ' 已保存的开关仍可关闭。' : ''}}</p>
-      <Toggle class="sleep-action-help" :model-value="cfg.retryOnSleepTimeout" label="睡眠超时" description="满 240 秒仍未确认入睡且符合条件时重试，人工唤醒优先。" :disabled="busy||!sleepGuardReady" :aria-describedby="canEnableS0Repairs ? `sleep-timeout-capability ${s0RepairButtonScopeId}` : 'sleep-timeout-capability'" :commit="(value,accepted)=>setSleepGuardOption('retryOnSleepTimeout', value,accepted)" />
+      <Toggle class="sleep-action-help" :model-value="cfg.retryOnSleepTimeout" label="睡眠超时" description="满 240 秒仍未确认入睡且符合条件时重试，人工唤醒优先。" :disabled="busy||!sleepGuardReady||(!canEnableS0Repairs&&!cfg.retryOnSleepTimeout)" :aria-describedby="canEnableS0Repairs ? `sleep-timeout-capability ${s0RepairButtonScopeId}` : 'sleep-timeout-capability'" :commit="(value,accepted)=>setSleepGuardOption('retryOnSleepTimeout', value,accepted)" />
       <p id="sleep-timeout-capability" class="sleep-capability" role="status" aria-label="睡眠超时适用性">{{sleepTimeoutCapabilityHint}} 当前供电下的电源键操作须为「睡眠」，且 Windows 须提供本轮由物理电源键发起睡眠的证据；仅暗屏不触发重试。</p>
       <Toggle class="sleep-action-help" :model-value="cfg.retryOnNonUserWake" label="非手动唤醒重睡" description="仅适用于 S0 现代待机：电源键发起睡眠后，仅在 Windows 报告非手动唤醒且符合条件时重试；插拔电源本身不会触发重睡。" :disabled="busy||!sleepGuardReady||(!canEnableS0Repairs&&!cfg.retryOnNonUserWake)" :aria-describedby="canEnableS0Repairs ? s0RepairButtonScopeId : 'sleep-non-user-resleep-capability'" :commit="(value,accepted)=>setSleepGuardOption('retryOnNonUserWake', value,accepted)" />
       <p v-if="!canEnableS0Repairs" id="sleep-non-user-resleep-capability" class="sleep-warning" role="status" aria-label="非手动唤醒重睡适用性">{{s0RepairCapabilityHint}}{{cfg.retryOnNonUserWake ? ' 已保存的开关仍可关闭。' : ''}}</p>
@@ -1844,6 +2091,8 @@ refresh();
 .sleep-static-action span,.sleep-static-wake p{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;line-height:1.5;color:var(--text-dim)}
 .sleep-password-mixed{flex-wrap:wrap}
 .sleep-password-mixed span{white-space:normal}
+.sleep-password-unconfirmed{flex-wrap:wrap}
+.sleep-password-unconfirmed .sleep-warning{flex-basis:100%;white-space:normal}
 .sleep-static-wake p{margin:6px 0 0;white-space:normal;overflow-wrap:anywhere}
 .sleep-power-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0 8px}
 .sleep-power-grid label{min-width:0;display:grid;gap:8px}

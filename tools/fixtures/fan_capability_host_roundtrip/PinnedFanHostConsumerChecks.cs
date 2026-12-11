@@ -44,6 +44,73 @@ internal static class PinnedFanHostConsumerChecks
     private static RealHcBackend Host(string authorization,bool allow=true,string? confirmation=Token)=>
         new(HostOptions.Parse(Array.Empty<string>()) with {AllowHardwareWrites=allow,AuthorizationPath=authorization,Confirmation=confirmation,SessionToken=Token});
     private static void Allow(string path)=>File.WriteAllText(path,"hardwareWriteAuthorizationGranted: true\nallMappedFanRoutesAuthorized: true\n");
+    internal static void CheckAirIdentity(Action<bool,string> check, string evidenceRoot)
+    {
+        const string vendor = "ONE-NETBOOK", air = "ONEXPLAYER APEX AIR";
+        var receipts = new List<(string Event, JsonElement Detail)>();
+        HostDiagnosticLog? writer = null;
+        void Record(string name, object? detail)
+        {
+            receipts.Add((name, JsonSerializer.SerializeToElement(detail)));
+            writer?.Write(name, detail);
+        }
+        check(RealHcBackend.SelectLegacyFanFactory(vendor, air, null, null, Record) is null && receipts.Count == 0,
+            "air-host:ordinary-hc-discovery-is-unchanged");
+        const string alias = "HandheldCompanion.Devices.OneXPlayerOneXFly";
+        check(RealHcBackend.SelectLegacyFanFactory(vendor, "ONEXPLAYER F1 EVA-01", alias, null) == alias,
+            "air-host:other-board-legacy-alias-is-unchanged");
+        foreach (var (board, model) in new[] { ("ONEXPLAYER 3", "OneXPlayer3"), ("ONEXPLAYER X2", "OneXPlayerX2") })
+        {
+            var modelClass = "HandheldCompanion.Devices." + model;
+            var options = HostOptions.Parse(Array.Empty<string>());
+            var forced = new RealHcBackend(options with { HcDeviceType = modelClass });
+            check(!forced.SelectPinnedSourceFanIdentityForSelfTest(vendor, air) && forced.SourceModelClass is null,
+                "air-host:diagnostic-type-alone-cannot-select-pinned-source-" + model);
+            var logDirectory = Path.Combine(evidenceRoot, "air-selector-" + model);
+            if (Directory.Exists(logDirectory)) throw new InvalidOperationException("AIR fixture needs fresh log output");
+            writer = new HostDiagnosticLog(logDirectory);
+            var detailEnabled = model == "OneXPlayerX2";
+            if (detailEnabled) File.WriteAllText(Path.Combine(logDirectory, "fan-logging-enabled.flag"), "enabled");
+            var overrideRefused = false;
+            try { RealHcBackend.SelectLegacyFanFactory(" one-netbook ", " onexplayer apex air ", null, modelClass, Record); }
+            catch (InvalidOperationException error) when (error.Message == "AIR_FAN_DIAGNOSTIC_OVERRIDE_NOT_SUPPORTED") { overrideRefused = true; }
+            check(overrideRefused, "air-host:foreign-diagnostic-type-cannot-fall-through-to-construction-" + model);
+            check(receipts.Count == 1 && receipts[0].Event == "hc.initialization.failure" &&
+                receipts[0].Detail.GetProperty("stage").GetString() == "device.select-factory" &&
+                receipts[0].Detail.GetProperty("error").GetString()?.EndsWith("+AirFanDiagnosticOverrideException", StringComparison.Ordinal) == true &&
+                !receipts[0].Detail.GetRawText().Contains(modelClass, StringComparison.Ordinal) &&
+                !receipts[0].Detail.GetRawText().Contains(air, StringComparison.OrdinalIgnoreCase),
+                "air-host:typed-rejection-receipt-without-raw-identity-" + model);
+            var fault = File.ReadAllLines(Path.Combine(logDirectory, "fan-host-fault.log"));
+            var runtime = File.Exists(writer.Path) ? File.ReadAllLines(writer.Path) : Array.Empty<string>();
+            bool IsRejection(string line)
+            {
+                using var parsed = JsonDocument.Parse(line);
+                var entry = parsed.RootElement;
+                var detail = entry.GetProperty("details");
+                return entry.GetProperty("eventName").GetString() == receipts[0].Event &&
+                    detail.GetProperty("stage").GetString() == "device.select-factory" &&
+                    detail.GetProperty("error").GetString() == receipts[0].Detail.GetProperty("error").GetString() &&
+                    !line.Contains(modelClass, StringComparison.Ordinal) && !line.Contains(air, StringComparison.OrdinalIgnoreCase);
+            }
+            check(fault.Length == 1 && IsRejection(fault[0]), "air-host:one-rejection-in-real-fault-ledger-" + model);
+            check(detailEnabled ? runtime.Length == 1 && IsRejection(runtime[0]) : !File.Exists(writer.Path),
+                "air-host:real-runtime-detail-obeys-gate-" + model);
+            receipts.Clear();
+            writer = null;
+            check(RealHcBackend.SelectLegacyFanFactory(vendor, board, null, modelClass) == modelClass,
+                "air-host:other-board-diagnostic-resolution-is-unchanged-" + model);
+
+            var host = new RealHcBackend(options);
+            check(host.SelectPinnedSourceFanIdentityForSelfTest(vendor, board) && host.SourceModelClass == modelClass,
+                "air-host:exact-board-selects-existing-source-" + model);
+            var refused = false;
+            try { host.SelectPinnedSourceFanIdentityForSelfTest(vendor, air); }
+            catch (InvalidOperationException error) when (error.Message == "PINNED_FAN_IDENTITY_CHANGED") { refused = true; }
+            check(refused && host.SourceModelClass == modelClass,
+                "air-host:changed-identity-cannot-rebind-existing-source-" + model);
+        }
+    }
     private static JsonElement EnableBody(FanLease lease)=>JsonSerializer.SerializeToElement(new {
         leaseId=lease.LeaseId,nodes=Curve.Select(x=>new{tempC=x.TempC,dutyPercent=x.DutyPercent}).ToArray()});
     private static FanHostEngine Engine(string authorization,string directory,PinnedFanDescriptor source,List<Terminal> terminals)

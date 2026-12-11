@@ -5,15 +5,15 @@ import {root,task} from './fixtures/decky_task_paths.mjs';import {load,seed} fro
 const {MirrorClient}=load(fs.readFileSync(path.join(root,'decky-plugin/src/mirrorClient.ts'),'utf8'),{'./steamRunningContext':load(fs.readFileSync(path.join(root,'decky-plugin/src/steamRunningContext.ts'),'utf8')),'../../src/bridge/gameSteamContextModel':load(fs.readFileSync(path.join(root,'src/bridge/gameSteamContextModel.ts'),'utf8'))});
 const flush=async()=>{for(let i=0;i<300;i++)await Promise.resolve();};
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
-const frameOnly=process.argv.includes('--frame-only');
-const results=[];async function check(name,run){if(frameOnly && !/^(frame\.setField|96 FPS|Stale frame)/.test(name))return;await run();results.push(name);}
+const frameOnly=process.argv.includes('--frame-only'),audioOnly=process.argv.includes('--audio-only');
+const results=[];async function check(name,run){if(frameOnly && !/^(frame\.setField|96 FPS|Stale frame)/.test(name) || audioOnly && !/FxSound/i.test(name))return;await run();results.push(name);}
 async function fixture(options={}){
  const start=deferred(),apply=deferred(),calls=[],fan={active:false,preset:'balanced'},timers=new Map();let counter=0,now=0,host;
  const runId='f'.repeat(32),peer={connection:'1',runId};
  const listeners=new Map(),socket={sent:[],addEventListener:(name,fn)=>listeners.set(name,fn),emit:(name,value)=>listeners.get(name)?.({data:typeof value==='string'?value:JSON.stringify(value)}),send:text=>{const request=JSON.parse(text);socket.sent.push(request);host.emit('deckySidebar.mirrorRequest',{...peer,request});},close:()=>{listeners.get('close')?.();host?.emit('deckySidebar.mirrorPeer',{...peer,connected:false});}};
  const life={controlReady:false,state:'starting',hasControlIntent:false,recoveryActive:false,start:async()=>{calls.push('start');return start.promise;},apply:async()=>{calls.push('apply');life.hasControlIntent=true;await apply.promise;life.state='ready';life.controlReady=true;return {state:'Ready'};},applyPreset:async()=>{calls.push('preset');life.hasControlIntent=true;life.state='ready';life.controlReady=true;return {state:'Ready'};},disable:async()=>{calls.push('disable');await options.disableWait;life.hasControlIntent=false;life.controlReady=false;life.state='awaiting-control';return {state:'AwaitingControl'};}};
  const feature={FAN_IMPORT_ENABLED:true,FAN_FORCE_PREVIEW:false,fanFeatureEnabled:{value:true},fanControlActive:{get value(){return fan.active;}},getFanFeatureSettings:()=>({preset:fan.preset}),getFanPresetCurve:()=>[{tempC:0,dutyPercent:0},{tempC:100,dutyPercent:90}],saveFanCurve:async(_,preset)=>{fan.preset=preset;},setFanControlActive:value=>{fan.active=value;},setFanNavigationDuty:()=>{},recordFanHandshake:async()=>{}};
- host=await createMirrorHostFixture({initial:options.initial??{version:1,entries:{},rtss:{}},readHooks:options.readHooks??{},fanOwner:{lifecycle:life,featureBindings:feature,close:async()=>{}},invoke:async(command,args)=>{if(command==='deckySidebar.mirrorAttach')return {connected:false};if(command==='deckySidebar.mirrorReply'){socket.emit('message',args.message);return true;}if(command==='input.shortcutRuntime.clear'){host.counts.shortcutClears=(host.counts.shortcutClears||0)+1;return options.clearReply??true;}throw Error('Unmocked IO '+command);}});
+ host=await createMirrorHostFixture({scopedAudioPower:options.scopedAudioPower,initial:options.initial??{version:1,entries:{},rtss:{}},readHooks:options.readHooks??{},fanOwner:{lifecycle:life,featureBindings:feature,close:async()=>{}},invoke:async(command,args)=>{if(command==='deckySidebar.mirrorAttach')return {connected:false};if(command==='deckySidebar.mirrorReply'){socket.emit('message',args.message);return true;}if(command==='input.shortcutRuntime.clear'){host.counts.shortcutClears=(host.counts.shortcutClears||0)+1;return options.clearReply??true;}throw Error('Unmocked IO '+command);}});
  if(!options.withGame)host.state.game=null;host.state.input.gyroMotion={enabled:false,preset:'fps'};host.ready();
  const client=new MirrorClient({bootstrap:()=>({runId,endpoint:'ws://127.0.0.1:12345/mirror',token:'INERT-TEST-ONLY'}),socket:()=>socket,clientId:'controls34',schedule:(action,delay)=>{timers.set(++counter,{action,due:now+delay});return counter;},cancel:id=>timers.delete(id)});
  client.setVisible(true);socket.emit('open');await flush();
@@ -164,7 +164,7 @@ await check('target change after a completed save preserves saved truth and cann
 await check('FxSound toggle reaches production client relay host owner and preserves game profile',async()=>{
  // Display subscribers cannot turn a successful original native receipt into
  // an operation failure, or stop the next subscriber from seeing new facts.
- const {FxSoundOwner}=load(fs.readFileSync(path.join(root,'src/bridge/fxSound.ts'),'utf8'),{'./ipc':{invoke:()=>{throw Error('Use only the explicit original audio port');}}});
+ const {FxSoundOwner}=load(fs.readFileSync(path.join(root,'src/bridge/fxSound.ts'),'utf8'),{'./powerLifecycleState':{captureSharedPowerPublicationPermit:()=>null},'./ipc':{invoke:()=>{throw Error('Use only the explicit original audio port');}}});
  const timers=new Map();let timerId=0,reads=0,writes=0,badCalls=0,goodCalls=0,failRead=false;
  let current={known:true,installed:true,running:false,enabled:false,selected:true,preset:'inert',output:'inert',reason:''},lastReceipt;
  const owner=new FxSoundOwner({read:async()=>{reads++;if(failRead)throw Error('inert audio read unavailable');return structuredClone(current);},set:async enabled=>{writes++;current={...current,running:enabled,enabled};return lastReceipt={ok:true,copied:false,reused:false,repaired:false,reason:'inert original native receipt',state:structuredClone(current)};}},(fn,delay)=>{const id=++timerId;timers.set(id,{fn,delay});return id;},id=>timers.delete(id));
@@ -193,7 +193,7 @@ await check('FxSound toggle reaches production client relay host owner and prese
  assert.equal(lateCalls,0);assert.equal(lateTimers.size,0);
  console.log(JSON.stringify({audioObserverBoundaries:{nativeFailurePreserved:true,nextExplicitWriteSucceeded:true,rejectedWrites,lateCalls,lateTimers:lateTimers.size}}));
 
- const f=await fixture();try{
+ const f=await fixture({scopedAudioPower:true});try{
   assert.equal(f.client.snapshot().snapshot.audioOptimization.enabled,false);
   const before=JSON.stringify(f.host.memory.view());
   const on=await f.client.mutate('audioOptimization.setEnabled',{enabled:true});await flush();
@@ -209,7 +209,7 @@ await check('FxSound manual/startup state refreshes only while visible and never
   for(const boundary of selected){
    const runId='c'.repeat(32),peer={connection:'1',runId,connected:true};let failRead=false,powerGate=null;
    let audio={known:true,installed:true,running:false,enabled:false,selected:true,preset:'inert observation',output:'inert output',reason:''};
-   const h=await createMirrorHostFixture({readHooks:{power:async()=>{if(powerGate)await powerGate.promise;}},fxSoundNative:{read:async()=>{if(failRead)throw Error('inert original audio read failed');return structuredClone(audio);},set:async enabled=>{audio={...audio,running:enabled,enabled};return {ok:true,copied:false,reused:false,repaired:false,reason:'inert native set',state:structuredClone(audio)};}}});h.state.game=null;
+   const h=await createMirrorHostFixture({scopedAudioPower:true,readHooks:{power:async()=>{if(powerGate)await powerGate.promise;}},fxSoundNative:{read:async()=>{if(failRead)throw Error('inert original audio read failed');return structuredClone(audio);},set:async enabled=>{audio={...audio,running:enabled,enabled};return {ok:true,copied:false,reused:false,repaired:false,reason:'inert native set',state:structuredClone(audio)};}}});h.state.game=null;
    const request=(subscribe=true)=>h.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId,subscribe}}),latest=()=>h.replies.filter(row=>row.message.type==='snapshot').at(-1)?.message.snapshot;
    try{
     h.ready();h.emit('deckySidebar.mirrorPeer',peer);request();await flush();assert.equal(latest().ready,true);assert.equal(h.counts.fxSoundReads,1);
@@ -232,7 +232,7 @@ await check('FxSound manual/startup state refreshes only while visible and never
      powerGate=deferred();const reads=h.counts.fxSoundReads;audio={...audio,running:false,enabled:false};h.advanceFx();await flush();assert.equal(h.counts.fxSoundReads,reads+1);
      audio={...audio,running:true,enabled:true};
      if(boundary==='hidden-reopen'){request(false);await flush();assert.equal(h.fxTimerCount(),0);}
-     else{h.state.power={...h.state.power,generation:2};h.emit('power.lifecycleChanged',{...h.state.power,known:true,publicationRevision:2});}
+     else{h.state.power={...h.state.power,generation:2,publicationRevision:2};h.emit('power.lifecycleChanged',h.state.power);}
      const gate=powerGate;powerGate=null;gate.resolve();await flush();
      if(boundary==='hidden-reopen'){const settledReads=h.counts.fxSoundReads;request();await flush();assert.equal(h.counts.fxSoundReads,settledReads+1);}
      assert.equal(latest().audioOptimization.enabled,true);assert.equal(latest().generation,boundary==='power-change'?2:1);assert.equal(h.fxTimerCount(),1);
@@ -253,18 +253,18 @@ await check('FxSound manual/startup state refreshes only while visible and never
   const rows=[];
   for(const boundary of selected){
    const power=deferred(),runId='b'.repeat(32),peer={connection:'1',runId,connected:true};
-   const h=await createMirrorHostFixture({readHooks:{power:()=>power.promise}});h.state.game=null;
+   const h=await createMirrorHostFixture({scopedAudioPower:true,readHooks:{power:()=>power.promise}});h.state.game=null;
    try{
     h.ready();h.emit('deckySidebar.mirrorPeer',peer);h.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId,subscribe:true}});await flush();
     assert.equal(h.counts.fxSoundReads,0,'Audio observer must wait for the first admitted snapshot read');assert.equal(h.fxTimerCount(),0);
     if(boundary==='disposed-before-power-return'){h.stop();power.resolve();await flush();assert.equal(h.counts.fxSoundReads,0);assert.equal(h.fxTimerCount(),0);}
     else{
-     if(boundary==='pending-then-ready'){h.state.power={...h.state.power,generation:2,phase:'resuming',hardwareWritesAllowed:false};h.emit('power.lifecycleChanged',{...h.state.power,known:true,publicationRevision:2});}
+     if(boundary==='pending-then-ready'){h.state.power={...h.state.power,generation:2,phase:'resuming',hardwareWritesAllowed:false,publicationRevision:2};h.emit('power.lifecycleChanged',h.state.power);}
      power.resolve();await flush();
      if(boundary==='pending-then-ready'){
       assert.equal(h.counts.fxSoundReads,0);assert.equal(h.fxTimerCount(),0);
       assert.equal(h.replies.filter(row=>row.message.type==='snapshot').at(-1)?.message.snapshot.ready,false);
-      h.state.power={...h.state.power,phase:'ready',hardwareWritesAllowed:true};h.emit('power.lifecycleChanged',{...h.state.power,known:true,publicationRevision:3});await flush();
+      h.state.power={...h.state.power,phase:'ready',hardwareWritesAllowed:true,publicationRevision:3};h.emit('power.lifecycleChanged',h.state.power);await flush();
      }
      assert.equal(h.replies.filter(row=>row.message.type==='snapshot').at(-1)?.message.snapshot.ready,true);
      assert.equal(h.counts.fxSoundReads,1,'The first snapshot and retained observation share the same native read');assert.equal(h.fxTimerCount(),1);
@@ -281,7 +281,7 @@ await check('FxSound manual/startup state refreshes only while visible and never
 
  // Reopening must not borrow the retired observation's stale result, or wait
  // for the ordinary1500ms poll before it can observe the current native facts.
- const {FxSoundOwner}=load(fs.readFileSync(path.join(root,'src/bridge/fxSound.ts'),'utf8'),{'./ipc':{invoke:()=>{throw Error('Use only the original explicit audio port');}}});
+ const {FxSoundOwner}=load(fs.readFileSync(path.join(root,'src/bridge/fxSound.ts'),'utf8'),{'./powerLifecycleState':{captureSharedPowerPublicationPermit:()=>null},'./ipc':{invoke:()=>{throw Error('Use only the original explicit audio port');}}});
  const firstAudio=deferred(),nextAudio=deferred(),audioTimers=new Map();let audioReads=0,audioWrites=0,audioTimerId=0;
  const baseAudio={known:true,installed:true,running:false,enabled:false,selected:true,preset:'inert',output:'inert',reason:''};
  const audioOwner=new FxSoundOwner({read:()=>{audioReads++;return audioReads===1?firstAudio.promise:nextAudio.promise;},set:async()=>{audioWrites++;throw Error('No audio writes in reopen observation');}},(fn,delay)=>{const id=++audioTimerId;audioTimers.set(id,{fn,delay});return id;},id=>audioTimers.delete(id));
@@ -324,7 +324,7 @@ await check('FxSound manual/startup state refreshes only while visible and never
  }
  console.log(JSON.stringify({audioReopenBoundaries:reopenBoundaries}));
 
- const f=await fixture();try{
+ const f=await fixture({scopedAudioPower:true});try{
   f.host.state.fxSound={...f.host.state.fxSound,running:true,enabled:true};f.host.advanceFx();await flush();
   assert.equal(f.client.snapshot().snapshot.audioOptimization.enabled,true);assert.equal(f.host.counts.fxSoundWrites,0);
   f.host.state.fxSound={...f.host.state.fxSound,running:false,enabled:false};f.host.advanceFx();await flush();
@@ -332,7 +332,7 @@ await check('FxSound manual/startup state refreshes only while visible and never
  }finally{f.stop();assert.equal(f.host.fxTimerCount(),0);}
 });
 await check('FxSound rejects malformed commands and does not claim failed application',async()=>{
- const f=await fixture();try{
+ const f=await fixture({scopedAudioPower:true});try{
   await assert.rejects(f.client.mutate('audioOptimization.setEnabled',{enabled:'true'}));assert.equal(f.host.counts.fxSoundWrites,0);
   f.host.state.fxSoundSetHook=async()=>({ok:false,copied:false,reused:false,repaired:false,reason:'系统输出待确认',state:f.host.state.fxSound});
   const result=await f.client.mutate('audioOptimization.setEnabled',{enabled:true});await flush();assert.equal(result.applied,false);assert.equal(result.pending,true);assert.equal(f.client.snapshot().snapshot.audioOptimization.enabled,false);
@@ -340,7 +340,7 @@ await check('FxSound rejects malformed commands and does not claim failed applic
 });
 await check('FxSound accepted action outlives sidebar close without starting observation again',async()=>{
  for(const boundary of ['hidden','disconnected']){
-  const f=await fixture(),pending=deferred();
+  const f=await fixture({scopedAudioPower:true}),pending=deferred();
   try{
    f.host.state.fxSoundSetHook=async()=>pending.promise;
    const operation=f.client.mutate('audioOptimization.setEnabled',{enabled:true}).catch(()=>null);await flush();assert.equal(f.host.counts.fxSoundWrites,1);
@@ -373,7 +373,7 @@ function renderFxToggle({enabled=false,known=true,connected=true,busy=false}={})
  const sends=[],module={exports:{}},intents={performance:{snapshot:()=>null,hasWork:()=>false,cancel(){}},fan:{snapshot:()=>null,hasWork:()=>false,cancel(){}}};
  const React={createElement:(type,props,...children)=>({type,props:props??{},children:children.flat(Infinity)}),useRef:value=>({current:value}),useState:value=>[typeof value==='function'?value():value,()=>{}],useEffect(){}};
  React.useLayoutEffect=React.useEffect;
- const globals={module,exports:module.exports,React,SP_REACT:React,client:{snapshot:()=>state,mutate:async(command,args)=>{sends.push({command,args});return {};}},createContentIntents:()=>intents,useQuickAccessVisible:()=>true,PanelSection:'section',PanelSectionRow:'row',ToggleField:'toggle',ButtonItem:'button',SliderField:'slider',DropdownItem:'dropdown',AnchoredDropdown:'anchored',PerformanceControls:'performance',GameProfileControls:'profile',panelStyle:'grouped',FRAME_RATE_CEILINGS:[],FAN_CHOICES:[{data:'off',label:'关闭'}],DECKY_GYRO_CHOICES:[],...load(fs.readFileSync(path.join(root,'src/bridge/losslessProgramState.ts'),'utf8')),activeContentIntents:new Set()};
+ const globals={module,exports:module.exports,window:{__YMCC_DECKY_MIRROR__:{runId:state.snapshot.runId}},React,SP_REACT:React,client:{snapshot:()=>state,mutate:async(command,args)=>{sends.push({command,args});return {};}},createContentIntents:()=>intents,useQuickAccessVisible:()=>true,PanelSection:'section',PanelSectionRow:'row',ToggleField:'toggle',ButtonItem:'button',SliderField:'slider',DropdownItem:'dropdown',AnchoredDropdown:'anchored',PerformanceControls:'performance',GameProfileControls:'profile',panelStyle:'grouped',FRAME_RATE_CEILINGS:[],FAN_CHOICES:[{data:'off',label:'关闭'}],DECKY_GYRO_CHOICES:[],...load(fs.readFileSync(path.join(root,'src/bridge/losslessProgramState.ts'),'utf8')),activeContentIntents:new Set()};
  vm.runInNewContext(transformSync(source.slice(start,end)+'\nmodule.exports={Content};',{loader:'tsx',format:'cjs',jsxFactory:'React.createElement'}).code,globals);
  const tree=module.exports.Content(),nodes=[];function visit(node){if(!node||typeof node!=='object')return;nodes.push(node);for(const child of node.children??[])visit(child);}visit(tree);
  const label=node=>node.props?.label?.children?.join('')??'';
@@ -392,4 +392,4 @@ await check('actual FxSound TSX reflects ON and remains disabled for unknown or 
  assert.equal(renderFxToggle({connected:false}).audio.props.disabled,true);
  assert.equal(renderFxToggle({busy:true}).audio.props.disabled,true);
 });
-fs.writeFileSync(path.join(task,frameOnly?'validation/CONTROLS34-FRAME-ONLY.json':'validation/CONTROLS34-CLIENT-HOST.json'),JSON.stringify({status:'passed',cases:results.length,results,actualProductionClientHostRelay:true,memoryIOOnly:true,realFanOrGyroWrites:0,realConfigurationWrites:0},null,2));console.log('Controls34 client/host PASS '+results.length);
+if(!audioOnly)fs.writeFileSync(path.join(task,frameOnly?'validation/CONTROLS34-FRAME-ONLY.json':'validation/CONTROLS34-CLIENT-HOST.json'),JSON.stringify({status:'passed',cases:results.length,results,actualProductionClientHostRelay:true,memoryIOOnly:true,realFanOrGyroWrites:0,realConfigurationWrites:0},null,2));console.log('Controls34 client/host PASS '+results.length);

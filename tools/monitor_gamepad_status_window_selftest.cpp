@@ -11,6 +11,8 @@ static unsigned rejectLayeredSubmissions=0;
 static HWND rejectStackRaise=nullptr;
 static HWND overtakeStackRaise=nullptr;
 static bool stackRaiseOvertaken=false;
+static bool overtakeFirstShow=false;
+static bool firstShowOvertaken=false;
 static HWND firstShowPeer=nullptr;
 static bool firstShowPeerPromoted=false;
 static void promoteDuringFirstSubmission(HWND display) noexcept {
@@ -27,6 +29,14 @@ static BOOL testSetWindowPos(HWND window,HWND after,int x,int y,int w,int h,UINT
         return FALSE;
     }
     const auto moved=SetWindowPos(window,after,x,y,w,h,flags);
+    if(moved&&overtakeFirstShow&&after==HWND_TOPMOST&&flags==(SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW)){
+        wchar_t name[40]{};
+        if(GetClassNameW(window,name,40)&&std::wstring_view(name)==L"YeManGamepadStatus"){
+            overtakeFirstShow=false;
+            if(simulatedForeground&&SetWindowPos(simulatedForeground,HWND_TOPMOST,0,0,0,0,flags))
+                firstShowOvertaken=GetWindow(window,GW_HWNDPREV)==simulatedForeground;
+        }
+    }
     if(moved&&window==overtakeStackRaise&&after==HWND_TOPMOST&&flags==(SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)){
         overtakeStackRaise=nullptr;
         if(simulatedForeground&&SetWindowPos(simulatedForeground,HWND_TOPMOST,0,0,0,0,flags))
@@ -297,6 +307,7 @@ void runStack(App& app){
 }
 void runCompositionVisibilityLoss(App& app){
     auto& overlay=app.overlay;
+    LateGame monitor;monitor.promote({0,0,32,32});
     overlay.configure(app.owner,true,{.18,.22,true,true,40},commit,current);
     projectOverlayPower(overlay,app.owner,admitted);pump();
     const auto isComposition=[](HWND h){return h&&IsWindowVisible(h)&&
@@ -305,7 +316,7 @@ void runCompositionVisibilityLoss(App& app){
     check(isComposition(display),"visibility selftest requires the real composition surface");
     check(DestroyWindow(display)&&!IsWindow(display),"destroy a composition HWND without input");
     const auto lostPosts=posts;
-    overlay.checkDesktopStack(true);pump();
+    overlay.checkDesktopStack(monitor.window);pump();
     check(isComposition(visual())&&posts==lostPosts+1,"lost composition HWND must recover in one monitor placement");
 
     ++admitted[1];projectOverlayPower(overlay,app.owner,admitted);pump();
@@ -314,7 +325,7 @@ void runCompositionVisibilityLoss(App& app){
     ShowWindow(next,SW_HIDE);
     const auto beforeRevocation=posts;
     revokeOnShowFailure=true;
-    overlay.checkDesktopStack(true);pump();
+    overlay.checkDesktopStack(monitor.window);pump();
     check(!revokeOnShowFailure&&!visual()&&posts==beforeRevocation,
         "permit superseded during loss cleanup must not queue a replacement frame");
     projectOverlayPower(overlay,app.owner,admitted);pump();
@@ -350,6 +361,7 @@ void runFallback(App& app){
 }
 void runDesktopRecovery(App& app){
     auto& overlay=app.overlay;
+    LateGame monitor;monitor.promote({0,0,32,32});
     const auto start=receiptCount;
     const auto failedPosts=posts;
     rejectLayeredSubmissions=1;
@@ -360,9 +372,9 @@ void runDesktopRecovery(App& app){
         receipts[start+1].stage==DisplayReceipt::CompositionFallback&&receipts[start+1].path==DisplayPath::DesktopComposition&&
         receipts[start+2].stage==DisplayReceipt::SubmitFailed&&receipts[start+2].path==DisplayPath::Layered,
         "failure receipts must distinguish composition and layered submission");
-    overlay.checkDesktopStack(false);overlay.offer(app.owner,Frame{true,false,1},admitted);pump();
+    overlay.checkDesktopStack();overlay.offer(app.owner,Frame{true,false,1},admitted);pump();
     check(posts==failedPosts+2&&!visual(),"hidden monitor and ordinary input must not restart failed mapping");
-    overlay.checkDesktopStack(true);overlay.checkDesktopStack(true);pump();
+    overlay.checkDesktopStack(monitor.window);overlay.checkDesktopStack(monitor.window);pump();
     check(posts==failedPosts+3&&visual()&&input()&&!overlay.needsDesktopRecovery(),"visible monitor must retry and restore the failed mapping exactly once");
     check(receiptCount==start+5&&receipts[start+3].stage==DisplayReceipt::DesktopRetry&&
         receipts[start+4].stage==DisplayReceipt::FirstFrame&&receipts[start+4].scope==admitted&&
@@ -374,18 +386,18 @@ void runDesktopRecovery(App& app){
     ++admitted[1];rejectLayeredSubmissions=2;
     projectOverlayPower(overlay,app.owner,admitted);pump();
     check(overlay.needsDesktopRecovery(),"new Ready must allow a new bounded retry");
-    overlay.checkDesktopStack(true);pump();
+    overlay.checkDesktopStack(monitor.window);pump();
     const auto terminalPosts=posts;
-    for(int i=0;i<6;++i){overlay.checkDesktopStack(true);pump();}
+    for(int i=0;i<6;++i){overlay.checkDesktopStack(monitor.window);pump();}
     check(posts==terminalPosts&&!visual()&&!input()&&!overlay.needsDesktopRecovery(),"persistent failure must exhaust the one-retry budget");
 
     ++admitted[1];rejectLayeredSubmissions=1;
     projectOverlayPower(overlay,app.owner,admitted);pump();
     const auto stalePosts=posts;
-    ++admitted[1];overlay.checkDesktopStack(true);pump();
+    ++admitted[1];overlay.checkDesktopStack(monitor.window);pump();
     check(posts==stalePosts&&!visual()&&!input(),"visible monitor must not retry a revoked scope");
     rejectLayeredSubmissions=1;projectOverlayPower(overlay,app.owner,admitted);pump();
-    overlay.checkDesktopStack(true);overlay.setEnabled(false);pump();
+    overlay.checkDesktopStack(monitor.window);overlay.setEnabled(false);pump();
     check(!visual()&&!input()&&!timerMessages,"OFF must suppress an already queued desktop retry");
 }
 void run(App& app){

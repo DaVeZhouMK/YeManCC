@@ -63,6 +63,8 @@ const physicalReturn=[extract(isolation,'nativeDesktopMouseSetRequest').code,
   extract(isolation,'nativeDesktopMouseEndVisibilityLocked').code,
   extract(isolation,'nativeDesktopMouseBeginVisibilityLocked').code,
   extract(main,'nativeDesktopMouseFail').code,extract(main,'nativeDesktopMouseReturn').code,
+  ...['msiNativeForegroundSummonTerminalVeto','msiNativeForegroundSummonHandoffLocked'].filter(name=>isolation.includes(name+'(')).map(name=>extract(isolation,name).code),
+  extract(isolation,'nativeDesktopMouseReofferAfterReturn').code,
   extract(isolation,'msiNativeForegroundRestoreLocked').code]
   .join('\n').replaceAll('msiNativeForegroundRestoreLocked(', 'applyPhysicalReturn(')
   .replaceAll('nativeDesktopMouseReturn(', 'queuePhysicalReturn(');
@@ -129,15 +131,17 @@ const surface=fs.readFileSync(path.join(root,'native/game_overlay_surface.h'),'u
 assert.match(surface,/if\(returnBinding->originalUiInput&&!active\)desktopMousePresentationChanged\(\);/);
 const overlay=extract(main,'gameOverlayTryBegin').code;
 const shortcut=extract(main,'nativeYmccShortcutSummon').code;
-assert.match(shortcut,/bringToFront\(g_hwnd, maximizeWindow, outsideSteamFse(?:,\s*presentationCurrent \? &current : nullptr, presentationCurrent \? &committed : nullptr)?\)/,
+assert.match(shortcut,/bringToFront\(g_hwnd, maximizeWindow, outsideSteamFse(?:,\s*(presentationCurrent|guarded) \? &current : nullptr, \1 \? &committed : nullptr)?\)/,
     'ordinary shortcut summon must apply the same Steam-light scope as the floating presentation');
 assert.match(overlay,/rogFse=rog&&fse;\s*if\(!enabled\)return GameOverlayAttempt::Ordinary;/);
 assert.match(overlay,/focusClearSession\(\);[\s\S]*?focusSummonExcludesSteamLight\(target,rogFse\);[\s\S]*?if\(!focusPrepareSummonSession\(&mouseSummonTicket,outsideSteamFse\)\)\{focusEndIsolationOnUi\(\);/);
-assert.match(shortcut,/if \(presentationCurrent && !current\(\)\) return false;\s*g_pendingSummonTarget = target;\s*bool rogFse=false;\s*const auto overlayAttempt=gameOverlayTryBegin\(target,maximizeWindow,rogFse,presentationCurrent \? &current : nullptr\);[\s\S]*?if \(presentationCurrent && !current\(\)\) \{\s*if \(generation == g_summonGeneration\) g_pendingSummonTarget = \{\};\s*return false;\s*\}\s*if\(!gameOverlaySurfacePrepareMainShow\(\)\)[\s\S]*?focusSummonExcludesSteamLight\(target,rogFse\)[\s\S]*?!outsideSteamFse && focusLightNoGameQualified/,
+assert.match(shortcut,/if \((presentationCurrent|guarded) && !current\(\)\) return false;\s*g_pendingSummonTarget = target;\s*bool rogFse=false;\s*const auto overlayAttempt=gameOverlayTryBegin\(target,maximizeWindow,rogFse,\1 \? &current : nullptr\);[\s\S]*?if \(\1 && !current\(\)\) \{\s*if \(generation == g_summonGeneration\) g_pendingSummonTarget = \{\};\s*return false;\s*\}\s*if\(!gameOverlaySurfacePrepareMainShow\(\)\)[\s\S]*?focusSummonExcludesSteamLight\(target,rogFse\)[\s\S]*?!outsideSteamFse && focusLightNoGameQualified/,
     'shortcut must forward the presentation check and preserve fallback ordering and Steam-light scope');
 assert.match(overlay,/if\(presentationCurrent&&!\(\*presentationCurrent\)\(\)\)return refuse\("presentation-revoked-before-overlay-setup"\);[\s\S]*?focusClearSession\(\);[\s\S]*?gameOverlaySurfaceShow\(target,b,false,releaseOriginal,maximizeWindow,presentationCurrent\)/,
     'overlay must reject a revoked presentation before isolation setup and forward the check to show');
-assert.match(extract(main,'bringToFront').code,/focusPrepareSummonSession\(nullptr, outsideSteamFse\)/);
+const ordinarySummon=extract(main,'bringToFront').code;
+assert.match(ordinarySummon,/focusPrepareSummonSession\(&mouseSummonTicket, outsideSteamFse\)[\s\S]*?showWindowAnimated\([^;]*?committed, mouseSummonTicket\);/,
+    'ordinary summon forwards both its Steam-light scope and its own presentation ticket');
 assert.match(extract(main,'focusPrepareSummonSession').code,
     /if \(sequence != g_focusSessionSequence\) return false;[\s\S]*?g_focusIsolationNonSteamFse\.store\(\*outsideSteamFse,[^;]*;\s*const auto lightTicketSerial = focusLightIsolationBegin\(\);/);
 assert.match(overlay,/if\(samePresentation&&g_gameOverlay\.snapshot\(\)==presentation\)\s*desktopMouseSummonHidden\(mouseSummonTicket,presentation->carrier\);/);

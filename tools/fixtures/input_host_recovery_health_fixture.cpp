@@ -26,7 +26,7 @@ static std::atomic<unsigned> g_xinputTopologyEpoch{1},g_xinputSlotIdentityEpoch{
 static std::atomic<unsigned long long> g_msiMainSourceRevision{1};
 static std::atomic<unsigned long long> g_msiFeedbackModeGeneration{0};
 static auto currentPowerGeneration(){return fakePower.load();}
-struct InputCaptureGamepadSnapshot {bool live=true;unsigned connectedMask=1;std::string inputSource="xinput";unsigned long long readAttemptSequence=1,readPowerGeneration=1;ULONGLONG readStartedTick=100,readCompletedTick=100;unsigned readTopologyGeneration=1,readIdentityGeneration=1;bool readContextStable=true;unsigned long long readContinuityGeneration=0,readMsiSourceRevision=1;unsigned primarySlot=0;unsigned physicalReaderPid=0;unsigned long long readMsiModeGeneration=0,commonHidReportSequence=0,physicalReaderSequence=0;};
+struct InputCaptureGamepadSnapshot {bool live=true;unsigned connectedMask=1;std::string inputSource="xinput";unsigned long long readAttemptSequence=1,readPowerGeneration=1;ULONGLONG readStartedTick=100,readCompletedTick=100;unsigned readTopologyGeneration=1,readIdentityGeneration=1;bool readContextStable=true;unsigned long long readContinuityGeneration=0,readMsiSourceRevision=1;unsigned primarySlot=0;unsigned physicalReaderPid=0;unsigned long long readMsiModeGeneration=0,commonHidReportSequence=0,physicalReaderSequence=0;std::uint8_t readBindingOrdinal=0;};
 static InputCaptureGamepadSnapshot g_inputCaptureGamepadSnapshot;static const InputCaptureGamepadSnapshot* t_commonFrameSource=nullptr;static std::mutex g_inputCaptureGamepadSnapshotMx;
 static std::mutex g_inputHostMx;static std::atomic<ULONGLONG> g_inputHostHealthySinceTick{0};
 static ymcc::input::recoveryHealth::Window g_inputHostRecoveryHealth;static bool g_inputHostRecoveryHealthWasTracking=false;
@@ -77,6 +77,12 @@ static void nativeSubmitGameFeedbackFrame(const InputFrameSubmission&,bool) {}
 // The health cases supply no motion. Fail closed if a Legion sample is accidentally attached.
 static bool legionMotionSubmissionCurrent(const ymcc::legion_motion::Sample&,ULONGLONG) noexcept {return false;}
 @@STANDARD_INPUT_BINDER@@
+// Fixtures that overwrite canonical facts model a new publication, not a mutation of an owned read.
+static void fixtureRestampPublishedSource(){
+#ifdef HEALTH_STAMPED_READ_BINDING
+ g_inputCaptureGamepadSnapshot.readBindingOrdinal=inputCaptureReadBindingOrdinal(inputCaptureBindStandardInput(&g_inputCaptureGamepadSnapshot));
+#endif
+}
 @@SOURCE_GATE@@
 @@HELPERS@@
 @@MAINTENANCE@@
@@ -166,6 +172,7 @@ int main(){
   if(kind=="XInput-zero-mask"||kind=="virtual-loop-zero-mask")g_inputCaptureGamepadSnapshot.inputSource="xinput";
   if(kind=="unknown-source-name"){g_inputCaptureGamepadSnapshot.inputSource="unknown";g_inputCaptureGamepadSnapshot.connectedMask=1;}
   if(kind=="real-source-none"){g_inputCaptureGamepadSnapshot.inputSource="none";g_inputCaptureGamepadSnapshot.live=false;}
+  fixtureRestampPublishedSource();
 #if HEALTH_FIXED
   expect("route/authority/mask contract excludes unproven source",inputHostRecoveryHealthSource(&g_inputCaptureGamepadSnapshot,true).live,false);
 #else
@@ -194,7 +201,7 @@ int main(){
  finish("held-provider-reuse-does-not-cache-MSI-authority");
 #endif
  reset();fakeMsiBoard=false;
- for(const ULONGLONG t:{100ULL,1100ULL,2200ULL}){source(t,true,"rog-medium-xinput",17);g_inputCaptureGamepadSnapshot.physicalReaderSequence=0;expect("medium PID and mask without a physical read cannot prove health",inputHostRecoveryHealthSource(&g_inputCaptureGamepadSnapshot,true).live,false);frame();}
+ for(const ULONGLONG t:{100ULL,1100ULL,2200ULL}){source(t,true,"rog-medium-xinput",17);g_inputCaptureGamepadSnapshot.physicalReaderSequence=0;fixtureRestampPublishedSource();expect("medium PID and mask without a physical read cannot prove health",inputHostRecoveryHealthSource(&g_inputCaptureGamepadSnapshot,true).live,false);frame();}
  expect("actual standard binder rejects medium reader without sequence",inputCaptureBindStandardInput(&g_inputCaptureGamepadSnapshot).kind()==ymcc::capabilities::controller::InputKind::None,true);
  inputHostRecoveryMaintenanceTick();expect("unproven medium reads cannot retain a healthy window",g_inputHostHealthySinceTick.load(),0);expect("unproven medium reads cannot settle recovery budget",g_inputHostRecoveryEpisodeAttempts.load(),2);finish("ROG-medium-PID-mask-without-read-sequence");
 #endif

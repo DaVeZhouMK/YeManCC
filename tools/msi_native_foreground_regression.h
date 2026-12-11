@@ -825,7 +825,9 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
         const std::vector<std::string> allowed={"terminal-owner","off","unknown","enable-debt",
             "wrong-attempt","cross-power","successor-owner","live","prior-leaf-failed"};
         const bool win5ReturnExit2=selected=="win5-return-exit2";
-        if(!win5ReturnExit2 && std::find(allowed.begin(),allowed.end(),selected)==allowed.end())
+        const bool win5ReturnVeto=selected=="win5-return-veto";
+        const bool win5SwitchVeto=selected=="win5-switch-veto";
+        if(!win5ReturnExit2 && !win5ReturnVeto && !win5SwitchVeto && std::find(allowed.begin(),allowed.end(),selected)==allowed.end())
             throw std::runtime_error("unknown GPD preHost writer selection");
         auto need=[&](bool ok,const char* name){check(name,ok);if(!ok)throw std::runtime_error(name);};
         // The central executor must put the documented invalid module manifest
@@ -847,7 +849,190 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
         runtime::state={};
         {std::lock_guard queueLock(g_inputHostLifecycleWorkMx);g_inputHostLifecycleWorkQueue.clear();}
         g_inputHostLifecycleWorkRequested=false;
-        if(win5ReturnExit2){
+        if(win5SwitchVeto){
+            g_realStickTest.virtualTargetEnabled=false;g_realStickTest.virtualTargetPersona="disabled";
+            gameRefreshResult=1;
+            enter();
+            auto& lease=g_msiNativeForegroundLease;
+            const auto ownerPath=nativeRefreshWriterRecordPath();
+            const auto originalEdge=lease.edge;
+            const auto initialHidden=hidden;
+            const auto expectedForeign=std::vector<std::wstring>{L"HID\\FOREIGN-PREHIDDEN\\OTHER-PORT"};
+            const auto hidCount=gameRefreshes.size();
+            need(lease.active&&!lease.cycleForRestore&&!lease.configurationReturned&&lease.syntheticCycle&&
+                g_msiNativeForegroundCyclePending&&hidCount==1&&xusbRefreshes.empty()&&initialHidden.size()>1&&
+                lease.helperGameTarget==familyHid&&lease.helperExitCode==STILL_ACTIVE,
+                "Win5 switch parks the original isolation leaf with owned configuration still hidden");
+            // Replace only the fixture's already-pending I/O leaf. The same
+            // production Poll retires each exact Job and consumes its stdout.
+            const auto attach=[&](const wchar_t* flag,std::string& attempt,bool dispatchingReturn=false){
+                auto writer=std::make_unique<ymcc::nativeRefreshWriter::LaunchScope>(ownerPath,
+                    "windows-machine-guid:private-gpd-prehost",familyRoot,familyHid,std::vector<std::string>{W2U(location)});
+                auto capture=std::make_unique<ymcc::input::OneShotHelperDiagnostic>();
+                const bool ownsLeaf=dispatchingReturn?(lease.cycleIssued&&lease.cycleForRestore&&!lease.syntheticCycle):lease.syntheticCycle;
+                if(!ownsLeaf||lease.cycleProcess||lease.nativeRefreshWriter||!writer->ready()||
+                    !capture->prepare(g_yemanccDataDir)||!capture->prepareTrackedLaunch(writer->job(),writer->jobName(),{writer->inheritedLease()})||
+                    !writer->reserve())throw std::runtime_error("cannot reserve Win5 switch helper");
+                attempt=writer->attempt()->attemptId;
+                wchar_t self[32768]{};
+                if(!GetModuleFileNameW(nullptr,self,32768))throw std::runtime_error("cannot locate Win5 switch helper image");
+                std::wstring command=L"\""+std::wstring(self)+L"\" "+flag;
+                PROCESS_INFORMATION child{};
+                if(!CreateProcessW(self,command.data(),nullptr,nullptr,TRUE,CREATE_SUSPENDED|CREATE_NO_WINDOW|
+                    writer->job().flags(),nullptr,nullptr,writer->job().startup(),&child))throw std::runtime_error("cannot create Win5 switch helper");
+                auto cleanup=std::make_unique<GpdPreHostChildCleanup>(child.hProcess,child.hThread,writer->jobName());
+                BOOL inJob=FALSE;
+                if(!cleanup->observer||!cleanup->job||!IsProcessInJob(child.hProcess,cleanup->job,&inJob)||!inJob||
+                    !writer->creationReturned(child.hProcess))throw std::runtime_error("cannot bind Win5 switch helper");
+                capture->started();lease.helperDiagnosticCapture=std::move(capture);
+                lease.nativeRefreshWriterDiagnostic=nativeRefreshWriterEvidence(*writer,"created-in-exact-job");
+                lease.cycleProcess=child.hProcess;lease.nativeRefreshWriter=std::move(writer);lease.syntheticCycle=false;
+                cleanup->transferred=true;
+                return cleanup;
+            };
+            const auto isVeto=[&](int elapsed){
+                const auto& d=lease.helperDiagnostic;
+                const auto facts=d.value("reportedFacts",json::object());
+                return lease.helperExitQuerySucceeded&&lease.helperExitCode==6&&!lease.cycleAccepted&&
+                    d.value("state",std::string{})=="record-accepted"&&!d.value("hardwareSuccessProven",true)&&
+                    facts.value("DisableResult",0)==23&&facts.at("EnableCallEntered")==false&&facts.value("DisableCallElapsedMs",0)==elapsed;
+            };
+            std::string hideAttempt,returnAttempt;
+            auto hideChild=attach(L"--gpd-entry-inert-leaf-veto",hideAttempt);
+            const HANDLE hideProcess=lease.cycleProcess;
+            const auto hideRefreshEdge=lease.refreshAttemptEdge;
+            leave();
+            msiNativeForegroundHandleWork();
+            need(lease.active&&lease.edge==originalEdge&&lease.configurationReturned&&hidden==expectedForeign&&
+                !lease.cycleForRestore&&lease.cycleProcess==hideProcess&&lease.nativeRefreshWriter&&
+                lease.nativeRefreshWriter->attempt()->attemptId==hideAttempt&&g_msiNativeForegroundCyclePending&&
+                lease.retiredNativeWriterAttempt.empty()&&gameRefreshes.size()==hidCount&&xusbRefreshes.empty()&&
+                cycles.empty()&&virtualJobs.empty()&&!g_inputHostProcess&&WaitForSingleObject(hideChild->observer,0)==WAIT_TIMEOUT,
+                "Win5 switch returns configuration while the same isolation writer is still live and issues no replacement");
+            need(hideChild->complete(),"Win5 switch isolation child exits six and its own Job reaches zero");
+            const auto hideObserved=g_gpdPreHostFixtureTick;
+            {
+                std::lock_guard host(g_inputHostMx);
+                std::lock_guard lock(g_msiNativeForegroundMx);
+                need(msiNativeForegroundPollCycleLocked()==2&&isVeto(5330)&&lease.retiredNativeWriterAttempt==hideAttempt&&
+                    !lease.cycleForRestore&&!lease.nativeRefreshWriter&&!lease.cycleProcess&&!g_msiNativeForegroundCyclePending&&
+                    lease.configurationReturned&&gameRefreshes.size()==hidCount,
+                    "Win5 switch retires the original isolation writer and captures only its failed receipt");
+            }
+            // Controlled cache only: production receipt and codec consume this
+            // tuple, but the fixture never polls or sends an input frame.
+            struct SwitchCacheScope {
+                InputCaptureGamepadSnapshot previous;
+                SwitchCacheScope(){
+                    std::lock_guard lock(g_inputCaptureGamepadSnapshotMx);
+                    previous=g_inputCaptureGamepadSnapshot;
+                }
+                ~SwitchCacheScope(){
+                    std::lock_guard lock(g_inputCaptureGamepadSnapshotMx);
+                    g_inputCaptureGamepadSnapshot=std::move(previous);
+                }
+                void set(ULONGLONG sequence,ULONGLONG tick){
+                    std::lock_guard lock(g_inputCaptureGamepadSnapshotMx);
+                    auto& sample=g_inputCaptureGamepadSnapshot;
+                    sample={};
+                    sample.live=true;sample.inputSource="xinput";sample.connectedMask=1;
+                    sample.readAttemptSequence=sequence;sample.readStartedTick=tick-2;sample.readCompletedTick=tick-1;
+                    sample.readPowerGeneration=currentPowerGeneration();
+                    sample.readTopologyGeneration=g_xinputTopologyEpoch.load(std::memory_order_acquire);
+                    sample.readIdentityGeneration=g_xinputSlotIdentityEpoch.load(std::memory_order_acquire);
+                    sample.readContextStable=true;
+                }
+            } switchCache;
+            switchCache.set(19,g_gpdPreHostFixtureTick);
+            std::unique_ptr<GpdPreHostChildCleanup> returnChild;
+            const auto previousGameRefresh=g_msiNativeForegroundTestIo.gameRefresh;
+            g_msiNativeForegroundTestIo.gameRefresh=[&](const auto& source,const auto& position){
+                const int result=previousGameRefresh(source,position);
+                if(result!=1||returnChild)throw std::runtime_error("unexpected Win5 switch return leaf dispatch");
+                // Attach while the original marked leaf is being issued, before its
+                // ordinary wait receipt. Leave the child suspended through that receipt.
+                returnChild=attach(L"--gpd-return-inert-leaf-veto",returnAttempt,true);
+                return result;
+            };
+            msiNativeForegroundHandleWork();
+            g_msiNativeForegroundTestIo.gameRefresh=previousGameRefresh;
+            need(lease.active&&lease.edge==originalEdge&&lease.configurationReturned&&lease.cycleForRestore&&lease.syntheticCycle&&
+                g_msiNativeForegroundCyclePending&&lease.helperExitCode==STILL_ACTIVE&&lease.helperDiagnostic.is_null()&&
+                returnChild&&lease.cycleProcess==returnChild->root&&lease.nativeRefreshWriter&&
+                WaitForSingleObject(returnChild->observer,0)==WAIT_TIMEOUT&&gameRefreshes.size()==hidCount+1&&xusbRefreshes.empty(),
+                "Win5 switch starts a distinct return leaf only after isolation retirement without inheriting its diagnostic");
+            lease.syntheticCycle=false; // The fixture leaf returned pending; Poll now owns the attached real handle.
+            need(!returnAttempt.empty()&&returnAttempt!=hideAttempt&&returnChild->complete(),
+                "Win5 switch second exact writer has a different attempt and its own exit six and Job zero");
+            const auto returnRefreshEdge=lease.refreshAttemptEdge;
+            // Only the fixture clock and cache advance: no wall wait or device read.
+            const auto returnObserved=(g_gpdPreHostFixtureTick+=32);
+            switchCache.set(20,returnObserved);
+            msiNativeForegroundMaintenance();
+            msiNativeForegroundHandleWork();
+            need(lease.active&&lease.edge==originalEdge&&lease.configurationReturned&&lease.refreshFailed&&lease.cycleForRestore&&
+                isVeto(5322)&&lease.retiredNativeWriterAttempt==returnAttempt&&!lease.nativeRefreshWriter&&!lease.cycleProcess&&
+                !g_msiNativeForegroundCyclePending&&hidden==expectedForeign&&gameRefreshes.size()==hidCount+1&&
+                xusbRefreshes.empty()&&cycles.empty()&&virtualJobs.empty()&&!g_inputHostProcess&&!g_inputHostEpoch,
+                "Win5 switch second failure stays unverified without a same-edge retry or physical or virtual success");
+            flushNativeLifecycleLogs();
+            std::ifstream log(fspath::path(g_appDataDir)/L"native-lifecycle.log",std::ios::binary);
+            const auto hidePid=GetProcessId(hideChild->observer),returnPid=GetProcessId(returnChild->observer);
+            unsigned terminalRows=0, configurationRows=0, returnWaitRows=0;
+            bool invalid=false;
+            for(std::string line;std::getline(log,line);){
+                const auto row=json::parse(line,nullptr,false);
+                if(!row.is_object()){invalid=true;continue;}
+                if(row.value("event",std::string{})!="native-foreground-isolation")continue;
+                if(row.value("reason",std::string{})!="same-helper-terminal-receipt"){
+                    invalid|=row.contains("helperTerminalObservedTick");
+                    const auto phase=row.value("phase",std::string{});
+                    const bool configuration=phase=="config-returned";
+                    const bool returnWait=phase=="restore-wait"&&row.value("reason",std::string{})=="port-refresh-pending";
+                    if(configuration||returnWait){
+                        if(configuration)++configurationRows;else ++returnWaitRows;
+                        const auto writer=row.value("nativeRefreshWriter",json::object());
+                        invalid|=!(terminalRows==(configuration?0u:1u)&&row.value("edge",0ull)==originalEdge&&
+                            row.value("refreshAttemptEdge",0ull)==(configuration?hideRefreshEdge:returnRefreshEdge)&&
+                            row.value("configurationReturned",false)&&row.value("cycleForRestore",configuration)!=configuration&&
+                            row.value("helperPending",false)&&row.value("helperExitCode",0u)==STILL_ACTIVE&&
+                            writer.value("attemptId",std::string{})==(configuration?hideAttempt:returnAttempt)&&
+                            writer.value("childPid",0ul)==(configuration?hidePid:returnPid)&&
+                            writer.value("phase",std::string{})=="created-in-exact-job"&&!writer.value("settled",true));
+                    }
+                    continue;
+                }
+                const bool restoring=terminalRows++==1;
+                const auto writer=row.value("nativeRefreshWriter",json::object());
+                const auto query=row.value("helperExitQuery",json::object());
+                const auto facts=row.value("helperDiagnostic",json::object()).value("reportedFacts",json::object());
+                const auto tick=row.find("helperTerminalObservedTick");
+                invalid|=!(row.value("phase",std::string{})=="refresh-failed" &&
+                    row.value("pid",0ul)==GetCurrentProcessId() && row.value("edge",0ull)==originalEdge &&
+                    row.value("refreshAttemptEdge",0ull)==(restoring?returnRefreshEdge:hideRefreshEdge) &&
+                    row.value("configurationReturned",false) && row.value("cycleForRestore",!restoring)==restoring &&
+                    writer.value("attemptId",std::string{})==(restoring?returnAttempt:hideAttempt) &&
+                    writer.value("childPid",0ul)==(restoring?returnPid:hidePid) &&
+                    writer.value("phase",std::string{})=="durably-settled" && writer.value("settled",false) &&
+                    row.value("helperExitCode",0u)==6 && query.value("api",std::string{})=="GetExitCodeProcess" &&
+                    query.value("attempted",false) && query.value("succeeded",false) &&
+                    tick!=row.end() && tick->is_number_unsigned() && *tick==(restoring?returnObserved:hideObserved) &&
+                    facts.value("DisableResult",0)==23 && facts.value("DisableCallElapsedMs",0)==(restoring?5322:5330) &&
+                    !facts.value("EnableCallEntered",true));
+            }
+            need(log.eof()&&!log.bad()&&!invalid&&terminalRows==2&&configurationRows==1&&returnWaitRows==1&&
+                hidePid&&returnPid&&hidePid!=returnPid&&
+                hideObserved&&returnObserved>hideObserved&&hideRefreshEdge&&returnRefreshEdge>hideRefreshEdge,
+                "Win5 switch resident log binds configuration and wait to their own writers and ordered terminal clocks");
+            auto returned=ymcc::nativeRefreshWriter::Session::open(ownerPath,"windows-machine-guid:private-gpd-prehost");
+            need(returned.ready()&&hideChild->releaseObservers()&&returnChild->releaseObservers(),
+                "Win5 switch releases both retired process and Job observers and the writer fence");
+            std::cout<<"GPD_PREHOST_TERMINAL_OWNER selection="<<selected<<" checks="<<cases<<" failures="<<failures
+                <<" simulatedClock=true actualRuntimeHeader=true actualWriterRetirement=true firstRequestBusCoverage=false hardwareIo=false\n";
+            g_gpdPreHostFixtureTick=0;
+            return {cases,failures};
+        }
+        if(win5ReturnExit2 || win5ReturnVeto){
             namespace queued=ymcc::inputHost::queuedPlayerStart;
             // Use the original visibility IO ports to park the return at a HID
             // refresh; attach the tracked child at that one pending IO boundary.
@@ -876,12 +1061,12 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
             wchar_t self[32768]{};
             need(GetModuleFileNameW(nullptr,self,32768)!=0,
                 "Win5 prehost inert return helper uses current regression image");
-            std::wstring command=L"\""+std::wstring(self)+L"\" --gpd-return-inert-leaf-exit2";
+            std::wstring command=L"\""+std::wstring(self)+(win5ReturnVeto?L"\" --gpd-return-inert-leaf-veto":L"\" --gpd-return-inert-leaf-exit2");
             PROCESS_INFORMATION child{};
             need(CreateProcessW(self,command.data(),nullptr,nullptr,TRUE,CREATE_SUSPENDED|CREATE_NO_WINDOW|
                 writer->job().flags(),nullptr,nullptr,writer->job().startup(),&child)!=FALSE,
                 "Win5 prehost same image inert helper starts suspended in tracked Job");
-            GpdPreHostChildCleanup childCleanup(child.hProcess,child.hThread,writer->jobName(),2);
+            GpdPreHostChildCleanup childCleanup(child.hProcess,child.hThread,writer->jobName(),win5ReturnVeto?6:2);
             BOOL inJob=FALSE;
             need(childCleanup.observer&&childCleanup.job&&IsProcessInJob(child.hProcess,childCleanup.job,&inJob)&&inJob&&
                 writer->creationReturned(child.hProcess),"Win5 prehost exact pending helper is bound before resume");
@@ -889,6 +1074,89 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
             lease.cycleProcess=child.hProcess;lease.nativeRefreshWriter=std::move(writer);lease.syntheticCycle=false;
             childCleanup.transferred=true;
             const auto hidCount=gameRefreshes.size(),xusbCount=xusbRefreshes.size();
+            if(win5ReturnVeto){
+                // The field run had the virtual target OFF; no new owner should
+                // turn the nonzero result into a successful physical refresh.
+                g_realStickTest.virtualTargetEnabled=false;g_realStickTest.virtualTargetPersona="disabled";
+                need(childCleanup.complete(),"Win5 veto child exits six and exact Job reaches zero");
+                const auto receiptEdge=lease.edge,refreshEdge=lease.refreshAttemptEdge;
+                const auto terminalTick=g_gpdPreHostFixtureTick;
+                {
+                    // Seed only the existing cache: no controller sample or input is issued.
+                    std::lock_guard sampleLock(g_inputCaptureGamepadSnapshotMx);
+                    auto& sample=g_inputCaptureGamepadSnapshot;
+                    sample.readAttemptSequence=19;
+                    sample.readStartedTick=terminalTick-2;
+                    sample.readCompletedTick=terminalTick-1;
+                }
+                msiNativeForegroundMaintenance();
+                msiNativeForegroundHandleWork();
+                const auto facts=lease.helperDiagnostic.value("reportedFacts",json::object());
+                const auto observation=facts.value("DisableFailureStatus",json::object());
+                need(lease.helperDiagnostic.value("state",std::string{})=="record-accepted" &&
+                    !lease.helperDiagnostic.value("hardwareSuccessProven",true) && lease.helperExitQuerySucceeded &&
+                    lease.helperExitCode==6 && facts.value("DisableResult",0)==23 && facts.at("EnableCallEntered")==false &&
+                    facts.value("DisableCallElapsedMs",0)==5322 && facts.value("DisableFailureObservationElapsedMs",-1)==0 &&
+                    observation.value("State",std::string{})=="observed" && observation.value("Problem",-1)==0,
+                    "Win5 veto actual spool retains Disable failure and separate observation without hardware proof");
+                need(lease.active&&lease.configurationReturned&&lease.refreshFailed&&!lease.cycleAccepted&&
+                    lease.retiredNativeWriterAttempt==attempt&&!lease.nativeRefreshWriter&&!lease.cycleProcess&&
+                    !lease.helperDiagnosticCapture&&!g_msiNativeForegroundCyclePending&&virtualJobs.empty()&&
+                    !g_inputHostProcess&&!g_inputHostEpoch&&hidden==std::vector<std::wstring>{L"HID\\FOREIGN-PREHIDDEN\\OTHER-PORT"},
+                    "Win5 veto reports returned configuration but does not accept physical refresh");
+                flushNativeLifecycleLogs();
+                std::ifstream log(fspath::path(g_appDataDir)/L"native-lifecycle.log",std::ios::binary);
+                unsigned terminals=0,otherRows=0;
+                bool invalid=false;
+                for(std::string line;std::getline(log,line);){
+                    const auto row=json::parse(line,nullptr,false);
+                    if(!row.is_object()){invalid=true;continue;}
+                    if(row.value("event",std::string{})!="native-foreground-isolation")continue;
+                    const bool terminal=row.value("reason",std::string{})=="same-helper-terminal-receipt";
+                    if(!terminal){++otherRows;invalid|=row.contains("helperTerminalObservedTick");continue;}
+                    ++terminals;
+                    const auto query=row.value("helperExitQuery",json::object());
+                    const auto writer=row.value("nativeRefreshWriter",json::object());
+                    const auto tick=row.find("helperTerminalObservedTick");
+                    const auto cache=row.value("inputBoundary",json::object());
+                    const auto started=cache.value("readStartedTick",0ull);
+                    const auto clockCopies=cache.value("clockCopiesV1",0u);
+                    invalid|=!(row.value("phase",std::string{})=="refresh-failed" &&
+                        row.value("pid",0ul)==GetCurrentProcessId() &&
+                        row.value("edge",0ull)==receiptEdge && refreshEdge>0 &&
+                        row.value("refreshAttemptEdge",0ull)==refreshEdge && row.value("cycleForRestore",false) &&
+                        writer.value("attemptId",std::string{})==attempt && writer.value("childPid",0ul)==child.dwProcessId &&
+                        writer.value("phase",std::string{})=="durably-settled" &&
+                        row.value("helperExitCode",0u)==6 && query.value("api",std::string{})=="GetExitCodeProcess" &&
+                        query.value("attempted",false) && query.value("succeeded",false) &&
+                        tick!=row.end() && tick->is_number_unsigned() && *tick==terminalTick && terminalTick>0 &&
+                        cache.value("captured",false) && cache.value("sampleSequence",0ull)==19 &&
+                        started==terminalTick-2 && (clockCopies&2u)==0 &&
+                        cache.value("readCompletedTick",0ull)==terminalTick-1 &&
+                        cache.value("captureBeginTick",0ull)==terminalTick);
+                }
+                need(log.eof()&&!log.bad()&&!invalid&&terminals==1&&otherRows>0,
+                    "Win5 veto resident log binds a unique terminal observation to the original return and earlier cache read");
+                msiNativeForegroundHandleWork();
+                need(gameRefreshes.size()==hidCount&&xusbRefreshes.size()==xusbCount&&cycles.empty(),
+                    "Win5 veto does not retry the same edge or fall back to root cycling");
+                gameRefreshResult=familyXusbResult=0;
+                msiNativeForegroundUiEvent(true);msiNativeForegroundHandleWork();
+                need(lease.active&&!lease.refreshSeriesActive&&!lease.cycleAccepted&&
+                    gameRefreshes.size()==hidCount&&xusbRefreshes.size()==xusbCount,
+                    "Win5 veto first new edge retires the failed series without issuing a refresh");
+                msiNativeForegroundUiEvent(true);msiNativeForegroundHandleWork();
+                need(!lease.active&&gameRefreshes.size()==hidCount+1&&xusbRefreshes.size()==xusbCount+1&&
+                    cycles.empty()&&virtualJobs.empty()&&!g_inputHostProcess&&!g_inputHostEpoch&&
+                    hidden==std::vector<std::wstring>{L"HID\\FOREIGN-PREHIDDEN\\OTHER-PORT"},
+                    "Win5 veto only later fresh leaf observations settle without a Host or root reset");
+                auto returned=ymcc::nativeRefreshWriter::Session::open(ownerPath,"windows-machine-guid:private-gpd-prehost");
+                need(returned.ready()&&childCleanup.releaseObservers(),"Win5 veto releases Session and exact process observers");
+                std::cout<<"GPD_PREHOST_TERMINAL_OWNER selection="<<selected<<" checks="<<cases<<" failures="<<failures
+                    <<" simulatedClock=true actualRuntimeHeader=true actualWriterRetirement=true firstRequestBusCoverage=false hardwareIo=false\n";
+                g_gpdPreHostFixtureTick=0;
+                return {cases,failures};
+            }
             std::vector<queued::Work> periods;
             std::vector<std::string> wires;
             for(const char* persona:{"steamdeck","dualsense-edge","elite"}){

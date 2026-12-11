@@ -202,12 +202,14 @@ export async function probeCcd(): Promise<CcdProbe> {
 // 0=全核；1..N=仅第 N-1 个 L3 域。N 由 native 拓扑动态决定。
 // 返回回执而不只返回布尔：accepted 与 applied 分列，worker 启动不当作全部生效。
 export type CcdMode = number;
-export async function setCcdMode(mode: CcdMode):
+export async function setCcdMode(mode: CcdMode, permit = captureSharedPowerPublicationPermit()):
   Promise<{ ok: boolean; msg: string; receipt?: CcdSetReceipt }> {
   if (!CCD_MANUAL_CONTROL_ACTIVE) return { ok: false, msg: 'CCD 功能未激活' };
   if (!finiteInt(mode) || mode < 0) return { ok: false, msg: 'CCD 模式参数无效' };
   try {
-    const result = await invoke<any>('cpu.setCcdMode', { mode });
+    if (!permit?.current()) return { ok: false, msg: '睡眠状态已变化，未提交 CCD 调度请求' };
+    const result = await invoke<any>('cpu.setCcdMode', { mode, ...permit.wire });
+    if (!permit.current()) return { ok: false, msg: '睡眠状态已变化，CCD 调度结果需重新确认' };
     const state = result?.applicationState;
     const validState = ccdApplicationStates.includes(state);
     const affected = result?.affected;

@@ -14,7 +14,7 @@ const stubs={
  ipc:`export function on(){return ()=>{}};export async function invoke(cmd,args,options){if(cmd==='power.lifecycle')return {phase:'ready',known:true,generation:17,suspendSerial:2,observedNotificationSequence:4,publicationRevision:9,hardwareWritesAllowed:true,notificationPending:false};const h=globalThis.__monitorOutputFixture;h.calls.push({cmd,args,options});if(cmd==='steam.settings.get')return structuredClone(h.read);if(cmd==='steam.settings.set')return structuredClone(h.write);throw Error('Unexpected IPC: '+cmd);}`,
  deckySidebar:`export const deckySidebar={async get(){const h=globalThis.__monitorOutputFixture;h.calls.push({cmd:'deckySidebar.get'});return h.session}};`,
  settingsRepository:`export async function readSettingsSection(){return {}};export async function saveSettingsSection(){};export async function updateSettings(){throw Error('unexpected settings write')};export async function loadSettings(){throw Error('unexpected settings read')};export function cachedBootStartupReceiptOwner(){};export async function updateMonitorEditorWithReceipt(){throw Error("Unexpected editor write")};export async function updateMonitorUnderlayWithReceipt(){throw Error("Unexpected underlay write")};export class MonitorUnderlayWriteConflict extends Error {}`,
- yeman:`const h=()=>globalThis.__monitorOutputFixture;const read=value=>{if(h().rtssReadFault)throw Error('RTSS_READ_UNAVAILABLE');return value};export async function rtssRunning(){return read(h().backend!==false)};export async function toggleRtss(){throw Error('unexpected backend restart')};export async function readOverlayLayout(){return read(h().layout)};export async function monitorOn(layout,distinguishUnknown){if(layout!==h().layout||distinguishUnknown!==true)throw Error('unexpected visibility query');if(h().osdFault)throw Error('unreadable OSD');return h().osd===null?null:h().osd!==false};export async function readRtssZoom(){return read(2)};export async function setOverlayLayout(value,_zoom,_owner,_power,options){if(options?.visibilityOnly){if(value!=='off')throw Error('not a hide');h().calls.push({cmd:'rtss.hideOnly',args:value});if(h().hideFault)throw Error('RTSS_HIDE_UNCONFIRMED');h().osd=false;return {mode:h().backend===false?'absent':'hidden'}}h().calls.push({cmd:'rtss.layout',args:value});h().layout=value==='off'?'Empty.ovl':({W:'YeManOBS-W-1.ovl',L:'YeManOBS-L-1.ovl',J:'YeManOBS-JJ-1.ovl'})[value];return {mode:'live'}};`,
+ yeman:`const h=()=>globalThis.__monitorOutputFixture;const read=value=>{if(h().rtssReadFault)throw Error('RTSS_READ_UNAVAILABLE');return value};export async function rtssRunning(){return read(h().backend!==false)};export async function toggleRtss(){throw Error('unexpected backend restart')};export async function readOverlayLayout(){return read(h().layout)};export async function monitorOn(layout,distinguishUnknown){if(layout!==h().layout||distinguishUnknown!==true)throw Error('unexpected visibility query');if(h().osdFault)throw Error('unreadable OSD');return h().osd===null?null:h().osd!==false};export async function readRtssMonitorState(checkVisibility){const layout=read(h().layout);return {layout,visible:checkVisibility?.(layout)===false?false:h().paired? h().paired.visible:await monitorOn(layout,true).catch(()=>null)}};export async function readRtssZoom(){return read(2)};export async function setOverlayLayout(value,_zoom,_owner,_power,options){if(options?.visibilityOnly){if(value!=='off')throw Error('not a hide');h().calls.push({cmd:'rtss.hideOnly',args:value});if(h().hideGate)await h().hideGate;if(h().hideFault)throw Error('RTSS_HIDE_UNCONFIRMED');h().osd=false;return {mode:h().backend===false?'absent':'hidden'}}h().calls.push({cmd:'rtss.layout',args:value});h().osd=value!=='off';h().layout=value==='off'?'Empty.ovl':({W:'YeManOBS-W-1.ovl',L:'YeManOBS-L-1.ovl',J:'YeManOBS-JJ-1.ovl'})[value];return {mode:'live'}};`,
 };
 const built=await build({stdin:{loader:'ts',resolveDir:process.cwd(),contents:`export * from './src/bridge/monitorOutput.ts';export * from './src/bridge/monitorHudModel.ts';export * from './src/bridge/powerLifecycleState.ts';`},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'memory-IO',setup(b){b.onResolve({filter:/^\.\/(ipc|deckySidebar|settingsRepository|yeman)$/},args=>({path:args.path.slice(2),namespace:'memory'}));b.onLoad({filter:/.*/,namespace:'memory'},args=>({contents:stubs[args.path],loader:'ts'}));}}]});
 const m=await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
@@ -23,33 +23,65 @@ assert.deepEqual(m.sharedPowerWriteScope(m.getSharedPowerLifecycle()),[17,2,4]);
 const live={ok:true,available:true,pending:false,via:'live',liveConfirmed:true,position:1,detail:4,scale:.8,opacity:1,saturation:1};
 let passed=0;function reset(){globalThis.__monitorOutputFixture={calls:[],session:{steamKnown:true,steamRunning:true},read:{...live},write:{...live,position:0,applicationConfirmed:true},layout:'YeManOBS-W-1.ovl'};return globalThis.__monitorOutputFixture;}
 function check(label,fn){fn();passed++;console.log('PASS '+label);}
-const unregister=m.registerYmccHudOutputAdapter({async globalFor(){return globalThis.__monitorOutputFixture.desktop===true},async available(){if(globalThis.__monitorOutputFixture.capFault)throw Error('fixture carrier status failed');return true},async visible(){return false},async state(){return globalThis.__monitorOutputFixture.visibility??'hidden'},async setVisible(show){globalThis.__monitorOutputFixture.calls.push({cmd:'ymcc.show',args:show});return {confirmed:true}}});
-const prefs=m.normalizeMonitorOutput({enabled:true,output:'ymcc'});
+const unregister=m.registerYmccHudOutputAdapter({async globalFor(){const h=globalThis.__monitorOutputFixture;if(h.scopeFault)throw Error('fixture carrier routing failed');return h.desktop===true},async available(){if(globalThis.__monitorOutputFixture.capFault)throw Error('fixture carrier status failed');return true},async visible(){return false},async state(){const h=globalThis.__monitorOutputFixture;if(h.stateFault)throw Error('fixture HUD state unavailable');return h.visibility??'hidden'},async setVisible(show){globalThis.__monitorOutputFixture.calls.push({cmd:'ymcc.show',args:show});return {confirmed:true}}});
+const prefs=m.normalizeMonitorOutput({enabled:true,output:'ymcc',ymccCarrier:'steam-preferred'});
+const desktopPrefs={...prefs,ymccCarrier:'desktop'};
+{
+ const h=reset();h.desktop=true;const rtss={...prefs,output:'rtss',rtssTemplate:'L'};
+ assert((await m.monitorOutputCoordinator.apply(rtss)).ok);
+ let release;h.hideGate=new Promise(resolve=>{release=resolve});
+ let opened,closed,flipped;
+ const turn=()=>new Promise(resolve=>setImmediate(resolve));
+ const desktop=m.monitorOutputCoordinator.apply(desktopPrefs).then(result=>{opened=result;return result});
+ const off=m.monitorOutputCoordinator.apply({...desktopPrefs,enabled:false}).then(result=>{closed=result;return result});
+ try {
+  await turn();
+  check('confirmed desktop ON and OFF cannot be blocked by the exact previous RTSS OSD retirement',()=>{
+   assert.equal(opened?.applied,'ymcc');assert.equal(closed?.applied,'off');
+   assert.equal(h.calls.filter(c=>c.cmd==='rtss.hideOnly').length,1);assert.equal(h.osd,true);
+  });
+  flipped=m.monitorOutputCoordinator.apply(rtss);await turn();
+  assert.equal(h.calls.filter(c=>c.cmd==='rtss.layout').length,1,'old retirement must finish before the newer RTSS show');
+ } finally {release();await Promise.all([desktop,off,flipped]);}
+ assert.equal(h.osd,true,'late RTSS hide must not turn off the newer OSD');
+ assert((await m.monitorOutputCoordinator.apply({...rtss,enabled:false})).ok);
+}
 for (const [visibility, applied] of [['shown','ymcc'],['armed','ymcc'],['hidden','off'],['unknown','unknown']]){
- const h=reset();Object.assign(h,{desktop:true,rtssReadFault:true,visibility});
- const state=await m.readMonitorOutputRuntime(prefs);
+ const h=reset();Object.assign(h,{scopeFault:true,rtssReadFault:true,visibility});
+ const state=await m.readMonitorOutputRuntime(desktopPrefs);
  check('desktop runtime reads only the owned HUD with unavailable RTSS: '+visibility,()=>{
   assert.equal(state.applied,applied);assert(state.ymccAvailable);
   assert.deepEqual([state.backend,state.rtssScale,state.rtssTemplate],[null,null,null]);assert.deepEqual(h.calls,[]);
  });
 }
-for (const output of ['rtss','steam','ymcc']){
+{
+ const h=reset();Object.assign(h,{stateFault:true,capFault:true,scopeFault:true,osd:true});
+ const custom=await m.readMonitorOutputRuntime(desktopPrefs);
+ const rtss=await m.readMonitorOutputRuntime({...prefs,output:'rtss'});
+ check('RTSS readback has its own receipt even if custom status and capability both fail',()=>{
+  assert.equal(custom.applied,'unknown');assert(!custom.ymccAvailable);
+  assert.equal(rtss.applied,'rtss');assert.equal(rtss.rtssTemplate,'W');assert.deepEqual(h.calls,[]);
+ });
+}
+for (const output of ['rtss','steam']){
  const h=reset();h.rtssReadFault=true;
  await assert.rejects(m.readMonitorOutputRuntime({...prefs,output}),/RTSS_READ_UNAVAILABLE/);
  check('managed output does not fabricate RTSS readback on failure: '+output,()=>{});
 }
 for(const backend of [true,false]){
- const h=reset();h.backend=backend;const result=await m.monitorOutputCoordinator.apply(prefs);
- check('custom Steam host opens after OSD hide proof without loading a template: '+backend,()=>{
+ const h=reset();Object.assign(h,{backend,rtssReadFault:true,hideFault:true});const result=await m.monitorOutputCoordinator.apply(prefs);
+ check('custom Steam host opens without touching unrelated RTSS settings: '+backend,()=>{
   assert(result.ok);assert.equal(h.layout,'YeManOBS-W-1.ovl');
-  assert.deepEqual(h.calls.filter(c=>c.cmd.startsWith('rtss.')||c.cmd==='ymcc.show').map(c=>[c.cmd,c.args]),[['rtss.hideOnly','off'],['ymcc.show',false],['ymcc.show',true]]);
+  assert.deepEqual(h.calls.filter(c=>c.cmd.startsWith('rtss.')||c.cmd==='ymcc.show').map(c=>[c.cmd,c.args]),[['ymcc.show',false],['ymcc.show',true]]);
  });
 }
-for(const desktop of [false,true]){
- const h=reset();Object.assign(h,{hideFault:true,desktop});const result=await m.monitorOutputCoordinator.apply(prefs);
- check('unconfirmed live RTSS hide defers Steam HUD but not independent desktop: '+desktop,()=>{
-  assert.equal(result.ok,desktop);assert.equal(result.applied,desktop?'ymcc':'unknown');assert.match(result.reason,/RTSS_HIDE_UNCONFIRMED/);
-  assert.deepEqual(h.calls.filter(c=>c.cmd.startsWith('rtss.')||c.cmd==='ymcc.show').map(c=>[c.cmd,c.args]),desktop?[['ymcc.show',false],['ymcc.show',true],['rtss.hideOnly','off']]:[['rtss.hideOnly','off']]);
+{
+ const h=reset();Object.assign(h,{scopeFault:true,rtssReadFault:true,hideFault:true,osd:true});
+ const opened=await m.monitorOutputCoordinator.apply(desktopPrefs);
+ const closed=await m.monitorOutputCoordinator.apply({...desktopPrefs,enabled:false});
+ check('standalone desktop ON/OFF do not read or modify an unowned RTSS OSD',()=>{
+  assert(opened.ok);assert.equal(opened.applied,'ymcc');assert(closed.ok);assert.equal(closed.applied,'off');assert(h.osd);
+  assert.deepEqual(h.calls.map(c=>[c.cmd,c.args]),[['ymcc.show',false],['ymcc.show',true],['ymcc.show',false]]);
  });
 }
 {
@@ -71,10 +103,10 @@ for(const patch of [{pending:true,applicationConfirmed:false},{applicationConfir
  const reject=await m.monitorOutputCoordinator.apply({...prefs,output:'steam'});check('confirmed Steam absence still rejects native Steam output',()=>assert(!reject.ok));
 }
 {
- const h=reset();h.read.pending=true;const state=await m.readMonitorOutputRuntime();
+ const h=reset();h.read.pending=true;const state=await m.readMonitorOutputRuntime({...prefs,output:'steam'});
  check('runtime derives native Steam visibility from actual live position, not pending target',()=>assert.equal(state.applied,'unknown')); // RTSS and Steam are both currently visible.
- h.layout='Empty.ovl';const only=await m.readMonitorOutputRuntime();check('runtime detects one native live output correctly with stale pending',()=>assert.equal(only.applied,'steam'));
- h.read.liveConfirmed=false;const unconfirmed=await m.readMonitorOutputRuntime();check('runtime cannot prove absence from fallback data',()=>assert.equal(unconfirmed.applied,'unknown'));
+ h.layout='Empty.ovl';const only=await m.readMonitorOutputRuntime({...prefs,output:'steam'});check('runtime detects one native live output correctly with stale pending',()=>assert.equal(only.applied,'steam'));
+ h.read.liveConfirmed=false;const unconfirmed=await m.readMonitorOutputRuntime({...prefs,output:'steam'});check('runtime cannot prove absence from fallback data',()=>assert.equal(unconfirmed.applied,'unknown'));
 }
 for(const scenario of ['unknown','offline','file-only','live-on']){
  const h=reset();
@@ -110,12 +142,38 @@ for(const scenario of ['unknown','offline','file-only','live-on']){
    });
  }
 }
+for (const outcome of ['starts','visible','unknown-visibility','foreign-layout']) {
+ const starts=outcome==='starts';
+ const h=reset(),desired={...prefs,output:'rtss'};h.backend=!starts;
+ let changed=false;
+ const foreign=outcome==='foreign-layout';
+ if (starts||foreign) Object.defineProperty(h,'layout',{get(){
+   queueMicrotask(()=>{changed=true;h.backend=starts;});
+   return foreign?'third-party.ovl':'YeManOBS-W-1.ovl';
+ }});
+ else Object.defineProperty(h,'osd',{get(){changed=true;h.backend=false;return outcome==='unknown-visibility'?null:true;}});
+ const state=await m.readMonitorOutputRuntime(desired);
+ check('RTSS process transition during readback invalidates the initial process sample: '+outcome,()=>{
+   assert(changed);assert.equal(state.applied,'unknown');assert.equal(state.backend,null);
+   assert.equal(state.rtssTemplate,foreign?null:'W');assert.deepEqual(h.calls,[]);
+ });
+}
 {
- const h=reset();h.capFault=true;
+ const h=reset(),desired={...prefs,output:'rtss'};
+ // Directory A contains W with OSD off. Independent rediscovery for OSD
+ // reaches directory B, where OSD is on; B cannot confirm A's template.
+ h.paired={visible:false};h.osd=true;
+ const state=await m.readMonitorOutputRuntime(desired);
+ check('RTSS runtime cannot combine a template with visibility from another directory',()=>{
+   assert.equal(state.rtssTemplate,'W');assert.equal(state.applied,'off');assert.deepEqual(h.calls,[]);
+ });
+}
+{
+ const h=reset();Object.assign(h,{capFault:true,scopeFault:true,osd:true});
  const receipt=await m.monitorOutputCoordinator.apply({...prefs,enabled:false});
- check('OFF still closes RTSS through the real adapter when carrier capability read fails',()=>{
-  assert(!receipt.ok);assert.equal(receipt.applied,'unknown');assert.equal(receipt.confirmedOff,'ymcc');assert.equal(h.layout,'YeManOBS-W-1.ovl');assert.equal(h.osd,false);
-  assert.deepEqual(h.calls.filter(c=>['rtss.layout','rtss.hideOnly','ymcc.show','steam.settings.set'].includes(c.cmd)).map(c=>[c.cmd,c.args]),[['ymcc.show',false],['rtss.hideOnly','off']]);
+ check('custom OFF uses the owned window without probing capabilities or touching RTSS',()=>{
+  assert(receipt.ok);assert.equal(receipt.applied,'off');assert.equal(h.layout,'YeManOBS-W-1.ovl');assert.equal(h.osd,true);
+  assert.deepEqual(h.calls.map(c=>[c.cmd,c.args]),[['ymcc.show',false]]);
  });
 }
 unregister();
@@ -125,6 +183,18 @@ unregister();
  check('unregistered desktop reports unknown, not a backend error or a close receipt',()=>{
   assert.equal(state.applied,'unknown');assert(!state.ymccAvailable);assert.equal(state.backend,null);assert.deepEqual(h.calls,[]);
  });
+}
+{
+ const h=reset();Object.assign(h,{rtssReadFault:true,hideFault:true});
+ const remove=m.registerYmccHudOutputAdapter({async globalFor(){throw Error('must not rediscover explicit desktop scope')},async available(){throw Error('desktop unavailable')},async visible(){return false},async setVisible(show){assert(!show);h.calls.push({cmd:'desktop.close'});return {confirmed:true}}});
+ try{
+  const unavailable=await m.monitorOutputCoordinator.apply(desktopPrefs);
+  const off=await m.monitorOutputCoordinator.apply({...desktopPrefs,enabled:false});
+  check('a failed desktop capability never reroutes explicit desktop ON/OFF to Steam or RTSS',()=>{
+    assert(!unavailable.ok);assert.equal(unavailable.phase,'preflight');assert.equal(off.applied,'off');
+    assert.deepEqual(h.calls,[{cmd:'desktop.close'}]);
+  });
+ }finally{remove()}
 }
 console.log('production monitor output adapter: '+passed+' cases passed; all IO mocked');
 }finally{

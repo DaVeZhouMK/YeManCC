@@ -474,7 +474,7 @@ export function prepareSharedPowerProjectionSource({main,template,msiHeader,reco
  }
  if(template.includes('@@POWER_SOURCE_SCOPED_WIRE@@')){
   parts.POWER_SOURCE_SCOPED_WIRE=[line('#define TIMER_ID_ACDC '),line('#define ACDC_DEBOUNCE_MS '),line('#define ACDC_BURST_MS '),line('#define ACDC_BURST_LIMIT '),
-   fn('powerSourceEdgeWire','static bool ipc_emit_power_source_edge('),fn('powerSourceScopedWire','static bool emitScopedPowerSource('),fn('powerSourceAccept','static bool acceptAcDcSource('),
+   fn('powerSourceWire','static bool ipc_emit_power_source_wire('),fn('powerSourceScopedWire','static bool emitScopedPowerSource('),fn('powerSourceAccept','static bool acceptAcDcSource('),
    fn('powerSourceReceipt','static void publishPowerSourceReceipt(HWND h, const char* source) {').replace('static void publishPowerSourceReceipt(', 'static void productionPublishPowerSourceReceipt(')].join('\n');
  }
  if(template.includes('@@POWER_SOURCE_SNAPSHOT@@')){

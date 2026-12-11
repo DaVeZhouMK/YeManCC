@@ -366,11 +366,13 @@ function Copy-InstalledLockedPowerControlAssets([string]$ProjectRoot, [string]$W
     if ((Get-Sha256 $source) -ne [string]$entry.sha256) { throw "Locked PowerControl asset hash mismatch: $source" }
     $destination = Join-Path $DestinationPowerControl ([string]$entry.releasePath).Replace('/', '\')
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
-    # 203 (2026-09-22, W3-17 finding F2): a pre-existing file here was overwritten WITHOUT a backup, so a
-    # rollback could not restore it. Measured case: PowerControl\MG-AUTO\memreduct.ini (user settings for
-    # Memory Reduct) was replaced by the locked asset and the backup held no previous copy.
-    # Route through Copy-WithBackup: it mirrors the destination's path under the backup root and then copies
-    # the verified locked source over the destination.
+    # This locked source is a first-install template, not a managed replacement.
+    if ($entry.releasePath.Replace('\','/') -ieq 'MG-AUTO/memreduct.ini') {
+      if (Test-Path -LiteralPath $destination) { continue }
+      try { [IO.File]::Copy($source,$destination,$false) }
+      catch [IO.IOException] { if (!(Test-Path -LiteralPath $destination)) { throw } }
+      continue
+    }
     Copy-WithBackup $source $destination $BackupRoot
   }
   return $workspaceAssetsComplete

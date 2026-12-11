@@ -255,23 +255,22 @@ function parseTopPayload(raw: string): TopMonData | null {
   }
 }
 
-// Distinguish a deliberately ignored legacy source from a corrupt payload:
+// Distinguish a deliberately ignored producer from a corrupt payload:
 // only corruption should reject the whole unified snapshot.
-const ignoredRtssFps = Object.freeze({ fpsSource: 'rtss' as const });
-type DecodedFpsPayload = MonitorFpsPayload | typeof ignoredRtssFps;
+const ignoredFps = Symbol('unsupported-monitor-fps-source');
+type DecodedFpsPayload = MonitorFpsPayload | typeof ignoredFps;
 function parseFpsPayload(raw: string): DecodedFpsPayload | null {
   try {
-    const r = JSON.parse(raw) as Partial<Omit<MonitorFpsPayload, 'fpsSource'> & { fpsSource: DecodedFpsPayload['fpsSource'] }>;
+    const r = JSON.parse(raw) as Partial<Omit<MonitorFpsPayload, 'fpsSource'> & { fpsSource: unknown }>;
     if (!r || typeof r !== 'object' || Array.isArray(r)) return null;
-    // Ignore the entire obsolete RTSS family, even if its measurements are
-    // malformed. It must not veto fresh top (temperature/power) data.
-    if (r.fpsSource === 'rtss') return ignoredRtssFps;
+    // A named, unsupported producer is not a legacy untagged packet. Drop
+    // the entire FPS family without vetoing valid top telemetry in this packet.
+    const fpsSource = isHwinfoFpsSource(r.fpsSource) ? r.fpsSource : undefined;
+    if (r.fpsSource !== undefined && fpsSource === undefined)
+      return typeof r.fpsSource === 'string' && r.fpsSource.length ? ignoredFps : null;
     // An absent/invalid main reading is not a measured zero. Do not admit it
     // to either display or control consumers as a fabricated active packet.
     if (typeof r.fps !== 'number' || !Number.isFinite(r.fps) || r.fps<0 || r.fps>1000000) return null;
-    // Old native caches may still contain RTSS FPS. Do not downgrade an
-    // explicitly non-HWiNFO source to the untagged legacy HWiNFO format.
-    if (r.fpsSource !== undefined && !isHwinfoFpsSource(r.fpsSource)) return null;
     // Modern observations bind to one real Windows process lifetime. Do not
     // silently drop a malformed birth token or coerce a string PID and then
     // present the reading under a weaker identity. Legacy packets without
@@ -283,7 +282,7 @@ function parseFpsPayload(raw: string): DecodedFpsPayload | null {
     return {
       ...(presentedFrameTime(r, true) ?? {}),
       ...(r.fpsSource === undefined && r.fpsObservedAt === undefined ? {} : {
-        fpsSource: r.fpsSource,
+        fpsSource,
         fpsObservedAt: typeof r.fpsObservedAt === 'number' && Number.isSafeInteger(r.fpsObservedAt) ? r.fpsObservedAt : 0,
       }),
       ...(r.fpsValidUntil === undefined && r.fpsPollPeriodMs === undefined ? {} : {fpsValidUntil:r.fpsValidUntil, fpsPollPeriodMs:r.fpsPollPeriodMs}),
@@ -386,11 +385,11 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
   const nestedLegacyFps = new WeakMap<object, string>();
   const decodeFps = createMonitorPayloadDecoder<DecodedFpsPayload>({parse: raw => {
     const value = parseFpsPayload(raw);
-    if (value && value.fpsSource !== 'rtss' && looseFpsMetadata.some(key => value[key] !== null && typeof value[key] === 'object')) nestedLegacyFps.set(value, raw);
+    if (value && value !== ignoredFps && looseFpsMetadata.some(key => value[key] !== null && typeof value[key] === 'object')) nestedLegacyFps.set(value, raw);
     return value;
   }, cacheInvalid: true,
-    copy: value => value.fpsSource === 'rtss' ? ignoredRtssFps : ({ ...value, ...(value.frameTimes === undefined ? {} : {frameTimes: readonlyArray(value.frameTimes)}) }),
-    cacheable: value => !nestedLegacyFps.has(value) });
+    copy: value => value === ignoredFps ? value : ({ ...value, ...(value.frameTimes === undefined ? {} : {frameTimes: readonlyArray(value.frameTimes)}) }),
+    cacheable: value => value === ignoredFps || !nestedLegacyFps.has(value) });
 
   // 需求登记：同 owner 每次登记独立 token（旧 disposer 只释放自己的登记）。
   const demands = new Map<string, { token: number; top: boolean; fps: boolean; fileSystem: boolean }>();
@@ -811,7 +810,7 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
     const top = typeof r.top === 'string' ? decodeTop(r.top) : null;
     const decodedFps = typeof r.fps === 'string' ? decodeFps(r.fps) : null;
     if ((r.top != null && !top) || (r.fps != null && !decodedFps)) return null;
-    const fps = decodedFps?.fpsSource === 'rtss' ? null : decodedFps;
+    const fps = decodedFps === ignoredFps ? null : decodedFps;
     const lifecycle = acceptLifecycle(r);
     if (lifecycle === 'stale') return null; // Reject before updating data, after validating envelope.
     const heartbeat = monitorProofTimestamp(r.heartbeatAt, observedAt);
@@ -927,7 +926,7 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
     if (!current()) return null;
     const top = topRaw ? decodeTop(topRaw) : null;
     const decodedFps = fpsRaw ? decodeFps(fpsRaw) : null;
-    const fps = decodedFps?.fpsSource === 'rtss' ? null : decodedFps;
+    const fps = decodedFps === ignoredFps ? null : decodedFps;
     const proofNow = deps.now();
     let heartbeatAt: number | null = null;
     if (hbRaw) {

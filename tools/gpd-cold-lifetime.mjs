@@ -2,15 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
 // Explicit leaf of the existing NativeGameHidCaps original consumer.
 // Actual Run15 executes with its existing inert OS/device ends, never an SDK.
-export function runGpdColdLifetime({repo,values,runnerPath}){
- assert(values.has('--output'),'Explicit fresh output required');
- const out=path.resolve(values.get('--output'));assert(!fs.existsSync(out),'Fresh output required');
- const dotnet=process.env.YMCC_COLD_DOTNET;assert(dotnet&&path.isAbsolute(dotnet)&&fs.existsSync(dotnet),'Explicit absolute dotnet required');
+export function runGpdColdLifetime({repo,values,out,dotnet,invoke,prepareSource,renderFixture,runnerPath}){
  const deadline=Date.now()+180000;
  const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
  const pin=file=>{const b=fs.readFileSync(file);return {file,bytes:b.length,sha256:sha(b)};};
@@ -20,25 +16,21 @@ export function runGpdColdLifetime({repo,values,runnerPath}){
  const paths={candidate:source,...(values.has('--baseline')?{baseline:path.resolve(values.get('--baseline'))}:{})};
  const snapshots=new Map([fixtures,runnerPath,fileURLToPath(import.meta.url),dotnet,...Object.values(paths)].map(p=>[p,fs.readFileSync(p)]));
  const inputs=[...snapshots].map(([file,b])=>({file,bytes:b.length,sha256:sha(b)}));
- fs.mkdirSync(out,{recursive:true});
  const save=(file,obj)=>fs.writeFileSync(file,typeof obj==='string'?obj:JSON.stringify(obj,null,2)+'\n',{flag:'wx'});
  const report={status:'PREPARING',selection:'gpd-cold-lifetime',inputs,variants:[],realHardwareAccess:false,realSdkLoaded:false,actualRun15:true};
  save(path.join(out,'INPUT.json'),report);
  const run=(exe,args,cwd,name)=>{
   const timeout=Math.min(90000,deadline-Date.now());assert(timeout>0);
-  const began=Date.now(),r=spawnSync(exe,args,{cwd,encoding:'utf8',windowsHide:true,timeout,maxBuffer:16*1024*1024,env:{...process.env,YMCC_COLD_FIXTURE_PARENT_PID:String(process.pid)}});
+  const began=Date.now(),r=invoke(args,{cwd,encoding:'utf8',timeout,maxBuffer:16*1024*1024});
   save(path.join(cwd,name+'.stdout.log'),r.stdout||'');save(path.join(cwd,name+'.stderr.log'),r.stderr||'');
-  const receipt={exe,args,exitCode:r.status,signal:r.signal,error:r.error?String(r.error):null,elapsedMs:Date.now()-began};save(path.join(cwd,name+'.PROCESS.json'),receipt);return receipt;
+  const receipt={exe,args:r.fixtureArguments,exitCode:r.status,signal:r.signal,error:r.error?String(r.error):null,elapsedMs:Date.now()-began};save(path.join(cwd,name+'.PROCESS.json'),receipt);return receipt;
  };
  try{
   for(const name of names){
    const dir=path.join(out,name);fs.mkdirSync(dir);
    const raw=snapshots.get(paths[name]).toString('utf8');
-   let actual=raw.replace('internal static class MsiNativePortCycle','internal static partial class MsiNativePortCycle').replace('using Microsoft.Win32;','using Registry = InertRegistry.Registry;');
-   const imports=[...actual.matchAll(/^    \[DllImport[^\r\n]+$/gm)].map(r=>r[0]);assert.equal(imports.length,16);
-   for(const declaration of imports){assert.equal(actual.split(declaration).length,2);actual=actual.replace(declaration,'');}
-   assert(!actual.includes('DllImport'));
-   save(path.join(dir,'Actual.cs'),actual);save(path.join(dir,'Fixture.cs'),snapshots.get(fixtures).toString('utf8'));
+   const prepared=prepareSource(raw);assert(prepared.cancellation,'Lifetime fixture requires cancellation adapter');
+   save(path.join(dir,'Actual.cs'),prepared.source);save(path.join(dir,'Fixture.cs'),renderFixture(fixtures,prepared.direct));
    save(path.join(dir,'Fixture.csproj'),'<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><TreatWarningsAsErrors>true</TreatWarningsAsErrors><NuGetAudit>false</NuGetAudit><UseSharedCompilation>false</UseSharedCompilation></PropertyGroup></Project>');
    const build=run(dotnet,['build',path.join(dir,'Fixture.csproj'),'--configuration','Release','--nologo','--verbosity','diagnostic','-bl:'+path.join(dir,'build.binlog')],dir,'build');assert.equal(build.exitCode,0,'Managed compile failure');
    const dll=path.join(dir,'bin/Release/net10.0/Fixture.dll');const terminal=path.join(dir,'RESULT.json');

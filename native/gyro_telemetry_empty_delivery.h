@@ -41,7 +41,7 @@ class EmptyDelivery {
         return a==b;
     }
     static bool sameValues(const Record& a,const Record& b) {
-        if(std::tie(a.sensorPresent,a.targetStick,a.motionAdmission,a.motionTriggerResolved,a.aimingSightsTriggerResolved)!=
+        if(a.wirePowerScope()!=b.wirePowerScope()||std::tie(a.sensorPresent,a.targetStick,a.motionAdmission,a.motionTriggerResolved,a.aimingSightsTriggerResolved)!=
            std::tie(b.sensorPresent,b.targetStick,b.motionAdmission,b.motionTriggerResolved,b.aimingSightsTriggerResolved)||
            !sameAxes(a.gyro,b.gyro)||!sameAxes(a.accel,b.accel)||!sameAxes(a.rawAccel,b.rawAccel)||
            !sameAxes(a.gravity,b.gravity)||!sameAxes(a.processedAcceleration,b.processedAcceleration)||

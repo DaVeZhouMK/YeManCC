@@ -158,6 +158,9 @@ struct Options {
     std::function<void(const Sample&)> sample;
     std::function<void(const std::vector<Descriptor>&,int,int)> inventory;
     std::function<void(const char*,HRESULT)> diagnostic;
+    // Original owner admission is rechecked before COM discovery and between
+    // provider calls. Revocation cancels work without transferring it to a new owner.
+    std::function<bool()> admitted;
 #ifdef YMCC_FAULT_INJECT
     // SDK-interface test transport only; absent from production builds.
     std::function<HRESULT(ISensorManager**)> managerFactory;
@@ -169,7 +172,10 @@ class Provider {
         HANDLE stop=CreateEventW(nullptr,TRUE,FALSE,nullptr);
         std::atomic<bool> cancelled{false};
         ~State() { if(stop) CloseHandle(stop); }
-        bool stopping() const { return cancelled.load(std::memory_order_acquire); }
+        bool stopping() const {
+            if(cancelled.load(std::memory_order_acquire))return true;
+            try{return options.admitted&&!options.admitted();}catch(...){return true;}
+        }
         void diag(const char* event,HRESULT hr) const {
             if (!stopping() && options.diagnostic) options.diagnostic(event,hr);
         }
@@ -192,6 +198,10 @@ class Provider {
         return found[0]&&found[1]&&found[2];
     }
     static void poll(const std::shared_ptr<State>& state) {
+        // The owner can be revoked after start() accepts the thread but before
+        // it reaches COM. Never enter discovery unless the original admission
+        // snapshot is still current.
+        if (state->stopping()) return;
         ComPtr<ISensorManager> manager;
         HRESULT hr=E_FAIL;
 #ifdef YMCC_FAULT_INJECT
@@ -200,6 +210,7 @@ class Provider {
 #endif
         hr=CoCreateInstance(__uuidof(SensorManager),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&manager));
         if (FAILED(hr)||!manager) { state->diag("manager-unavailable",FAILED(hr)?hr:E_POINTER); return; }
+        if (state->stopping()) return; // Manager creation may have outlived its admission.
         ComPtr<ISensorCollection> collection;
         hr=manager->GetSensorsByCategory(kAllSensors,&collection);
         if (state->stopping()) return;

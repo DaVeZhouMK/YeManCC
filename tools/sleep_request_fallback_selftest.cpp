@@ -29,7 +29,11 @@ static Snapshot snapshot(){return {};}
 }
 enum class SgSleepMode { Unknown, S3, S4 };
 static SgSleepMode fixtureButtonMode=SgSleepMode::S3,fixtureButtonModeAfterModern=SgSleepMode::S3;
-static SgSleepMode sgPowerButtonSleepMode(){return fixtureButtonMode;}
+static SgSleepMode fixtureButtonModeDuringFinalCaps=SgSleepMode::S3;
+static unsigned capabilityReads=0,buttonReads=0;
+static bool withdrawS0DuringFinalCaps=false;
+static unsigned withdrawClassicAt=0, failCapabilitiesAt=0;
+static SgSleepMode sgPowerButtonSleepMode();
 struct {SgRetryKind retryKind=SgRetryKind::EntryFailure;unsigned retryAttempt=0;ULONGLONG retryEntryFileTime=0;} g_sgTask;
 enum class SgSuspendAdmissionKind { Retry };
 struct SgInternalSleepRequestState {SgRetryKind kind=SgRetryKind::None;ULONGLONG dispatchTick=0,dispatchFileTime=0;};
@@ -93,13 +97,19 @@ static void revokeSharedPowerMirrors(){}
 static ULONGLONG testClock=1000000;
 static ULONGLONG sgNowFileTime(){return testClock;}
 static std::vector<std::pair<std::string,json>> facts;
-static std::string injectWakeAt;
+static std::string injectWakeAt, closeIntentAt;
 static bool exitDuringFinalDispatch=false;
 static ULONGLONG injectedWakeTime=0,stagedOrigin=0;
 static Mode dispatchMode=Mode::None;
 static void injectConfirmedWake(const char* point){if(injectWakeAt==point)g_sgLastPowerButtonWakeEventFileTime=injectedWakeTime;}
+static SgSleepMode sgPowerButtonSleepMode(){
+    ++buttonReads;
+    if(capabilityReads==2)injectConfirmedWake("final-button-read");
+    return fixtureButtonMode;
+}
 static void sgRecordFact(const char* key,const json& value){
     facts.emplace_back(key,value);injectConfirmedWake(key);
+    if(closeIntentAt==key)g_sgClosedSleepIntentFileTime=timeoutOriginalIntent;
     if(std::string(key)=="sleep-request-dispatch"){
         if(exitDuringFinalDispatch)g_exitRequested.store(true,std::memory_order_release);
         const auto target=value.at("target").get<std::string>();
@@ -123,7 +133,22 @@ static std::vector<Mode> calls;
 static json suspendArguments=json::array();
 static DWORD fakeGetLastError(){return lastError;}
 static void fakeSetLastError(DWORD error){lastError=error;}
-static BOOL fakeGetPwrCapabilities(PSYSTEM_POWER_CAPABILITIES out){injectConfirmedWake("capabilities");if(wakeDuringCapabilities)g_sgLastPowerButtonWakeEventFileTime=sgNowFileTime()+1;*out=capability;if(!testCapsKnown)lastError=ERROR_ACCESS_DENIED;return testCapsKnown;}
+static BOOL fakeGetPwrCapabilities(PSYSTEM_POWER_CAPABILITIES out){
+    ++capabilityReads;
+    injectConfirmedWake("capabilities");
+    if(wakeDuringCapabilities)g_sgLastPowerButtonWakeEventFileTime=sgNowFileTime()+1;
+    if(capabilityReads==2 && fixtureButtonModeDuringFinalCaps!=SgSleepMode::S3)
+        fixtureButtonMode=fixtureButtonModeDuringFinalCaps;
+    *out=capability;
+    if(capabilityReads==2 && withdrawS0DuringFinalCaps)out->AoAc=FALSE;
+    if(capabilityReads==withdrawClassicAt) {
+        out->SystemS1=out->SystemS2=out->SystemS3=FALSE;
+        out->AoAc=TRUE; // A newly visible S0 capability cannot authorize a different route.
+    }
+    const bool known=testCapsKnown && capabilityReads!=failCapabilitiesAt;
+    if(!known)lastError=ERROR_ACCESS_DENIED;
+    return known;
+}
 static HANDLE fakeGetCurrentProcess(){return reinterpret_cast<HANDLE>(2);}
 static BOOL fakeOpenProcessToken(HANDLE,DWORD access,PHANDLE token){
     ++tokenOpenCalls;check(access==(TOKEN_QUERY|TOKEN_ADJUST_PRIVILEGES),"shutdown privilege requests token query and adjustment");
@@ -198,9 +223,11 @@ static void reset(bool ms=true,bool ordinary=true,bool hibernate=true){
     g_sgLastPowerButtonSleepIntentFileTime=1000000-20000;g_sgTask.retryKind=SgRetryKind::EntryFailure;
     g_sgLastPowerButtonWakeEventFileTime=0;g_sgAutomaticSleepTarget=Mode::None;testGeneration=7;
     g_sgLatestUserSleepEntryFileTime=0;g_sgClosedSleepIntentFileTime=0;g_sgOriginalPowerButtonWakeFileTime=0;
-    modern=sleepReply={};calls.clear();suspendArguments=json::array();facts.clear();injectWakeAt.clear();injectedWakeTime=stagedOrigin=0;testClock=1000000;dispatchMode=Mode::None;
+    modern=sleepReply={};calls.clear();suspendArguments=json::array();facts.clear();injectWakeAt.clear();closeIntentAt.clear();injectedWakeTime=stagedOrigin=0;testClock=1000000;dispatchMode=Mode::None;
     g_sgTask.retryEntryFileTime=testClock;
-    fixtureButtonMode=fixtureButtonModeAfterModern=SgSleepMode::S3;
+    fixtureButtonMode=fixtureButtonModeAfterModern=fixtureButtonModeDuringFinalCaps=SgSleepMode::S3;
+    capabilityReads=buttonReads=0;withdrawS0DuringFinalCaps=false;
+    withdrawClassicAt=failCapabilitiesAt=0;
 }
 static void selectRetryKind(SgRetryKind kind){g_sgTask.retryKind=kind;g_sgRetrySleepTimeout=kind==SgRetryKind::SleepTimeout;}
 static void setRetryIntent(ULONGLONG intent){g_sgLastPowerButtonSleepIntentFileTime=intent;timeoutOriginalIntent=intent;}
@@ -514,6 +541,18 @@ int main(int argc,char**argv){try{
         run("newer original entry proves fresh user sleep after prior wake"+suffix,{mode},true,mode,0,mode,mode);
       }
     }
+    for(const auto kind:{SgRetryKind::EntryFailure,SgRetryKind::UnexpectedWake,SgRetryKind::SleepTimeout}){
+        const auto suffix=" / "+std::to_string(static_cast<unsigned>(kind));
+        reset();selectRetryKind(kind);setRetryIntent(testClock-10000);
+        g_sgClosedSleepIntentFileTime=timeoutOriginalIntent;
+        run("closed original blocks retry even with unchanged shared scope"+suffix,{},false,Mode::ModernStandby,ERROR_CANCELLED,Mode::ModernStandby,Mode::ModernStandby);
+        reset();selectRetryKind(kind);setRetryIntent(testClock-10000);closeIntentAt="sleep-request-dispatch";
+        run("late closure blocks retry at final dispatch"+suffix,{},false,Mode::ModernStandby,ERROR_CANCELLED,Mode::ModernStandby,Mode::ModernStandby);
+        check(g_sgClosedSleepIntentFileTime==timeoutOriginalIntent && closeIntentAt=="sleep-request-dispatch","final dispatch hook closed the same original");
+        reset();selectRetryKind(kind);setRetryIntent(testClock-10000);
+        g_sgClosedSleepIntentFileTime=timeoutOriginalIntent-1;
+        run("closure of older original permits fresh human intent"+suffix,{Mode::ModernStandby},true,Mode::ModernStandby,0,Mode::ModernStandby,Mode::ModernStandby);
+    }
     for(const auto mode:{Mode::ModernStandby,Mode::Sleep}){
         reset(mode==Mode::ModernStandby);stagedOrigin=sgNowFileTime()-20000;finalSourceFailAt=1;
         run("lost source at final boundary vetoes staged / "+std::string(ymcc::sleeprequest::name(mode)),{},false,mode,ERROR_CANCELLED,mode,mode,true);
@@ -521,6 +560,60 @@ int main(int argc,char**argv){try{
     reset();modern={false,ERROR_NOT_SUPPORTED};finalSourceFailAt=2;stagedOrigin=sgNowFileTime()-20000;
     run("final source is rechecked before every staged fallback",{Mode::ModernStandby},false,Mode::Sleep,ERROR_CANCELLED,Mode::ModernStandby,Mode::Sleep,true);
     reset();finalSourceFailAt=1;run("independent primary request does not query abnormal observation source",{Mode::ModernStandby},true,Mode::ModernStandby);check(finalSourceQueries==0,"non-staged request never queries abnormal source");
+    for(const auto kind:{SgRetryKind::EntryFailure,SgRetryKind::UnexpectedWake,SgRetryKind::SleepTimeout}){
+        const auto suffix=" / "+std::to_string(static_cast<unsigned>(kind));
+        reset();selectRetryKind(kind);
+        run("unchanged button after final S0 capability read sends once"+suffix,{Mode::ModernStandby},true,Mode::ModernStandby,0,Mode::ModernStandby,Mode::ModernStandby);
+        const auto stableButtonReads=buttonReads;
+        check(capabilityReads==2,"unchanged path uses only the initial and final capability reads");
+        for(const auto action:{SgSleepMode::S4,SgSleepMode::Unknown}){
+            reset();selectRetryKind(kind);fixtureButtonModeDuringFinalCaps=action;
+            run("button changes during final S0 capability read"+suffix+(action==SgSleepMode::S4?" / S4":" / unconfirmed"),
+                {},false,Mode::ModernStandby,ERROR_CANCELLED,Mode::ModernStandby,Mode::ModernStandby);
+            check(capabilityReads==2 && buttonReads==stableButtonReads,"no new capability or button probes on late action veto");
+            const auto finalVeto=std::count_if(facts.begin(),facts.end(),[&](const auto& fact){
+                return fact.first=="sleep-request-button-action-veto" &&
+                    fact.second.value("stage",std::string{})=="final-before-system-sleep" &&
+                    fact.second.at("buttonAction")==json(action==SgSleepMode::S4?"hibernate":"non-sleep-or-unknown");
+            });
+            check(finalVeto==1,"one truthful final button veto fact");
+        }
+        reset();selectRetryKind(kind);injectWakeAt="final-button-read";injectedWakeTime=testClock-1000;
+        run("manual wake during last button read still vetoes"+suffix,{},false,Mode::ModernStandby,ERROR_CANCELLED,Mode::ModernStandby,Mode::ModernStandby);
+        check(g_sgLastPowerButtonWakeEventFileTime==injectedWakeTime && capabilityReads==2 && buttonReads==stableButtonReads,
+            "human wake was injected during the final probe without another read");
+        reset();selectRetryKind(kind);withdrawS0DuringFinalCaps=true;
+        run("S0 withdrawn in final capability read still vetoes"+suffix,{},false,Mode::ModernStandby,ERROR_CANCELLED,Mode::ModernStandby,Mode::ModernStandby);
+        check(capabilityReads==2,"S0 withdrawal uses the existing final read");
+    }
+    for(const auto kind:{SgRetryKind::EntryFailure,SgRetryKind::UnexpectedWake,SgRetryKind::SleepTimeout}){
+        const auto suffix=" / "+std::to_string(static_cast<unsigned>(kind));
+        reset(false);selectRetryKind(kind);withdrawClassicAt=2;
+        run("classic route revoked before Windows call"+suffix,{},false,Mode::Sleep,ERROR_CANCELLED);
+        check(capabilityReads==2,"classic revocation consumes only one final capability read");
+        const auto classicVeto=[](bool known){
+            return std::count_if(facts.begin(),facts.end(),[&](const auto& fact){
+                return fact.first=="sleep-request-classic-capability-veto" &&
+                    fact.second.at("capabilitiesKnown")==json(known) && fact.second.at("apiCalled")==false &&
+                    fact.second.at("traditionalSleepAvailable")== (known?json(false):json(nullptr));
+            });
+        };
+        check(classicVeto(true)==1,"classic capability withdrawal recorded without a call receipt");
+        reset(false);selectRetryKind(kind);failCapabilitiesAt=2;
+        run("classic capability unreadable before Windows call"+suffix,{},false,Mode::Sleep,ERROR_CANCELLED);
+        check(classicVeto(false)==1,"unknown classic capability is not reported as unsupported");
+        reset(false);selectRetryKind(kind);fixtureButtonModeDuringFinalCaps=SgSleepMode::S4;
+        run("hibernate button action during final classic capability read"+suffix,{},false,Mode::Sleep,ERROR_CANCELLED);
+        reset(false);selectRetryKind(kind);injectWakeAt="final-button-read";injectedWakeTime=testClock-1000;
+        run("manual wake during classic final button read"+suffix,{},false,Mode::Sleep,ERROR_CANCELLED);
+        check(g_sgLastPowerButtonWakeEventFileTime==injectedWakeTime,"classic path honors wake published during last button read");
+        reset(false);selectRetryKind(kind);
+        run("classic capability current at actual send"+suffix,{Mode::Sleep},true,Mode::Sleep);
+        check(capabilityReads==2,"classic route reads initial and final capability exactly once each");
+    }
+    reset();modern={false,ERROR_NOT_SUPPORTED};withdrawClassicAt=3;
+    run("classic capability revoked after unsupported S0 call",{Mode::ModernStandby},false,Mode::Sleep,ERROR_CANCELLED);
+    check(capabilityReads==3,"unsupported S0 followed by a fresh classic check but no second API call");
     writeSuccess(argv[1]);return 0;
 }catch(const std::exception&e){
     const json failed={{"status","failed"},{"scenarios",scenarios},{"checks",checks},{"selectedCases",selectedCases},{"failure",e.what()},

@@ -232,7 +232,7 @@ static Result submit(const InputCaptureGamepadSnapshot* original,bool physicalSo
 @@SUBMISSION_RESULT@@
  r.hostSubmission=result.value("hostSubmission","");return r;
 }
-static InputCaptureGamepadSnapshot makeSample(const std::string& source="xinput",DWORD mask=1){InputCaptureGamepadSnapshot s;s.live=true;s.inputSource=source;s.connectedMask=mask;s.readAttemptSequence=9;s.readStartedTick=tick-2;s.readCompletedTick=tick-1;s.readPowerGeneration=power;s.readTopologyGeneration=g_xinputTopologyEpoch;s.readIdentityGeneration=static_cast<unsigned>(g_xinputSlotIdentityEpoch.load());s.readContextStable=true;readSharedSystemPower(&s.sharedPower,sizeof(s.sharedPower));s.readMsiSourceRevision=g_msiMainSourceRevision;s.readMsiModeGeneration=g_msiFeedbackModeGeneration;return s;}
+static InputCaptureGamepadSnapshot makeSample(const std::string& source="xinput",DWORD mask=1){InputCaptureGamepadSnapshot s;s.live=true;s.inputSource=source;s.connectedMask=mask;s.readAttemptSequence=9;s.readStartedTick=tick-2;s.readCompletedTick=tick-1;s.readPowerGeneration=power;s.readTopologyGeneration=g_xinputTopologyEpoch;s.readIdentityGeneration=static_cast<unsigned>(g_xinputSlotIdentityEpoch.load());s.readContextStable=true;readSharedSystemPower(&s.sharedPower,sizeof(s.sharedPower));s.readMsiSourceRevision=g_msiMainSourceRevision;s.readMsiModeGeneration=g_msiFeedbackModeGeneration;@@STAMP_SAMPLE_BINDING@@return s;}
 static void reset(){
  preWireRecoveryOffers=0;preWireRecoveryIdentity=false;
  fixtureOffer=FixtureOffer::Available;fixtureOfferCalls=fixtureForgottenTargets=0;

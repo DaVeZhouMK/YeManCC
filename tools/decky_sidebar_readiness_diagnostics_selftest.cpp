@@ -247,14 +247,47 @@ static void clientStateDiagnosticCases(){
  check(!deckydiag::record("runtime",{{"deckyClientState","socket-closed"}}).contains("deckyClientState"),"Client state stays within original mode event");
  for(const auto* label:{"unobserved","committed","native-ready-commit"}){
   auto value=mode(who,"bigpicture");value["deckyQamPanelState"]=label;
-  const auto record=deckydiag::record("steam-mode-read",deckysession::diagnostic(who,value));
+  auto detail=deckysession::diagnostic(who,value);detail["launchMode"]="bigpicture";detail["modeReadPath"]="live-path";
+  const auto record=deckydiag::record("steam-mode-read",detail);
   check(record.value("deckyQamPanelState",std::string{})==label&&deckysession::bigPicture(who,value),"Panel commit evidence is carried without changing admission");
   value["birth"]="987";
   check(!deckysession::diagnostic(who,value).contains("deckyQamPanelState"),"A different process birth cannot claim the observed panel");
  }
+ auto panel=mode(who,"bigpicture");panel["deckyQamPanelState"]="native-ready-commit";
+ for(const auto* key:{"known","running"}){
+  auto value=panel;value.erase(key);
+  check(!deckysession::diagnostic(who,value).contains("deckyQamPanelState"),"A missing mode flag cannot claim a current panel commit");
+  for(const auto& bad:std::vector<deckydiag::Json>{false,nullptr,1,"true"}){
+   value[key]=bad;
+   check(!deckysession::diagnostic(who,value).contains("deckyQamPanelState")&&!deckysession::bigPicture(who,value),"A false or malformed mode flag cannot claim a panel commit or change admission");
+  }
+ }
+ auto panelDetail=deckysession::diagnostic(who,panel);panelDetail["launchMode"]="bigpicture";panelDetail["modeReadPath"]="live-path";
+ for(const auto* path:{"budget-cache","budget-paused","pre-live"}){
+  auto detail=panelDetail;detail["modeReadPath"]=path;
+  const auto record=deckydiag::record("steam-mode-read",detail);
+  check(!record.contains("deckyQamPanelState")&&record.value("modeReadPath",std::string{})==path,"A non-live mode read cannot report a new panel observation");
+ }
+ for(const auto& bad:std::vector<deckydiag::Json>{nullptr,1,true,"private"}){
+  auto detail=panelDetail;detail["modeReadPath"]=bad;
+  const auto record=deckydiag::record("steam-mode-read",detail);
+  check(!record.contains("deckyQamPanelState")&&!record.contains("modeReadPath"),"Unrecognized read provenance cannot prove an observed panel");
+ }
+ auto missingPath=panelDetail;missingPath.erase("modeReadPath");
+ check(!deckydiag::record("steam-mode-read",missingPath).contains("deckyQamPanelState"),"Missing read provenance cannot prove an observed panel");
+ for(const auto* key:{"modeKnown","modeRunning","modeIdentityConfirmed","launchMode"}){
+  auto detail=panelDetail;detail.erase(key);
+  check(!deckydiag::record("steam-mode-read",detail).contains("deckyQamPanelState"),"Log boundary rejects a panel claim without mode context");
+  for(const auto& bad:std::vector<deckydiag::Json>{false,nullptr,1,"true","desktop"}){
+   detail[key]=bad;
+   check(!deckydiag::record("steam-mode-read",detail).contains("deckyQamPanelState"),"Log boundary independently rejects invalid panel mode context");
+  }
+ }
+ check(!deckydiag::record("runtime",panelDetail).contains("deckyQamPanelState"),"Valid panel proof is still scoped to the Steam mode read event");
  for(const auto& bad:std::vector<deckydiag::Json>{nullptr,true,23,"private-token"}){
   auto value=mode(who,"bigpicture");value["deckyQamPanelState"]=bad;
-  check(!deckysession::diagnostic(who,value).contains("deckyQamPanelState")&&!deckydiag::record("steam-mode-read",{{"deckyQamPanelState",bad}}).contains("deckyQamPanelState"),"Only the fixed panel labels are logged");
+  auto detail=panelDetail;detail["deckyQamPanelState"]=bad;
+  check(!deckysession::diagnostic(who,value).contains("deckyQamPanelState")&&!deckydiag::record("steam-mode-read",detail).contains("deckyQamPanelState"),"Only the fixed panel labels are logged");
  }
  auto desktop=mode(who,"desktop");desktop["deckyQamPanelState"]="committed";
  check(!deckysession::diagnostic(who,desktop).contains("deckyQamPanelState")&&!deckydiag::record("runtime",desktop).contains("deckyQamPanelState"),"Panel diagnostic stays within matching Big Picture mode read");

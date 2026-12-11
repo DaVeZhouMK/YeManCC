@@ -1,5 +1,4 @@
 static const json& promotionPart(const json& view,unsigned attempt){return view.at("attempts").at(attempt).at("promotionEvidence");}
-static void cleanupPromotionOwned(const fspath::path& stage,const fspath::path& root,const wchar_t* prefix){if(stage.empty()||!fspath::equivalent(stage.parent_path(),root)||stage.filename().wstring().find(prefix)!=0)throw std::runtime_error("fixture cleanup outside exact owner");std::error_code ec;fspath::remove_all(stage,ec);if(ec)throw std::runtime_error("fixture cleanup failed");}
 int wmain(int argc,wchar_t** argv){try{
  if(argc!=2)return 3;const fspath::path root(argv[1]);if(fspath::exists(root))return 3;fspath::create_directories(root);const auto input=root/L"native-lifecycle.log";put(input,"{\"event\":\"owned-promotion-observation\"}\n");
  const auto h1=sha256File(input.wstring()),h2=sha256File(input.wstring());const auto c1=productionRunCapture(L"\"C:\\Windows\\System32\\tar.exe\" --version",10000),c2=productionRunCapture(L"\"C:\\Windows\\System32\\tar.exe\" --version",10000);if(h1.size()!=64||h1!=h2||!c1.ran||c1.exitCode||!c2.ran||c2.exitCode)throw std::runtime_error("owned initialization failed");DWORD before=0,after=0;GetProcessHandleCount(GetCurrentProcess(),&before);
@@ -10,6 +9,92 @@ int wmain(int argc,wchar_t** argv){try{
 #ifdef YMCC_ARCHIVE_PROMOTION_OLD_ONLY
  snapshotAttemptObserver={};GetProcessHandleCount(GetCurrentProcess(),&after);check("owned-handles-return",before==after);unsigned failed=0;for(const auto& row:checks)failed+=!row["pass"].get<bool>();std::cout<<json{{"checks",checks},{"failures",failed},{"handlesBefore",before},{"handlesAfter",after}}.dump(2)<<std::endl;return failed?2:0;
 #else
+ const auto zeroPath=root/L"zero-filled.zip";
+ put(zeroPath,std::string(389120,'\0'));
+ TarArchiveRetryResult::AttemptTiming::OutputCheck zeroCheck;
+ check("nonempty-all-zero-output-is-not-a-zip",!archiveOutputReadableAndNonEmpty(zeroPath.wstring(),&zeroCheck)&&zeroCheck.sizeObserved&&zeroCheck.bytes==389120&&std::string_view(zeroCheck.state)=="zip-header-mismatch"&&zeroCheck.openError==ERROR_SUCCESS);
+ const auto truncatedPath=root/L"truncated-tail.zip";
+ std::ifstream normalZip(root/L"normal.zip",std::ios::binary);
+ const std::string normalBytes((std::istreambuf_iterator<char>(normalZip)),{});
+ normalZip.close();
+ const auto grownPath=root/L"grown-before-validation.zip";
+ put(grownPath,normalBytes);
+ bool appended=false;
+ promotionAfterOriginalOpen=[&](const wchar_t* path,DWORD error){
+     if(error!=ERROR_SUCCESS||fspath::path(path)!=grownPath)return;
+     std::ofstream writer(grownPath,std::ios::binary|std::ios::app);
+     writer.put('x');writer.close();appended=bool(writer);
+ };
+ TarArchiveRetryResult::AttemptTiming::OutputCheck grownCheck;
+ const bool grownAccepted=archiveOutputReadableAndNonEmpty(grownPath.wstring(),&grownCheck);
+ promotionAfterOriginalOpen={};
+ check("archive-tail-check-uses-size-of-opened-file",appended&&!grownAccepted&&grownCheck.bytes==normalBytes.size()+1);
+ const auto endRecord=normalBytes.rfind("PK\x05\x06");
+ if(endRecord==std::string::npos||endRecord<4)throw std::runtime_error("fixture ZIP has no end record");
+ put(truncatedPath,normalBytes.substr(0,endRecord));
+ check("valid-local-header-with-missing-end-record-is-rejected",!archiveOutputReadableAndNonEmpty(truncatedPath.wstring()));
+ const auto badDirectoryPath=root/L"bad-central-directory.zip";
+ const auto directoryByte=[&](size_t n){return static_cast<std::uint32_t>(static_cast<unsigned char>(normalBytes.at(endRecord+16+n)));};
+ const auto directory=directoryByte(0)|(directoryByte(1)<<8)|(directoryByte(2)<<16)|(directoryByte(3)<<24);
+ if(directory>=endRecord||normalBytes.compare(directory,4,"PK\x01\x02")!=0)throw std::runtime_error("fixture ZIP has no first central directory entry at declared offset");
+ auto badDirectory=normalBytes;badDirectory.at(directory)='X';put(badDirectoryPath,badDirectory);
+ check("valid-end-record-with-broken-central-directory-signature-is-rejected",!archiveOutputReadableAndNonEmpty(badDirectoryPath.wstring()));
+ badDirectory=normalBytes;badDirectory.replace(endRecord+16,4,std::string("\xfe\xff\xff\xff",4));put(badDirectoryPath,badDirectory);
+ check("valid-end-record-with-out-of-range-directory-is-rejected",!archiveOutputReadableAndNonEmpty(badDirectoryPath.wstring()));
+ badDirectory=normalBytes;badDirectory.insert(endRecord,1,'X');put(badDirectoryPath,badDirectory);
+ check("bytes-between-central-directory-and-end-record-are-rejected",!archiveOutputReadableAndNonEmpty(badDirectoryPath.wstring()));
+ const auto appendLe=[](std::string& bytes,std::uint64_t value,unsigned width){
+     for(unsigned j=0;j<width;++j){bytes.push_back(static_cast<char>(value&0xff));value>>=8;}
+ };
+ auto zip64End=normalBytes.substr(endRecord,22);
+ zip64End.replace(8,12,std::string(12,static_cast<char>(0xff)));
+ zip64End.replace(20,2,2,'\0');
+ put(badDirectoryPath,normalBytes.substr(0,endRecord)+zip64End);
+ check("zip64-sentinels-without-locator-are-rejected",!archiveOutputReadableAndNonEmpty(badDirectoryPath.wstring()));
+ const auto endByte=[&](size_t at){return static_cast<std::uint64_t>(static_cast<unsigned char>(normalBytes.at(endRecord+at)));};
+ const auto entryCount=endByte(10)|(endByte(11)<<8);
+ std::string zip64Record="PK\x06\x06";
+ appendLe(zip64Record,44,8);appendLe(zip64Record,45,2);appendLe(zip64Record,45,2);
+ appendLe(zip64Record,0,4);appendLe(zip64Record,0,4);
+ appendLe(zip64Record,entryCount,8);appendLe(zip64Record,entryCount,8);
+ appendLe(zip64Record,endRecord-directory,8);appendLe(zip64Record,directory,8);
+ std::string zip64Locator="PK\x06\x07";
+ appendLe(zip64Locator,0,4);appendLe(zip64Locator,endRecord,8);appendLe(zip64Locator,1,4);
+ const auto zip64Prefix=normalBytes.substr(0,endRecord);
+ put(badDirectoryPath,zip64Prefix+zip64Record+zip64Locator+zip64End);
+ check("zip64-with-bound-directory-and-locator-is-accepted",archiveOutputReadableAndNonEmpty(badDirectoryPath.wstring()));
+ auto zip64OrdinaryEnd=normalBytes.substr(endRecord,22);
+ zip64OrdinaryEnd.replace(20,2,2,'\0');
+ put(badDirectoryPath,zip64Prefix+zip64Record+zip64Locator+zip64OrdinaryEnd);
+ check("zip64-with-matching-ordinary-end-fields-is-accepted",archiveOutputReadableAndNonEmpty(badDirectoryPath.wstring()));
+ auto zip64Comment=zip64End;
+ zip64Comment.replace(20,2,2,static_cast<char>(0xff));
+ zip64Comment.append(65535,'x');zip64Comment.append(10239,'\0');
+ put(badDirectoryPath,zip64Prefix+zip64Record+zip64Locator+zip64Comment);
+ check("zip64-record-and-locator-before-tail-window-are-accepted",archiveOutputReadableAndNonEmpty(badDirectoryPath.wstring()));
+ auto badZip64Record=zip64Record;badZip64Record.at(4)^=1;
+ put(badDirectoryPath,zip64Prefix+badZip64Record+zip64Locator+zip64End);
+ check("zip64-record-size-must-reach-locator",!archiveOutputReadableAndNonEmpty(badDirectoryPath.wstring()));
+ zip64OrdinaryEnd.at(8)^=1;
+ put(badDirectoryPath,zip64Prefix+zip64Record+zip64Locator+zip64OrdinaryEnd);
+ check("zip64-must-agree-with-ordinary-entry-count",!archiveOutputReadableAndNonEmpty(badDirectoryPath.wstring()));
+ zip64Locator.at(8)^=1;put(badDirectoryPath,zip64Prefix+zip64Record+zip64Locator+zip64End);
+ check("zip64-locator-with-wrong-end-offset-is-rejected",!archiveOutputReadableAndNonEmpty(badDirectoryPath.wstring()));
+ const auto commentPath=root/L"comment-padded.zip";
+ auto commented=normalBytes.substr(0,endRecord+22);
+ commented.at(endRecord+20)=static_cast<char>(0xff);
+ commented.at(endRecord+21)=static_cast<char>(0xff);
+ commented.append(65535,'x');commented.append(10239,'\0');
+ put(commentPath,commented);
+ check("maximum-zip-comment-with-tar-padding-is-accepted",archiveOutputReadableAndNonEmpty(commentPath.wstring()));
+ commented.back()='x';put(commentPath,commented);
+ check("nonzero-trailing-padding-is-rejected",!archiveOutputReadableAndNonEmpty(commentPath.wstring()));
+ if(GetEnvironmentVariableW(L"YMCC_FIXTURE_ARCHIVE_HEADER_ONLY",nullptr,0)!=0){
+     const auto& p=promotionPart(normalView,0);
+     check("real-zip-passes-both-output-checks",p["promotion"]["accepted"]==true&&p["postPromotionValidation"]["readableAndNonempty"]==true);
+     unsigned failed=0;for(const auto& row:checks)failed+=!row["pass"].get<bool>();
+     std::cout<<json{{"checks",checks},{"failures",failed},{"zeroState",zeroCheck.state}}.dump(2)<<std::endl;return failed?2:0;
+ }
  const auto& p=promotionPart(normalView,0);check("normal-original-promotion-and-following-validator-report-separate-returns",p["promotion"]["observed"]==true&&p["promotion"]["accepted"]==true&&p["promotion"]["win32Error"]==0&&p["postPromotionValidation"]["entered"]==true&&p["postPromotionValidation"]["returned"]==true&&p["postPromotionValidation"]["readableAndNonempty"]==true);
  const auto& pre=snapshots.at(0)["archiveAttemptTiming"]["attempts"][0]["promotionEvidence"];check("pre-tar-snapshot-does-not-borrow-future-promotion",pre["promotion"]["observed"]==false&&pre["promotion"]["accepted"].is_null()&&pre["postPromotionValidation"]["entered"]==false&&pre["postPromotionValidation"]["returned"].is_null());
  HANDLE blocker=INVALID_HANDLE_VALUE;fspath::path blockedStage;bool held=false,released=false;unsigned calls=0;
@@ -22,7 +107,9 @@ int wmain(int argc,wchar_t** argv){try{
  check("second-success-does-not-rewrite-first-promotion-error",r2["promotion"]["accepted"]==true&&r2["promotion"]["win32Error"]==0&&r2["postPromotionValidation"]["readableAndNonempty"]==true&&r1["promotion"]["win32Error"]==ERROR_SHARING_VIOLATION);
  check("persistent-sharing-keeps-both-move-results-and-spends-only-one-repack",r1["sharingRetry"]["firstWin32Error"]==ERROR_SHARING_VIOLATION&&!r2.contains("sharingRetry")&&calls==2);
  const auto& secondSnapshot=snapshots.at(2)["archiveAttemptTiming"]["attempts"];check("second-snapshot-keeps-first-return-and-current-unobserved-slot",secondSnapshot[0]["promotionEvidence"]==r1&&secondSnapshot[1]["promotionEvidence"]["promotion"]["observed"]==false);
- cleanupPromotionOwned(blockedStage,root,L"retry.zip.staging-");check("fixture-held-reader-and-exact-failed-staging-returned",released&&!fspath::exists(blockedStage));
+ // The outer fixed-slot owner reclaims the residue after the test process exits.
+ check("failed-staging-retained-under-fixture-root-after-reader-release",released&&!blockedStage.empty()&&
+     fspath::equivalent(blockedStage.parent_path(),root)&&fspath::is_regular_file(blockedStage/L"archive-output.tmp"));
  const auto existing=root/L"existing.zip";put(existing,"existing-user-bytes");const auto beforeCollisionTar=tarInvocations.size();const auto collision=createTarArchiveWithRetry(existing.wstring(),{input.wstring()});const auto collisionView=archiveAttemptTimingEvidence(collision);std::ifstream f(existing);std::string kept;std::getline(f,kept);f.close();
  const auto& collisionPromotion=promotionPart(collisionView,0);const auto collisionError=collisionPromotion["promotion"]["win32Error"].get<DWORD>();
  check("existing-final-is-preserved-with-one-tar-and-one-promotion-refusal",!collision.ok&&collision.reason=="promote-failed"&&collision.attempts==1&&collision.cleanupOk&&kept=="existing-user-bytes"&&tarInvocations.size()==beforeCollisionTar+1&&collisionView["attempts"].size()==1&&collisionPromotion["promotion"]["observed"]==true&&collisionPromotion["promotion"]["accepted"]==false);
@@ -94,6 +181,24 @@ int wmain(int argc,wchar_t** argv){try{
  const auto clearedView=archiveAttemptTimingEvidence(cleared);const auto& clearedChecks=clearedView["attempts"][0]["outputCheckEvidence"];
  check("transient-final-sharing-rechecks-same-zip-one-tar-one-move",clearedHeld&&clearedReleased&&clearedOpens==2&&clearedMoves==1&&clearedTars==1&&cleared.ok&&cleared.cleanupOk&&cleared.attempts==1&&archivePreviousAttemptEvidence(cleared).is_null());
  check("recheck-success-keeps-original-error-and-last-check-separate",clearedChecks.contains("firstFinalSharingCheck")&&clearedChecks["firstFinalSharingCheck"].value("openWin32Error",0u)==ERROR_SHARING_VIOLATION&&clearedChecks["final"]["state"]=="stream-opened-nonempty"&&!clearedChecks["final"].contains("openWin32Error")&&clearedChecks.contains("finalSharingWaitMs")&&clearedChecks["finalSharingWaitMs"].is_number_unsigned()&&promotionPart(clearedView,0)["postPromotionValidation"]["readableAndNonempty"]==true&&!normalView["attempts"][0]["outputCheckEvidence"].contains("firstFinalSharingCheck"));
+ const auto damagedPath=root/L"post-promotion-zero.zip";
+ unsigned damagedMoves=0,damagedTars=0;bool wroteZeros=false;
+ tarCompletionObserver=[&](HANDLE,const wchar_t*){++damagedTars;};
+ promotionAfterOriginalCall=[&](const wchar_t* finalPath,BOOL accepted){
+     ++damagedMoves;if(!accepted||damagedPath!=finalPath)return;
+     std::ofstream out(damagedPath,std::ios::binary|std::ios::trunc);
+     const std::string zeros(389120,'\0');out.write(zeros.data(),zeros.size());out.close();wroteZeros=bool(out);
+ };
+ const auto damaged=createTarArchiveWithRetry(damagedPath.wstring(),{input.wstring()});
+ promotionAfterOriginalCall={};tarCompletionObserver={};
+ const auto damagedView=archiveAttemptTimingEvidence(damaged);
+ const auto& damagedAttempt=damagedView.at("attempts").at(0);
+ const auto& damagedChecks=damagedAttempt.at("outputCheckEvidence");
+ check("accepted-move-followed-by-all-zero-final-is-rejected-without-repack",wroteZeros&&!damaged.ok&&damaged.attempts==1&&
+     damaged.reason=="promoted-archive-unreadable"&&damagedMoves==1&&damagedTars==1&&
+     damagedChecks.at("temporary").at("state")=="stream-opened-nonempty"&&
+     damagedChecks.at("final").at("state")=="zip-header-mismatch"&&!damagedChecks.contains("firstFinalSharingCheck")&&
+     promotionPart(damagedView,0).at("postPromotionValidation").at("readableAndNonempty")==false);
  const auto normalCompression=normalView["attempts"][0]["zipCompressionRequested"];
  check("shared-helper-default-call-keeps-default-compression",normalCompression=="tar-default"&&tarInvocations.front().command.find(L"zip:compression-level=")==std::wstring::npos);
  const auto startZip=tarInvocations.size();failTarChildren=1;

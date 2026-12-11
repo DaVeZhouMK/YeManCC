@@ -13,6 +13,7 @@ struct ScreenQuickAccessPress {
     NativeSteamQamOrigin origin;
     ymcc::sleeppower::SharedPowerV1 power;
     UINT_PTR generation=0;
+    StandaloneAction action=StandaloneAction::None;
 };
 inline bool (*standaloneSubmit)(StandaloneAction,UINT_PTR,const ScreenQuickAccessPress*)=nullptr;
 // Owner-only notification, after the original button edge. -1 cancels.
@@ -23,6 +24,9 @@ inline StandaloneAction standaloneAction(StandaloneSpecialMode mode,int index) {
     if(mode==StandaloneSpecialMode::SteamDeck)return index==1?StandaloneAction::SteamMainMenu:StandaloneAction::SteamQuickAccess;
     if(mode==StandaloneSpecialMode::PS5)return index==1?StandaloneAction::SteamMainMenu:StandaloneAction::MicrophoneMute;
     return StandaloneAction::None;
+}
+inline StandaloneAction standaloneAction(const Config& cfg,int index) {
+    return standaloneAction(activeProfile.load()==1?StandaloneSpecialMode::SteamDeck:cfg.standaloneSpecialMode,index);
 }
 inline const char* standaloneStatusName(StandaloneStatus status) {
     switch(status) {
@@ -67,20 +71,19 @@ inline void standaloneFinish(UINT_PTR generation,StandaloneStatus status) {
     if(status==StandaloneStatus::Accepted)standaloneCompleted.fetch_add(1);
     if(HWND parent=owner.load())PostMessageW(parent,kStandaloneResultMessage,generation,0);
 }
-inline void standaloneDispatch(const Config& cfg,int index,const ScreenQuickAccessPress* press=nullptr) {
-    const auto mode=activeProfile.load()==1?StandaloneSpecialMode::SteamDeck:cfg.standaloneSpecialMode;
-    const auto action=standaloneAction(mode,index);
+inline void standaloneDispatch(const Config& cfg,int index,const ScreenQuickAccessPress& press) {
+    const auto action=standaloneAction(cfg,index);
     UINT_PTR generation=0;
     {
         std::lock_guard<std::mutex> lock(standaloneMutex);
         generation=standaloneGeneration.load(std::memory_order_acquire);
         if(action==StandaloneAction::None || !standaloneCurrent(generation))return;
-        if(press && (press->generation!=generation || action!=StandaloneAction::SteamQuickAccess))return;
+        if(press.generation!=generation || press.action!=action)return;
         UINT_PTR expected=0;
         if(!standalonePending.compare_exchange_strong(expected,generation))return; // no queued toggle storm
         standaloneStatus.store(StandaloneStatus::Pending);
     }
-    if(standaloneSubmit && standaloneSubmit(action,generation,press))standaloneRequests.fetch_add(1);
+    if(standaloneSubmit && standaloneSubmit(action,generation,&press))standaloneRequests.fetch_add(1);
     else if(dryRun && !standaloneSubmit) {standaloneRequests.fetch_add(1);standaloneFinish(generation,StandaloneStatus::Accepted);}
     else standaloneFinish(generation,StandaloneStatus::QueueUnavailable);
 }

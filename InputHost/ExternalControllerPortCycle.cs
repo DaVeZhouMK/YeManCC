@@ -286,7 +286,8 @@ internal static class ExternalControllerPortCycle
         // gate. Assertions include operation order and hard once-only counts.
         void Scenario(string name, int expected, int boards, int reads, int preparations, int cycles,
             string? loseAt = null, string? throwAt = null, int driftAt = 0, bool allowed = true,
-            bool missing = false, int loseAtGate = 0, string suppliedRoot = root, string suppliedLocation = location)
+            bool missing = false, int loseAtGate = 0, string suppliedRoot = root, string suppliedLocation = location,
+            Func<bool>? boardCheck = null)
         {
             bool owner = true, exactRoot = true;
             int b = 0, l = 0, p = 0, c = 0, gates = 0;
@@ -298,7 +299,7 @@ internal static class ExternalControllerPortCycle
                 if (loseAt == stage) owner = false;
                 if (throwAt == stage) throw new InvalidOperationException("fixture");
             }
-            bool Board() { b++; Stage("board"); return allowed; }
+            bool Board() { b++; Stage("board"); return boardCheck?.Invoke() ?? allowed; }
             string[] Locations(string id)
             {
                 exactRoot &= id == suppliedRoot; l++; Stage("location" + l);
@@ -322,6 +323,13 @@ internal static class ExternalControllerPortCycle
                 "owner,board,owner,location1,owner,prepare,owner,location2,owner,cycle,owner");
         }
         Scenario("normal", 0, 1, 2, 1, 1);
+        const string max3Root = @"USB\VID_045E&PID_028E\7&1A2B3C4D&0&1";
+        Scenario("WIN MAX 3 refresh", 0, 1, 2, 1, 1, suppliedRoot: max3Root,
+            boardCheck: () => IsKnownHandheld("GPD", "G1638-01"));
+        Scenario("WIN MAX 3 location changed after prepare", LocationChanged, 1, 2, 1, 0, driftAt: 2,
+            suppliedRoot: max3Root, boardCheck: () => IsKnownHandheld("GPD", "G1638-01"));
+        Scenario("WIN MAX 3 lookalike board cannot prepare refresh", UnknownBoard, 1, 0, 0, 0,
+            suppliedRoot: max3Root, boardCheck: () => IsKnownHandheld("GPD", "G1638-01-PRO"));
         Scenario("unknown board", UnknownBoard, 1, 0, 0, 0, allowed: false);
         Scenario("no device", NoDevice, 1, 1, 1, 0, missing: true);
         Scenario("initial location drift", LocationChanged, 1, 1, 0, 0, driftAt: 1);

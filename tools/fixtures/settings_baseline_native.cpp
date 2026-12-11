@@ -197,7 +197,6 @@ public:
  ~SettingsCleanupFrontendFixture(){if(owned_){std::error_code ignored;std::filesystem::remove_all(root_,ignored);POWER_CONTROL_DIR.clear();}}
 };
 #endif
-#if !defined(YMCC_SETTINGS_SECTION_CACHE_SCOPE)
 // Only the external device/component call is a memory port. The original
 // registration, validation and unified-settings transaction execute below.
 namespace ymcc::sleeppower {struct SharedPowerV1;}
@@ -217,6 +216,7 @@ static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* value,
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& value) noexcept {return ymcc::sleeppower::capturePower(&readSharedSystemPower,value);}
 static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& value) noexcept {return ymcc::sleeppower::powerCurrent(&readSharedSystemPower,value);}
 static ymcc::sleeppower::RevocationMirrors::Registration observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& value) noexcept {return inputRuntimePowerFixture::mirrors.observe(&readSharedSystemPower,value);}
+#if !defined(YMCC_SETTINGS_SECTION_CACHE_SCOPE)
 namespace ymcc::batterycharge {
 using Json=nlohmann::json;
 using SystemPowerReader=int(__cdecl*)(ymcc::sleeppower::SharedPowerV1*,std::uint32_t);
@@ -518,7 +518,50 @@ static int runSectionCacheScope(int argc,char** argv) {
     need(ymSettingsSection("ui")==main["ui"],"section did not recover after original lock release");
    }
   });
-  need(records.size()==8,"section-cache scope must stay at eight bounded scenarios");
+#if defined(YMCC_SETTINGS_SUMMON_STARTUP_CASE)
+  check("summon startup import eligibility follows current primary and backup bytes",[&]{
+   const auto readStartup=[]<typename Reader>(Reader reader,bool& legacy,bool& incompatible){
+    if constexpr(std::is_invocable_v<Reader,bool&,bool&>)return reader(legacy,incompatible);
+    else {incompatible=false;return reader(legacy);} // Older frozen inputs lack the compatibility result.
+   };
+   const auto remove=[&](const std::wstring& file){
+    if(fspath::exists(file))need(fspath::remove(file),"cannot remove owned settings input");
+   };
+   const auto start=[&](bool allowed,const json& expected,bool unsupported=false){
+    bool legacy=!allowed,incompatible=!unsupported;
+    const auto main=ymSettingsReadRaw(YM_SETTINGS_FILE),backup=ymSettingsReadRaw(YM_SETTINGS_BACKUP_FILE);
+    const auto mainExists=fspath::exists(YM_SETTINGS_FILE),backupExists=fspath::exists(YM_SETTINGS_BACKUP_FILE);
+    need(readStartup(&ymSettingsSummonStartupSection,legacy,incompatible)==expected,"startup selected the wrong gamepad section");
+    need(legacy==allowed,"startup selected the wrong legacy import eligibility");
+    need(incompatible==unsupported,"startup returned the wrong compatibility state");
+    need(mainExists==fspath::exists(YM_SETTINGS_FILE)&&backupExists==fspath::exists(YM_SETTINGS_BACKUP_FILE)&&
+     main==ymSettingsReadRaw(YM_SETTINGS_FILE)&&backup==ymSettingsReadRaw(YM_SETTINGS_BACKUP_FILE),"startup read mutated settings");
+   };
+   auto partial=doc("summon-partial");
+   partial["gamepad"]={{"mouseMode","off"},{"mouseBackend","joyxoff"}};
+   seed(partial,partial);start(true,partial["gamepad"]);start(true,partial["gamepad"]);
+   remove(YM_SETTINGS_FILE);start(false,partial["gamepad"]);
+   put(YM_SETTINGS_FILE,"");start(false,partial["gamepad"]);
+   if constexpr(std::is_invocable_v<decltype(&ymSettingsSummonStartupSection),bool&,bool&>){
+    auto future=partial;future["schemaVersion"]=99;
+    seed(future,partial);start(false,json::object(),true);
+    need(ymSettingsSection("gamepad")==partial["gamepad"],"startup compatibility guard changed ordinary section fallback");
+    auto foreignBaseline=partial;foreignBaseline["configurationBaseline"]={{"id","foreign"},{"revision",1},{"legacyImported",true}};
+    seed(foreignBaseline,partial);start(false,json::object(),true);
+    remove(YM_SETTINGS_FILE);put(YM_SETTINGS_BACKUP_FILE,future.dump());start(false,json::object(),true);
+    put(YM_SETTINGS_BACKUP_FILE,partial.dump());
+   }
+   put(YM_SETTINGS_FILE,"{invalid");start(false,partial["gamepad"]);
+   put(YM_SETTINGS_FILE,"");
+   remove(YM_SETTINGS_BACKUP_FILE);start(false,json::object());
+   remove(YM_SETTINGS_FILE);put(YM_SETTINGS_BACKUP_FILE,"");start(false,json::object());
+   remove(YM_SETTINGS_BACKUP_FILE);start(true,json::object());
+   put(YM_SETTINGS_FILE,"{invalid");start(false,json::object());
+   auto complete=json::parse(defaultsInput);complete.erase("configurationBaseline");
+   complete["gamepad"]=json::object();put(YM_SETTINGS_FILE,complete.dump());start(false,json::object());
+   put(YM_SETTINGS_FILE,partial.dump());start(true,partial["gamepad"]);
+  });
+#endif
   for(const auto& entry:fspath::directory_iterator(owned)){
    need(entry.is_regular_file(),"unexpected child in section-cache owned root");
    need(fspath::remove(entry.path()),"owned section-cache file cleanup failed");

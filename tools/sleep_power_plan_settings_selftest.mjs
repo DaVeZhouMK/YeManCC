@@ -8,20 +8,24 @@ import { runInNewContext } from 'node:vm';
 
 const { build } = createRequire(resolve('package.json'))('esbuild');
 const withoutGuard = process.argv.includes('--without-preference-guard');
+const withoutPublication = process.argv.includes('--without-sleep-preference-publication');
 const compiled = await build({
   stdin: { contents: `export * as repo from './src/bridge/settingsRepository';
-    export { onSharedPowerLifecycle } from './src/bridge/powerLifecycleState';
+    export { stampSettingsBaseline } from './src/bridge/settingsBaseline';
+    export { onSharedPowerLifecycle, getSharedPowerLifecycle } from './src/bridge/powerLifecycleState';
     export { captureStaticWakeAdmission, optimizeSleepPowerPlans, getSleepPowerPlanOptimizationEnabled, setSleepPowerPlanOptimizationEnabled,
       getStaticWakeAutoScanEnabled, setStaticWakeAutoScanEnabled } from './src/bridge/yeman';`,
     resolveDir: process.cwd(), loader: 'ts' },
   bundle: true, write: false, metafile: true, format: 'cjs', platform: 'browser',
   define: { 'process.env.NODE_ENV': '"production"' },
-  plugins: withoutGuard ? [{ name: 'remove-preference-guard', setup(builder) {
+  plugins: (withoutGuard || withoutPublication) ? [{ name: 'sleep-preference-negative-control', setup(builder) {
     builder.onLoad({ filter: /[\\/]src[\\/]bridge[\\/]yeman\.ts$/ }, ({ path }) => {
       const source = readFileSync(path, 'utf8');
       const guard = 'if (!cachedSleepPowerPlanOptimizationEnabled())';
       assert.equal(source.split(guard).length, 3);
-      return { contents: source.replaceAll(guard, 'if (false)'), loader: 'ts' };
+      const publication = 'if (options.requireReadyPublication === true) return saveInteractiveSleepPreference(';
+      if(withoutPublication) assert.equal(source.split(publication).length,3);
+      return { contents: withoutGuard ? source.replaceAll(guard, 'if (false)') : source.replaceAll(publication, 'if (false) return saveInteractiveSleepPreference('), loader: 'ts' };
     });
   } }] : [],
 });
@@ -37,16 +41,19 @@ function holdOnce() {
 }
 
 async function fixture() {
-  const fx = { calls: [], writes: [], plan: new Map(), errors: [], encoded: '', commit: 'success' };
+  const fx = { calls: [], writes: [], plan: new Map(), errors: [], encoded: '', commit: 'success', power: ready, durableCommits: 0 };
   const window = new EventTarget();
   const document = Object.assign(new EventTarget(), { visibilityState: 'visible' });
   let receive;
   async function dispatch({ cmd, args }) {
     switch (cmd) {
-      case 'power.lifecycle': return ready;
+      case 'power.lifecycle': return fx.power;
       case 'settings.location': return { directory, file, backup: `${file}.bak` };
+      case 'fs.exists': assert.equal(args.path,file);return true;
+      case 'fs.readTextFile': assert.equal(args.path,file);await fx.readGate?.hold();return fx.encoded;
       case 'settings.read':
         assert.equal(args.path, file);
+        await fx.readGate?.hold();
         if (fx.readUnavailable) return { stamp: 'fixture-read-fail', readFault: 'unavailable', content: '' };
         return { stamp: fx.encoded, unchanged: args.stamp === fx.encoded, content: fx.encoded };
       case 'settings.write':
@@ -54,7 +61,11 @@ async function fixture() {
         assert.equal(args.baseline.sleep[fx.setting ?? 'sleepPowerPlanOptimizationEnabled'], true);
         assert.equal(JSON.parse(args.content).sleep[fx.setting ?? 'sleepPowerPlanOptimizationEnabled'], false);
         await fx.ackGate?.hold();
-        if (fx.commit === 'success') fx.encoded = args.content;
+        if (args.powerScope && (fx.power.publicationRevision !== args.powerPublicationRevision ||
+            fx.power.suspendSerial !== args.powerScope[1] || fx.power.hardwareWritesAllowed !== true))
+          return { ok: false, reason: 'settings-power-superseded', content: '' };
+        if (fx.commit === 'success') { fx.encoded = args.content; fx.durableCommits++; }
+        await fx.afterCommitGate?.hold();
         return { ok: fx.commit !== 'reject', content: fx.encoded };
       case 'power.activeScheme': return fx.activeScheme === undefined ? scheme : fx.activeScheme;
       case 'registry.read': return fx.plan.get(`${args.path}|${args.name}`) ?? null;
@@ -94,17 +105,22 @@ async function fixture() {
     },
   } };
   const module = { exports: {} };
+  const timers=new Set();
+  const schedule=(fn,delay,...args)=>{const id=setTimeout(()=>{timers.delete(id);fn(...args);},delay);timers.add(id);return id;};
+  const cancel=id=>{timers.delete(id);clearTimeout(id);};
   runInNewContext(compiled.outputFiles[0].text, { module, exports: module.exports, window, document, console,
-    setTimeout, clearTimeout, queueMicrotask, structuredClone, TextEncoder, TextDecoder, CustomEvent, AbortController });
+    setTimeout:schedule, clearTimeout:cancel, queueMicrotask, structuredClone, TextEncoder, TextDecoder, CustomEvent, AbortController });
   const api = module.exports;
-  fx.encoded = JSON.stringify(api.repo.normalizeSettings({ sleep: { sleepPowerPlanOptimizationEnabled: true } }));
+  const initial = api.repo.normalizeSettings({ sleep: { sleepPowerPlanOptimizationEnabled: true } });
+  api.stampSettingsBaseline(initial);
+  fx.encoded = JSON.stringify(initial);
   const admitted = Promise.withResolvers();
   const stop = api.onSharedPowerLifecycle(state => { if (state.known && state.phase === 'ready') admitted.resolve(); });
   await admitted.promise;
   assert.equal((await api.repo.readSettingsSection('sleep')).sleepPowerPlanOptimizationEnabled, true);
   const admission = api.captureStaticWakeAdmission();
   assert.ok(admission);
-  return { api, fx, stop, optimize: () => api.optimizeSleepPowerPlans({ ...admission, expectedPowerSuspendSerial: ready.suspendSerial,
+  return { api, fx, stop:()=>{stop();for(const timer of timers)cancel(timer);}, publishPower: power => { fx.power = power; receive({ data:{event:'power.lifecycleChanged',data:power} }); }, optimize: () => api.optimizeSleepPowerPlans({ ...admission, expectedPowerSuspendSerial: ready.suspendSerial,
     isCurrent: () => true, read: work => work(), write: work => work() }) };
 }
 
@@ -184,6 +200,46 @@ await check('Separate persisted preferences do not overwrite or read back a sibl
   assert.equal(writes(),2);
 });
 
+for (const [key, setter] of [
+  ['sleepPowerPlanOptimizationEnabled', 'setSleepPowerPlanOptimizationEnabled'],
+  ['staticWakeAutoScanEnabled', 'setStaticWakeAutoScanEnabled'],
+]) {
+  const options={requireReadyPublication:true};
+  const writes=fx=>fx.calls.filter(({cmd})=>cmd==='settings.write');
+  await check(`${key}: interactive write carries the original Ready tuple and publication`, async ({api,fx})=>{
+    fx.setting=key;
+    await api[setter](false,options);
+    assert.equal(writes(fx).length,1);
+    assert.deepEqual(Array.from(writes(fx)[0].args.powerScope??[]),[71,7,9]);
+    assert.equal(writes(fx)[0].args.powerPublicationRevision,15);
+    assert.equal(fx.durableCommits,1);
+  });
+  await check(`${key}: no Ready or a nonordinary origin never submits a write`, async ({api,fx,publishPower})=>{
+    fx.setting=key;
+    await assert.rejects(api[setter](false,{...options,origin:'runtime'}),/启动或运行时/);
+    publishPower({...ready,phase:'suspending',publicationRevision:16,hardwareWritesAllowed:false});
+    await assert.rejects(api[setter](false,options),/电源状态未确认/);
+    assert.equal(writes(fx).length,0);
+    assert.equal(fx.durableCommits,0);
+  });
+  for (const [stage, gate, expectedWrites, expectedCommits] of [
+    ['repository-read','readGate',0,0], ['native-wait','ackGate',1,0], ['after-commit','afterCommitGate',1,1],
+  ]) await check(`${key}: retired during ${stage} does not replay or claim success`, async ({api,fx,publishPower})=>{
+    fx.setting=key;fx[gate]=holdOnce();
+    const terminal=api[setter](false,options).then(()=>null,error=>error);
+    await Promise.race([fx[gate].entered,terminal.then(error=>{throw Error(`Terminated before ${stage}: ${error?.message??'success'}`);})]);
+    // Same tuple, newer publication: matching generation alone is insufficient.
+    try {
+      publishPower({...ready,publicationRevision:16});
+      assert.equal(api.getSharedPowerLifecycle().publicationRevision,16);
+    } finally {fx[gate].release();}
+    assert.match((await terminal)?.message??'',/电源|结果未确认/);
+    assert.equal(writes(fx).length,expectedWrites);
+    assert.equal(fx.durableCommits,expectedCommits);
+    assert.equal(JSON.parse(fx.encoded).sleep[key],expectedCommits===0);
+  });
+}
+
 for (const [name, activeAfter, writes] of [
   ['before first write', '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c', 0],
   ['during batch', '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c', 1],
@@ -256,7 +312,7 @@ for (const [policy, ignoreFirstWrite, error] of [
   assert.match(result.failed[0].detail, error);
 });
 
-const report = { passed: cases.every(c => c.passed), withoutGuard, cases,
+const report = { passed: cases.every(c => c.passed), withoutGuard, withoutPublication, cases,
   bundleSha256: createHash('sha256').update(compiled.outputFiles[0].text).digest('hex'),
   compilerInputs: Object.keys(compiled.metafile.inputs), nativeServicesMemoryOnly: true, realPowerWrites: false };
 console.log(JSON.stringify(report, null, 2));

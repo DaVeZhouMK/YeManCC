@@ -324,6 +324,20 @@ class NativeForegroundAdmissionTests(unittest.TestCase):
         self.assertNotIn('configurationChanged', b['examples'][0])
         self.assertEqual(admission_local_window(admission, *bounds)['state'], 'no-new-admission-receipts-retained')
 
+    def test_legacy_original_ui_request_cannot_claim_a_same_time_worker(self):
+        from native_foreground_admission_evidence import admission_local_window, local_stamp
+        stamp = '2026-12-08T12:21:22.122'
+        bounds = tuple(map(local_stamp, ('2026-12-08T12:21:20', '2026-12-08T12:21:23')))
+        request = anchor(time=stamp, controllerRequested=True, pointerRequested=True, configurationChanged=False)
+        del request['summonGeneration']
+        _, evidence = self.run_zip([('native-lifecycle.log', line(request) + line(worker(time=stamp)))],
+                                   action_window=bounds)
+        view = admission_local_window(evidence, *bounds)
+        self.assertEqual(evidence['workerRowsWithoutOverlayEdge'], 1)
+        self.assertEqual(view['unlinkedWorkerEvidenceV1']['examples'][0]['windowRelation'], 'in-window')
+        self.assertNotIn('candidate', view)
+        self.assertFalse(evidence['gameInputProven'])
+
     def test_overlay_route_context_is_low_lane_writer_scoped_and_bounded(self):
         from native_foreground_admission_evidence import MAX_ROUTE_TARGETS, local_stamp
         t = '2026-12-08T12:20:'

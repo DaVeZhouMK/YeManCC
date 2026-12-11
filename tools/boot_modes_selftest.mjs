@@ -152,6 +152,9 @@ if(process.argv.includes('--global-mouse-editor-files'))await test('global mouse
    ['unchanged','ymcc','on','ymcc',2,false],
    ['unrelated',null,'auto','ymcc',2,false],
    ['write-failed','off','auto','ymcc',2,true],
+   ['retired-steam-auto','auto','auto','ymcc',undefined,false],
+   ['retired-steam-unrelated',null,'off','steam',2,false],
+   ['joyxoff-auto','auto','auto','joyxoff',undefined,false],
   ]){
    const disk=await createDiskRuntime(path.join(out,name),native,{moduleDirectory:path.join(out,'editor-module')});
    const initial=structuredClone(defaults),doc=m.createBootModeDocument(baseline);
@@ -159,6 +162,8 @@ if(process.argv.includes('--global-mouse-editor-files'))await test('global mouse
    doc.scenes.steam.overrides.input={mouse:'ymcc',desktopMousePreset:2};
    doc.activeSnapshot.input={...doc.activeSnapshot.input,mouse:'ymcc',desktopMousePreset:2};
    if(name==='backend'||name==='unchanged')initial.gamepad.mouseMode='on';
+   if(name.startsWith('retired-steam'))Object.assign(initial.gamepad,{mouseMode:'off',mouseBackend:'steam'});
+   if(name==='joyxoff-auto')Object.assign(initial.gamepad,{mouseMode:'off',mouseBackend:'joyxoff'});
    initial.extensions={...initial.extensions,bootModes:doc,bootModesAppliedBoot:boot,untouched:{keep:true}};
    disk.writeRaw(initial);
    disk.a.ports.hooks.bootIdentity=()=>boot;
@@ -185,6 +190,9 @@ if(process.argv.includes('--global-mouse-editor-files'))await test('global mouse
    assert(!disk.a.ports.calls.slice(calls).some(c=>['mouse.backend','mouse.enable','mouse.policy'].includes(c.op)),name);
    disk.flush();
    if(receipt)assert.equal(receipt.activeSnapshot.input.desktopMousePreset,preset,name+' save receipt');
+   if(mouse==='auto')for(const doc of [saved.extensions.bootModes,receipt,readBack]){
+    assert.deepEqual([doc.global.input.mouse,doc.global.input.mousePolicy,doc.global.input.mouseBackend],['auto','auto',backend],name);
+   }
    rows.push({name,mode,backend,preset:preset??null});
   }
   return rows;
@@ -210,24 +218,35 @@ await test('damaged saved mouse backend repairs once without rewriting scene ove
  const baseline=await b.captureBootModeSnapshot();
  const seed=await createSettingsFixture(compiled,null).repo.loadSettings();
  const document=b.readStoredBootMode(seed,baseline);
+ document.boot='xbox-steam';
+ document.bootEnabled=false;
  document.scenes.xbox.overrides.input={mouse:'ymcc'};
- const storedSettings=JSON.parse(fs.readFileSync('PowerControl/settings-defaults-v1.json','utf8'));
- storedSettings.gamepad.mouseBackend=null;
- storedSettings.extensions.bootModes=document;
- const fixture=createSettingsFixture(compiled,storedSettings);
- const loaded=await fixture.repo.loadSettings();
- const resolved=b.readStoredBootMode(loaded,baseline);
- assert.equal(resolved.global.input.mousePolicy,'auto');
- assert.equal(resolved.global.input.mouseBackend,'joyxoff');
- assert.equal(resolved.scenes.xbox.overrides.input.mouse,'ymcc');
- assert.equal(fixture.state.writes.length,1);
- assert.equal(fixture.document().gamepad.mouseBackend,'joyxoff');
- assert.deepEqual(fixture.document().extensions.bootModes,JSON.parse(JSON.stringify(document)));
- const reopened=createSettingsFixture(compiled,fixture.text());
- const afterReopen=b.readStoredBootMode(await reopened.repo.loadSettings(),baseline);
- assert.equal(afterReopen.global.input.mouseBackend,'joyxoff');
- assert.equal(afterReopen.scenes.xbox.overrides.input.mouse,'ymcc');
- assert.equal(reopened.state.calls.filter(call=>call.cmd==='settings.write').length,0);
+ document.scenes.steam.overrides.input={mouse:'off'};
+ document.scenes['xbox-steam'].rememberedOverrides={input:{mouse:'joyxoff'}};
+ const expected=JSON.parse(JSON.stringify(document)),rows=[];
+ for(const damaged of [null,'','unknown-provider']){
+  const storedSettings=JSON.parse(fs.readFileSync('PowerControl/settings-defaults-v1.json','utf8'));
+  storedSettings.gamepad.mouseBackend=damaged;
+  storedSettings.extensions.bootModes=structuredClone(document);
+  const fixture=createSettingsFixture(compiled,storedSettings);
+  const loaded=await fixture.repo.loadSettings();
+  const resolved=b.readStoredBootMode(loaded,baseline);
+  assert.deepEqual([resolved.global.input.mouse,resolved.global.input.mousePolicy,resolved.global.input.mouseBackend],['auto','auto','joyxoff']);
+  assert.deepEqual(resolved.scenes,document.scenes);
+  assert.equal(m.startupBootMode(resolved),'global');
+  assert.equal(fixture.state.writes.length,1);
+  assert.equal(fixture.document().gamepad.mouseBackend,'joyxoff');
+  assert.deepEqual(fixture.document().extensions.bootModes,expected);
+  const reopened=createSettingsFixture(compiled,fixture.text());
+  const afterReopen=b.readStoredBootMode(await reopened.repo.loadSettings(),baseline);
+  assert.equal(afterReopen.global.input.mouseBackend,'joyxoff');
+  assert.deepEqual(afterReopen.scenes,resolved.scenes);
+  assert.equal(afterReopen.boot,'xbox-steam');
+  assert.equal(afterReopen.bootEnabled,false);
+  assert.equal(reopened.state.calls.filter(call=>call.cmd==='settings.write').length,0);
+  rows.push({damaged,repairWrites:1,reopenWrites:0,sceneBankUnchanged:true,disabledSelectionPreserved:true});
+ }
+ return rows;
 });
 const {runPreparationCases}=await import('./boot_modes_fixture/preparation.mjs');
 await runPreparationCases({test,out,runtimeBundle});

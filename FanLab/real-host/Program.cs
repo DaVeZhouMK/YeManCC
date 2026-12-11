@@ -9396,7 +9396,7 @@ internal sealed partial class RealHcBackend : IDisposable
                 var manufacturer = BoardValue("Manufacturer") as string;
                 var product = BoardValue("Product") as string;
                 var aliasedFactory = SelectLegacyFanFactoryAlias(manufacturer, product, options.HcDeviceType);
-                var factory = aliasedFactory ?? options.HcDeviceType;
+                var factory = SelectLegacyFanFactory(manufacturer, product, aliasedFactory, options.HcDeviceType, Diagnostic);
                 if (string.IsNullOrWhiteSpace(factory))
                 {
                     RunHcInitializationStage("device.get-current", () =>
@@ -9466,6 +9466,21 @@ internal sealed partial class RealHcBackend : IDisposable
             !string.Equals(factory, diagnosticFactory, StringComparison.Ordinal))
             throw new InvalidOperationException("LEGACY_FAN_ALIAS_DIAGNOSTIC_IDENTITY_MISMATCH");
         return factory;
+    }
+
+    private sealed class AirFanDiagnosticOverrideException : InvalidOperationException
+    {
+        internal AirFanDiagnosticOverrideException() : base("AIR_FAN_DIAGNOSTIC_OVERRIDE_NOT_SUPPORTED") { }
+    }
+
+    internal static string? SelectLegacyFanFactory(string? manufacturer, string? product,
+        string? aliasedFactory, string? diagnosticFactory, Action<string, object?>? diagnostic = null)
+    {
+        if (!string.IsNullOrWhiteSpace(diagnosticFactory) &&
+            string.Equals(manufacturer?.Trim(), "ONE-NETBOOK", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(product?.Trim(), "ONEXPLAYER APEX AIR", StringComparison.OrdinalIgnoreCase))
+            RunHcInitializationStage("device.select-factory", static () => throw new AirFanDiagnosticOverrideException(), diagnostic);
+        return aliasedFactory ?? diagnosticFactory;
     }
 
     private void RequireHcInitializationOwner()

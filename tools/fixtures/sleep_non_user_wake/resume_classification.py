@@ -253,10 +253,16 @@ static bool sgSleepTimeoutJoinEntry(int,ULONGLONG);
       'if(id==SG_RESUME_CLASSIFY_TIMER_ID){classificationTimerDue=0;return TRUE;}if(id==SG_SLEEP_TIMEOUT_TIMER_ID){timeoutTimerDue=0;return TRUE;}if(id==SG_MONITOR_ENTRY_FAILURE_TIMER_ID){monitorTimerDue=0;return TRUE;}')
     p=replace_function(p,'handlePowerResumeNotification','static void handlePowerResumeNotification(SgWork,const char*,SgWorkItem* =nullptr);')
     p=replace_function(p,'sgBeginModernStandbyIntent','static void sgBeginModernStandbyIntent();')
-    p=replace_function(p,'sgQueueWork','''static SgWorkItem fixtureWorkReceipt(SgWork kind,ULONGLONG gen){
+    p=replace_function(p,'sgQueueWork','''static ULONGLONG sgLatestKernelControlSuspendEntryFileTime() noexcept;
+static SgWorkItem fixtureWorkReceipt(SgWork kind,ULONGLONG gen){
  SgWorkItem item{kind,gen};if(kind!=SgWork::Suspend){
   item.wakeSleepSequence=g_sleepPowerDispatch.observedSleepBoundarySequence();
   item.wakeSuspendSerial=g_sharedPowerSuspendSerial.load();
+  // Same fixture clock already supplies the original PBT timers.
+  if(kind==SgWork::WakeSuspend){
+   item.wakeGameQueuedFileTime=nowFile;
+   item.wakeGameKnownEntry=sgLatestKernelControlSuspendEntryFileTime();
+  }
  }return item;
 }
 std::vector<SgWorkItem> actualWakeQueue;
@@ -277,8 +283,8 @@ void sleepRecoveryAutoInteractiveResume(ULONGLONG,int,ULONGLONG){if(fixtureClass
 '''
     ready=source[source.index('static bool powerLifecycleMatches('):source.index('static void postPowerResumeReady(')]
     f+='\n'+ready+r'''
-void publishPowerResumeReady(ULONGLONG g,PowerResumeBoundary boundary){
- if(recordPowerResumeReady(g,boundary,true))g_powerLifecycle=PowerLifecycle::Ready;
+void publishPowerResumeReady(ULONGLONG g,PowerResumeBoundary boundary,PowerResumeReadyReceipt::Origin origin){
+ if(recordPowerResumeReady(g,boundary,true,origin))g_powerLifecycle=PowerLifecycle::Ready;
 }
 '''
     p,f,publication_binding=bind_shared_publication(c,p,f)

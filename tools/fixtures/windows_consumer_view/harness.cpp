@@ -20,10 +20,11 @@ struct InputCaptureSensorSink {
 };
 static std::shared_ptr<InputCaptureSensorSink> g_inputCaptureSink;
 static std::uint64_t currentPower=3;
+static std::uint64_t fixturePowerRevision=1,fixturePowerNotification=1;
 static std::uint64_t currentPowerGeneration(){return currentPower;}
 static ymcc::sleeppower::SharedPowerV1 fixtureDsuPower(){
  using namespace ymcc::sleeppower;
- return {sizeof(SharedPowerV1),1,currentPowerGeneration(),1,1,0,kKnown|kHardwareAllowed,1};
+ return {sizeof(SharedPowerV1),1,currentPowerGeneration(),fixturePowerRevision,fixturePowerNotification,0,kKnown|kHardwareAllowed,1};
 }
 [[maybe_unused]] static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,std::uint32_t bytes){
  if(bytes!=sizeof(*out))return 0;*out=fixtureDsuPower();return 1;

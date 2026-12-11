@@ -311,8 +311,8 @@ for(const hudClosed of [true,false]){
   ensureRtss:async()=>calls.push('start-rtss'),setSteam:async()=>{calls.push('steam');return {confirmed:true}},
   setRtss:async show=>{calls.push(show?'rtss-show':'rtss-hide');return {confirmed:true}},
   setYmcc:async show=>{calls.push(show?'ymcc-show':'ymcc-hide');return {confirmed:hudClosed}}});
- const receipt=await coordinator.apply(m.normalizeMonitorOutput({output:'ymcc',enabled:false}));
- check(`OFF independently closes RTSS on capability error (HUD ${hudClosed?'confirmed':'unconfirmed'})`,()=>{
+ const receipt=await coordinator.apply(m.normalizeMonitorOutput({output:'rtss',enabled:false}));
+ check(`Explicit RTSS OFF independently closes RTSS on capability error (HUD ${hudClosed?'confirmed':'unconfirmed'})`,()=>{
   assert.deepEqual(calls,['ymcc-hide','caps','rtss-hide']);assert(!receipt.ok);assert.equal(receipt.applied,'unknown');
   assert.equal(receipt.confirmedOff,hudClosed?'ymcc':undefined);assert.match(receipt.reason,/capability IPC unavailable/);
  });
@@ -321,7 +321,7 @@ for(const hudClosed of [true,false]){
  const coordinator=m.createMonitorOutputCoordinator({ownsYmcc:()=>true,
   capabilities:async()=>{throw Error('caps unavailable')},ensureRtss:async()=>assert.fail('started RTSS'),setSteam:async()=>assert.fail('changed unknown Steam'),
   setRtss:async show=>{assert(!show);return {confirmed:false,reason:'RTSS hide not acknowledged'}},setYmcc:async()=>({confirmed:true})});
- const receipt=await coordinator.apply(m.normalizeMonitorOutput({output:'ymcc',enabled:false}));
+ const receipt=await coordinator.apply(m.normalizeMonitorOutput({output:'rtss',enabled:false}));
  check('Failed RTSS hide is reported independently from failed capabilities and confirmed HUD close',()=>{
   assert(!receipt.ok);assert.equal(receipt.confirmedOff,'ymcc');assert.match(receipt.reason,/caps unavailable.*RTSS hide not acknowledged/);
  });
@@ -332,12 +332,12 @@ for(const run of ['show','revoked-off']){
   capabilities:async()=>{calls.push('caps');if(run==='revoked-off')valid=false;throw Error('capability IPC unavailable')},
   ensureRtss:async()=>{calls.push('start-rtss')},setSteam:async()=>{calls.push('steam');return {confirmed:true}},
   setRtss:async()=>{calls.push('rtss');return {confirmed:true}},setYmcc:async()=>{calls.push('ymcc');return {confirmed:true}}});
- const receipt=await coordinator.apply(m.normalizeMonitorOutput({output:'ymcc',enabled:run==='show'}),async()=>valid);
+ const receipt=await coordinator.apply(m.normalizeMonitorOutput({output:run==='show'?'ymcc':'rtss',enabled:run==='show'}),async()=>valid);
  check(`Capability error cannot trigger writes on ${run}`,()=>{assert.deepEqual(calls,run==='show'?['caps']:['ymcc','caps']);assert(!receipt.ok);assert.equal(receipt.confirmedOff,undefined)});
 }
 {
  const calls=[];const coordinator=m.createMonitorOutputCoordinator({capabilities:async()=>({steam:false,steamAbsent:true,ymcc:true,ymccOwned:true}),ensureRtss:async()=>calls.push('backend'),setSteam:async()=>{throw Error('Absent Steam must not be written')},setRtss:async()=>{calls.push('rtss-hide');return {confirmed:true}},setYmcc:async show=>{calls.push(show?'ymcc-show':'ymcc-hide');return {confirmed:true}}});
- assert((await coordinator.apply(m.normalizeMonitorOutput())).ok);check('Confirmed absent Steam does not block YMCC, write Steam, or start the RTSS backend',()=>assert.deepEqual(calls,['rtss-hide','ymcc-hide','ymcc-show']));
+ assert((await coordinator.apply(m.normalizeMonitorOutput())).ok);check('Desktop applies without mutating absent Steam or an unowned RTSS OSD',()=>assert.deepEqual(calls,['ymcc-hide','ymcc-show']));
  const beforeSteam=[...calls];assert(!(await coordinator.apply(m.normalizeMonitorOutput({output:'steam'}))).ok);check('Native Steam output cannot be enabled when process is confirmed absent',()=>assert.deepEqual(calls,beforeSteam));
  const fail=m.createMonitorOutputCoordinator({capabilities:async()=>({steam:true,ymcc:false,ymccOwned:true}),ensureRtss:async()=>{},setSteam:async()=>({confirmed:true}),setRtss:async()=>({confirmed:true}),setYmcc:async()=>({confirmed:false})});
  assert(!(await fail.apply(m.normalizeMonitorOutput({output:'rtss'}))).ok);cases.push('Disconnected/not-ready owned YMCC must still confirm hidden before RTSS may show');

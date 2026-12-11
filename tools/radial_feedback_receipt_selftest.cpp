@@ -30,6 +30,7 @@ struct OverlayTestAccess {
   std::shared_ptr<State> current=std::make_shared<State>();
   std::vector<Json> packets;
   PadFixture(){current->ready=true;}
+  bool permitted()const{return true;}
   void send(const std::shared_ptr<State>&,std::string_view event,const Json& data){
    if(event!="radial.gamepad")throw std::runtime_error("unexpected pad event");
    packets.push_back(data);
@@ -47,11 +48,23 @@ static std::uint64_t g_keyFeedbackWindowEpoch=30;
 static struct {bool activeFlag=false;bool active()const{return activeFlag;}} g_gameOverlay;
 static bool presented=false,mayShow=true,remainsPresented=true,epochChanges=false;
 static int reads=0,shows=0,focuses=0;
+static bool powerCurrent=true,revokeOnShow=false;
+struct PowerWriteAdmissionRejected {};
+struct PowerPolicyWriteScope {
+ explicit PowerPolicyWriteScope(const json& args){
+  if(args.at("powerScope")!=json::array({1,0,0})||args.at("powerPublicationRevision")!=1)
+   throw PowerWriteAdmissionRejected{};
+ }
+ bool publicationCurrent()const{return powerCurrent;}
+};
 static bool gameOverlayMainPresented(HWND){++reads;return presented;}
 static bool gameOverlaySurfacePrepareMainShow(){return mayShow;}
 static BOOL modelIsIconic(HWND){return !presented;}
-static void showWindowAnimated(HWND,int){++shows;presented=remainsPresented;if(epochChanges)++g_keyFeedbackWindowEpoch;}
-static void refocusWebView(){++focuses;}
+static void showWindowAnimated(HWND,int){++shows;presented=remainsPresented;if(epochChanges)++g_keyFeedbackWindowEpoch;if(revokeOnShow)powerCurrent=false;}
+static bool refocusWebView(bool,void*,const std::function<bool()>* eligible=nullptr){
+ if(eligible&&!(*eligible)())return false;
+ ++focuses;return true;
+}
 static std::function<json(const json&)> handler;
 static void ipc_on(std::string_view name,std::function<json(const json&)> callback){
  if(name!="window.show")throw std::runtime_error("unexpected command");
@@ -64,11 +77,16 @@ static void bind(){
 }
 template<class Check> void test(Check check){
  bind();g_hwnd=reinterpret_cast<HWND>(1);presented=true;
- const json request={{"reportOrdinaryPresentation",true}};
+ const json request={{"reportOrdinaryPresentation",true},{"powerScope",json::array({1,0,0})},{"powerPublicationRevision",1}};
  const json noStable={{"accepted",true},{"stableOrdinaryEpoch",nullptr}};
  check(handler(json::object())==true&&reads==0&&shows==1&&focuses==1,"Legacy show remains boolean, with no new reads");
  check(handler({{"reportOrdinaryPresentation",1}})==true&&reads==0,"Report flag must be boolean true");
+ check(handler({{"reportOrdinaryPresentation",true}})==false&&reads==0,"Scoped presentation cannot synthesize a current permit");
  check(handler(request)==json{{"accepted",true},{"stableOrdinaryEpoch","30"}}&&reads==2,"Same ordinary window has a stable epoch");
+ revokeOnShow=true;
+ const auto beforeFocus=focuses;
+ check(handler(request)==false&&focuses==beforeFocus,"Revoked presentation must not focus or publish success");
+ powerCurrent=true;revokeOnShow=false;
  presented=false;
  check(handler(request)==noStable&&presented,"Restoring an ordinary window does not prove stable presentation");
  epochChanges=true;

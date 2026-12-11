@@ -3249,9 +3249,17 @@ inline Json retainedFirstProof(const std::filesystem::path& output){
     auto good=old;good["deckyClientConnected"]=true;good["deckyClientVerified"]=true;good["deckyClientState"]="connected";
     const auto workerCounters=sharedModeWorkerCounters(actual::observedSession,good);
     actual::observedMode=old;actual::retainedConsent=true;actual::g_deckyMirrorBroker.connected=true;actual::fixedTick=0;
-    ymcc::steamui::ModeObserver shared;ymcc::steamui::ModeObserverConfig cfg;cfg.debounceMs=1;cfg.minimumGapMs=runRetainedLocalBusyProbe?500:1;
+    constexpr DWORD debounce=400;
+    ymcc::steamui::ModeObserver shared;ymcc::steamui::ModeObserverConfig cfg;cfg.debounceMs=debounce;cfg.minimumGapMs=runRetainedLocalBusyProbe?500:1;
+    static std::atomic<bool> queuedPeerLost{false};
+    queuedPeerLost=false;
+    std::atomic<bool> queuedLossObserved{false};
+    std::atomic<unsigned> queuedLossPublications{0};
     std::atomic<DWORD> readerTid{0};
     actual::stampModeReader(cfg);
+    cfg.readDeckyPeerRevision=[]{return queuedPeerLost?0ull:actual::g_deckyMirrorBroker.authRevision.load();};
+    auto publishStable=actual::actualStableBigPicture();
+    cfg.stableBigPicture=[&](const auto& session){if(queuedPeerLost){++queuedLossPublications;publishStable(session);}};
     cfg.read=[&](const auto& session){readerTid=GetCurrentThreadId();const auto n=++reads;if(n==1)return old;
 
         if(readPhase==2)return Json{{"known",true},{"running",true},{"mode","unknown"},{"pid",session.pid},{"birth",std::to_string(session.created)},{"reason","live-busy"},{"localReadBusy",true}};
@@ -3289,7 +3297,9 @@ inline Json retainedFirstProof(const std::filesystem::path& output){
     Harness h(output,context,true,[&]{std::lock_guard lock(gate);return admission();},[&](Json&,unsigned){std::lock_guard lock(gate);actual::g_deckyMirrorBroker.connected=true;},{},[&]{if(healthFaultEntered)++loopsAfterHealthFault;},{},
         [&]{++healthReads;if(holdHealth){healthHeld=true;const auto end=GetTickCount64()+1500;while(holdHealth&&GetTickCount64()<end)Sleep(1);healthHeld=false;}
             if(throwHealth.exchange(false)){healthFaultEntered=true;throw std::bad_alloc();}
-            std::lock_guard lock(gate);const auto result=health();lastHealthConnected=result.connected&&!result.paused;return result;},[&](auto){++steps;return Json{{"ok",false},{"mutated",false},{"reason","inert-unexpected-recovery"}};},{},
+            std::lock_guard lock(gate);const auto result=health();lastHealthConnected=result.connected&&!result.paused;
+            if(queuedPeerLost&&result.required&&!result.paused&&!result.connected&&result.reason=="authenticated-peer-missing")queuedLossObserved=true;
+            return result;},[&](auto){++steps;return Json{{"ok",false},{"mutated",false},{"reason","inert-unexpected-recovery"}};},{},
         [&](const auto& state){std::lock_guard lock(gate);actual::actualRuntimeChanged(state);},actual::scopeFixtureWatch);
     actual::runtime=&h.runtime;need(h.runtime.setEnabled(true),"first-proof-runtime-enabled");
     need(waitFor([&]{return h.runtime.snapshot().phase=="frontend-attached"&&h.burstDone.load();}),"first-proof-retained-binding-accepted");
@@ -3316,7 +3326,7 @@ inline Json retainedFirstProof(const std::filesystem::path& output){
     need(queueRows.size()==33&&queueRows.front().at("source")=="probe-result","queue-observation-records-existing-probe-and-open-events");
     for(unsigned i=0;i<32;++i){const auto& row=queueRows.at(i);
         need(row.at("attempted")==true&&row.at("readInFlight")==true&&row.at("readSlotWaitMs").is_number_unsigned()&&
-             row.at("readSlotWaitMs")<=(runRetainedLocalBusyProbe?500u:1u)&&!row.contains("runId"),"accepted-inflight-queue-diagnostic-is-bounded");
+             row.at("readSlotWaitMs")<=(runRetainedLocalBusyProbe?500u:debounce)&&!row.contains("runId"),"accepted-inflight-queue-diagnostic-is-bounded");
         if(i>0)need(row.at("readCoalesced")==true,"repeated-hints-observe-the-same-queued-slot");
     }
     need(queueRows.back().at("attempted")==false&&!queueRows.back().contains("readSlotWaitMs"),"retired-run-logs-no-queue-observation");
@@ -3417,7 +3427,42 @@ inline Json retainedFirstProof(const std::filesystem::path& output){
     const auto jointCpu=shared.diagnosticDeckyWorkerCpu();
     need(jointCpu&&jointCpu->id==sharedCpu->id&&jointCpu->birth==sharedCpu->birth&&jointCpu->cssDemand&&
         jointCpu->kernel>=sharedCpu->kernel&&jointCpu->user>=sharedCpu->user,"shared-mode-cpu-labels-joint-demand");
+    Json queuedLoss;
+    if(!runRetainedLocalBusyProbe){
+        readPhase=0;
+        const auto session=actual::observedSession;
+        need(shared.requestRefresh(session,false)&&waitFor([&]{return shared.snapshot(session).value("deckyClientVerified",false);}),
+            "queued-loss-initial-page-proof");
+        std::uint64_t initial=0,published=0;unsigned long long peer=0;
+        (void)actual::Modes::readSnapshot(&shared,session,nullptr,&initial,nullptr,&peer);
+        need(initial&&peer,"queued-loss-initial-authenticated-revision");
+        Json hints=Json::array();
+        {
+            std::lock_guard lock(gate);actual::diagnosticCapture=&hints;
+            struct ResetCapture{~ResetCapture(){actual::diagnosticCapture=nullptr;}}resetCapture;
+            const auto run=actual::g_deckyMirrorBroker.bootstrap()["runId"];
+            const auto readsBeforeHints=reads.load();
+            for(const auto* reason:{"qam-open","probe-result"})
+                actual::deckySidebarOwnedBindingDiagnostic({{"bootstrapStage","connection-check"},{"reason",reason},{"runId",run}});
+            need(hints.size()==2&&reads==readsBeforeHints&&!hints.at(0).at("readInFlight").get<bool>()&&
+                !hints.at(1).at("readInFlight").get<bool>()&&hints.at(1).at("readCoalesced")==true&&
+                hints.at(0).at("connectionRequested")==true&&hints.at(1).at("attempted")==true&&
+                hints.at(1).at("readSlotWaitMs").get<DWORD>()>0,"queued-loss-both-hints-share-not-yet-dispatched-slot");
+            actual::g_deckyMirrorBroker.connected=false;queuedPeerLost=true;
+        }
+        need(waitFor([&]{const auto mode=actual::Modes::readSnapshot(&shared,session,nullptr,&published,nullptr,&peer);
+            return published>initial&&peer==0&&mode.value("deckyClientVerified",false);}),"queued-loss-fresh-verified-page-with-no-authenticated-revision");
+        need(waitFor([&]{return queuedLossObserved.load();}),"queued-loss-runtime-consumes-missing-peer");
+        queuedLoss={{"hints",hints},{"publication",published},{"peerRevision",peer},{"stablePublications",queuedLossPublications.load()}};
+    }
     h.runtime.setEnabled(false);h.runtime.shutdown();const auto returned=h.client->snapshot();
+    if(!queuedLoss.is_null()){
+        const auto reconnect=std::find_if(h.globalRecoveryLog.begin(),h.globalRecoveryLog.end(),[](const auto& row){
+            return row.value("stage",std::string{})=="reconnect"&&row.value("reason",std::string{})=="authenticated-peer-missing";
+        });
+        need(reconnect!=h.globalRecoveryLog.end(),"queued-loss-runtime-selects-reconnect");
+        queuedLoss["recovery"]=*reconnect;std::cout<<"QAM_QUEUED_PEER_LOSS "<<queuedLoss.dump()<<std::endl;
+    }
     need(!shared.diagnosticDeckyWorkerCpu(),"CSS-only-worker-not-sampled-as-Decky-demand");
     need(!h.runtime.requestConnectionCheck(true),"OFF-publication-cannot-wake-retired-health-intent");
     need(!actual::g_steamModeObserver.requestConnectionRefresh(actual::observedSession),"OFF-connection-refresh-cannot-start-new-read-even-while-CSS-remains-ON");
@@ -3868,13 +3913,17 @@ inline Json offlineIdentity(const std::filesystem::path& output){
     need(!worker::parse(plan.request.dump()).liveUiAccount,"online-retains-original-registry-contract");
     actual::observedSession.account=0;
     const auto beforeNewDocument=actual::refreshes;
+    const auto stoppedBefore=actual::brokerStops;
+    // Only Runtime's validated worker packet can authorize identity recovery.
     actual::deckySidebarOwnedBindingDiagnostic({{"bindingPacketKind","result"},{"reason","mirror-bootstrap-session-changed"},{"mutated",false}});
-    need(actual::refreshes==beforeNewDocument+1,"offline-new-document-reloads-current-proof-without-replaying-writes");
+    need(actual::refreshes==beforeNewDocument&&actual::brokerStops==stoppedBefore,
+        "presentation-result-cannot-refresh-offline-proof-or-retire-broker");
     actual::deckySidebarOwnedBindingDiagnostic({{"bindingPacketKind","result"},{"reason","mirror-bootstrap-session-changed"},{"mutated",nullptr}});
-    need(actual::refreshes==beforeNewDocument+1,"uncertain-reply-does-not-open-offline-proof-retry");
-    const auto stoppedBefore=actual::brokerStops,refreshBefore=actual::refreshes;
+    need(actual::refreshes==beforeNewDocument&&actual::brokerStops==stoppedBefore,
+        "uncertain-presentation-result-cannot-retry-offline-proof");
     actual::deckySidebarOwnedBindingDiagnostic({{"bootstrapStage","failed"},{"reason","mirror-bootstrap-account-changed"}});
-    need(actual::brokerStops==stoppedBefore+1&&actual::refreshes==refreshBefore+1,"actual-owner-revokes-old-broker-and-refreshes");
+    need(actual::brokerStops==stoppedBefore&&actual::refreshes==beforeNewDocument,
+        "presentation-account-fault-cannot-retire-broker-or-refresh");
     need(ymcc::deckysidebar::recoverableWatchFailure("mirror-bootstrap-account-changed"),"account-recovery-admitted");
     // Keep the original offline-consumer ID while alternating current accounts
     // and online/offline registry signals. PID/birth are memory observations;
@@ -3956,7 +4005,16 @@ inline Json offlineIdentity(const std::filesystem::path& output){
     const auto usable=admittedHealth();need(usable.connected&&usable.reason=="sidebar-native-confirmed-official-backend-unavailable","current-native-sidebar-proof-avoids-ui-recovery");
     need(recovery.observe(10001,usable)==Window::Action::recovered,"native-ready-sidebar-finishes-heavy-recovery");
     actual::observedMode["deckyHooksInstalled"]=false;need(!admittedHealth().connected,"native-proof-cannot-hide-lost-ui-hooks");actual::observedMode["deckyHooksInstalled"]=true;
-    actual::g_deckyMirrorBroker.connected=false;need(!admittedHealth().connected,"native-proof-cannot-hide-lost-current-peer");actual::g_deckyMirrorBroker.connected=true;
+    actual::g_deckyMirrorBroker.connected=false;
+    const auto lostPeer=admittedHealth();
+    need(!lostPeer.connected,"native-proof-cannot-hide-lost-current-peer");
+    // Win5 172812: frontend readiness is not proof of an authenticated peer.
+    need(lostPeer.required&&!lostPeer.paused&&!lostPeer.transportConnected&&
+        lostPeer.reason=="authenticated-peer-missing","recorded-ready-client-without-peer-is-an-admitted-outage");
+    Window lostPeerEpisode;
+    need(lostPeerEpisode.observe(10002,lostPeer)==Window::Action::reconnect&&lostPeerEpisode.episode()==1,
+        "recorded-ready-client-without-peer-selects-reconnect-first");
+    actual::g_deckyMirrorBroker.connected=true;
     actual::observedMode["deckyClientConnected"]=false;need(!admittedHealth().connected,"native-proof-cannot-hide-expired-opening");actual::observedMode["deckyClientConnected"]=true;
     auto lightIdle=actual::actualConnectionHealth();const auto lightAt=actual::refreshes;
     actual::fixedTick=1500000;lightIdle();for(unsigned repeat=0;repeat<1000;++repeat)lightIdle();

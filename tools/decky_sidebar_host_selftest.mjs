@@ -168,7 +168,7 @@ await check('same PID and birth with a new native lease rejects an old sidebar r
  assert.equal(accepted.ok,true);assert.equal(f.counts.saves,0);assert.equal(f.counts.inputSaves,1);assert.equal(f.state.input.outputTarget.persona,'elite');f.stop();
 });
 await check('pending shared recognition rejects game-dependent controls while pure monitor and audio remain usable',async()=>{
- const f=await fixture();f.ready();const old=await f.read();f.state.gameCurrent=false;
+ const f=await fixture(seed(),{scopedAudioPower:true});f.ready();const old=await f.read();f.state.gameCurrent=false;
  for(const [command,args] of [['performance.setControls',{patch:{tdp:25}}],['game.setField',{field:'padPersona',value:'elite'}],['game.setField',{field:'profile',value:'global'}],['game.setField',{field:'speedFactor',value:'2'}],['game.setField',{field:'trainer',value:'launch'}],['game.setField',{field:'losslessScaling',value:'on'}],['frame.setField',{field:'acFps',value:'45'}]]){
   const r=await f.request(command,args,old);assert.equal(r.ok,false,command+':'+JSON.stringify(args));
  }
@@ -502,7 +502,7 @@ await check('native target becomes pending during an awaited power read and canc
 
 await check(readinessCase,async()=>{
  for(const hasGame of confirmedEmptyOnly?[false]:[true,false]){
-  const f=await fixture();
+  const f=await fixture(seed(),{scopedAudioPower:true});
   const diagnostic=diagnoseReadinessTail?{checkpoints:[],globalAdmissionFailure:null,tailError:null}:null;
   let admissionError;
   try{
@@ -869,7 +869,7 @@ async function checkRetiredInitialReads(){
   const gate=new Promise(resolve=>release=resolve);
   const losslessGate=new Promise(resolve=>releaseLossless=resolve);
   const hold=async at=>{if(at===stage&&held){held=false;entered++;await gate;return originalPower;}};
-  const f=await fixture(seed(),{readHooks:{power:()=>hold('power'),powerSource:async()=>{sourceCalls++;await hold('powerSource');},lossless:()=>losslessGate,losslessProgram:()=>losslessGate}});
+  const f=await fixture(seed(),{scopedAudioPower:true,readHooks:{power:()=>hold('power'),powerSource:async()=>{sourceCalls++;await hold('powerSource');},lossless:()=>losslessGate,losslessProgram:()=>losslessGate}});
   const packets=()=>f.replies.filter(x=>x.message.type==='snapshot');
   try{
    originalPower=structuredClone(f.state.power);f.ready();await flush();const demand=f.read();await flush();

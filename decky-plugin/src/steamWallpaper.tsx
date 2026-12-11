@@ -37,16 +37,17 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
     fallbackReceipts={count:0,limit:16,end:'video-fallback-trace-limit'},
     foregroundRecoveryProbes={count:0,limit:16,end:'foreground-recovery-probe-trace-limit'},
     foregroundRecoveryReceipts={count:0,limit:16,end:'foreground-recovery-trace-limit'},
-    foregroundVideoReceipts={count:0,limit:16,end:'foreground-recovery-video-trace-limit'};
+    foregroundVideoReceipts={count:0,limit:16,end:'foreground-recovery-video-trace-limit'},
+    preparationReceipts={count:0,limit:24,end:'video-preparation-trace-limit'};
   // Foreground checks can fill their lane without hiding the actual outcome.
   // On the next hint after five minutes, renew both budgets without a timer.
   const recoveryTraceWindowMs=5*60_000;
-  let foregroundTraceWindow=traceStarted,fallbackTraceWindow=traceStarted;
+  let foregroundTraceWindow=traceStarted,fallbackTraceWindow=traceStarted,preparationTraceWindow=traceStarted;
   const trace=(stage:string,detail:Record<string,unknown>={})=>{
     // Card changes cannot exhaust the foreground-loss or wake receipt lanes.
     const lane=stage==='background'?foregroundLosses:stage==='playback-failed'?failures:stage==='video-recovery'?recoveries:stage==='video-recovery-ready'?wakeReceipts:
       stage==='foreground-recovery-recheck'||stage==='foreground-recovery-skipped'?foregroundRecoveryProbes:
-      stage.startsWith('video-fallback-')?fallbackReceipts:
+      stage.startsWith('video-fallback-')?fallbackReceipts:stage==='video-preparing'?preparationReceipts:
       stage.startsWith('foreground-recovery-video-')?foregroundVideoReceipts:
       stage.startsWith('foreground-recovery-')?foregroundRecoveryReceipts:ordinary;
     const {limit}=lane;if(lane.count>=limit)return;const ordinal=++lane.count;
@@ -66,7 +67,7 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
   const retiredStateOwners=new Set<string>();
   const withdrawnReadyOwners=new Set<string>();
   let wakeReceipt:{owner:object;appId:string;started:number}|null=null;
-  let foregroundRecovery:{started:number;hintRevision?:number;seq?:number;owner?:object;videoStage?:'accepted'|'revealed'}|null=null;
+  let foregroundRecovery:{started:number;hintRevision?:number;seq?:number;owner?:object;videoStage?:'accepted'|'revealed';preparing?:true}|null=null;
   const endForegroundRecovery=(reason:'route-inactive'|'selection-replaced')=>{
     const receipt=foregroundRecovery;foregroundRecovery=null;
     if(receipt?.seq!==undefined)trace('foreground-recovery-ended',{seq:receipt.seq,hintRevision:receipt.hintRevision,reason});
@@ -151,7 +152,7 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
       if(!visible)endForegroundRecovery('route-inactive');
       else if(foregroundRecovery.owner&&foregroundRecovery.owner!==owner)endForegroundRecovery('selection-replaced');
       else if(foregroundRecovery.seq===undefined||same){
-        if(!contextPending){foregroundRecovery.seq=currentSeq;foregroundRecovery.owner=owner;foregroundRecovery.videoStage=undefined;}
+        if(!contextPending){foregroundRecovery.seq=currentSeq;foregroundRecovery.owner=owner;foregroundRecovery.videoStage=undefined;foregroundRecovery.preparing=undefined;}
         trace('foreground-recovery-context',{appId:selection.appId,seq:currentSeq,sent:!contextPending,hintRevision:foregroundRecovery.hintRevision});
       }else endForegroundRecovery('selection-replaced');
     }
@@ -169,6 +170,10 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
     foregrounds.set(doc,next);activeForegrounds.add(next);return next;
   };
   if(host.document?.defaultView)foregroundFor(host.document);
+  const menuForegroundCheck=()=>{
+    if(disposed||!transportAvailable||host.__YMCC_DECKY_MIRROR__?.revoked===true)return;
+    (owners.get(currentOwner)?.foreground??foregrounds.get(host.document))?.recheckAfterMenuOpen();
+  };
   function Surface(props:any){
     const players=React.useRef(null);const output=React.useRef(null);const root=React.useRef(null);const owner=React.useRef({}).current;const [,update]=React.useState(0);const [visible,setVisible]=React.useState(false);const admitted=React.useRef(false);const [surface,setSurface]=React.useState(null);const inView=React.useRef(false);const [viewport,setViewport]=React.useState(null);const imageNode=React.useRef(null);const [imageReady,setImageReady]=React.useState(null);
     const bindOutput=React.useCallback((node:HTMLDivElement|null)=>{output.current=node;rememberWallpaperDom(node);},[]);
@@ -418,6 +423,16 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
         trace('playback-failed',{appId:failed.appId,seq:failed.contextSeq,sent,...(temporary?{temporary:true}:{})});return sent;
       },{
         entrance,allowed:()=>admitted.current,presented:(shown,timing)=>noteVideoReveal(shown,owner,timing),
+        preparing:shown=>{
+          if(disposed||!enabled||!admitted.current||!currentVisible||currentOwner!==owner||shown.contextSeq!==currentSeq||shown.appId!==current?.appId)return;
+          const now=traceNow(),receipt=foregroundRecovery;
+          if(now-preparationTraceWindow>=recoveryTraceWindowMs){preparationTraceWindow=now;preparationReceipts.count=0;}
+          trace('video-preparing',{appId:shown.appId,seq:shown.contextSeq,reducedPlayback:shown.entry.reducedPlayback===true});
+          if(receipt&&receipt.owner===owner&&receipt.seq===shown.contextSeq&&!receipt.preparing){
+            receipt.preparing=true;
+            trace('foreground-recovery-video-preparing',{seq:shown.contextSeq,hintRevision:receipt.hintRevision,sinceHintMs:Math.round(now-receipt.started)});
+          }
+        },
         observeComposition:renewed=>!renewed&&reserveComposition()||!!foregroundRecovery&&foregroundRecovery.owner===owner&&foregroundRecovery.seq===currentSeq&&foregroundRecoveryReceipts.count<foregroundRecoveryReceipts.limit||
           !!fallbackReceipt?.originalId&&fallbackReceipt.seq===currentSeq&&frame?.entry?.assetId===fallbackReceipt.originalId&&fallbackReceipts.count<fallbackReceipts.limit,
         composited:(shown,{sinceRevealMs,presentedFrames})=>{
@@ -473,6 +488,7 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
     for(const listener of [...listeners])cleanup(listener);
     cleanup(offExtra);cleanup(offConnection);cleanup(offRetry);
     if(bootstrapInstalled)cleanup(()=>host.removeEventListener('ymcc-decky-bootstrap',bootstrap));
+    if(bootstrapInstalled)cleanup(()=>host.removeEventListener('ymcc-decky-connection-check',menuForegroundCheck));
     for(const {path,patch} of patches)cleanup(()=>routerHook.removePatch(path,patch));patches.length=0;
     listeners.clear();owners.clear();roots.clear();
     cleanup(()=>client.setPassiveDemand('wallpaper',false));
@@ -517,7 +533,8 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
         foregroundRecoveryProbes.count=foregroundRecoveryReceipts.count=foregroundVideoReceipts.count=0;
       }
       if(hintRevision!==undefined&&!owners.size)for(const check of fallbackForegroundHints)check();
-      if((currentVisible&&nativeAdmission&&frame?.entry)||!activeForegrounds.size){
+      const currentSurface=owners.get(currentOwner);
+      if((currentVisible&&nativeAdmission&&frame?.entry&&currentSurface?.visible())||!activeForegrounds.size){
         trace('foreground-recovery-skipped',{hintRevision,reason:activeForegrounds.size?'frame-current':'no-document'});return;
       }
       const recheck=(foreground:WallpaperForeground)=>foreground.recheckFromNativeHint((veto,settled)=>{
@@ -639,7 +656,8 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
     if(wanted&&transportAvailable&&contextPending&&currentVisible&&current&&currentOwner)report(current,currentOwner,true,true);
     syncBootstrapWait();
   };
-  bootstrapInstalled=true;host.addEventListener('ymcc-decky-bootstrap',bootstrap);bootstrap();
+  bootstrapInstalled=true;host.addEventListener('ymcc-decky-bootstrap',bootstrap);
+  host.addEventListener('ymcc-decky-connection-check',menuForegroundCheck);bootstrap();
   const watchHomeMount=(notify:(doc:Document)=>void)=>{normalHomeMounts.add(notify);return()=>normalHomeMounts.delete(notify);};
   const watchForegroundHint=(check:()=>void)=>{fallbackForegroundHints.add(check);return()=>fallbackForegroundHints.delete(check);};
   disposeFallback=installWallpaperRouteFallback({host,react:React,reactDom,ui,routerHook,homeRootClass:classes.homeRoot,Surface,isDisposed:()=>disposed,trace,watchHomeMount,watchForegroundHint});

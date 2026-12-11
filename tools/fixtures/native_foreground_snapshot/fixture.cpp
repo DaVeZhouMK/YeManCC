@@ -399,7 +399,7 @@ static std::string reply;
 static bool runOk=true;
 static DWORD runExit=0;
 static std::vector<std::wstring> commands;
-static bool hidHideRun(const std::wstring& command,std::string* output=nullptr,DWORD* exitCode=nullptr){
+static bool hidHideRun(const std::wstring& command,std::string* output=nullptr,DWORD* exitCode=nullptr,ULONGLONG=0){
     commands.push_back(command);
     if(exitCode)*exitCode=runExit;
     if(output){
@@ -495,7 +495,17 @@ static bool createProcess(const wchar_t*,wchar_t*,void*,void*,BOOL,DWORD flags,v
 }
 }
 static void msiNativeForegroundSettleHelperDiagnosticLocked(DWORD){++settles;}
-static void msiNativeForegroundReceipt(const char*,const char*){++receipts;}
+enum class MsiNativeForegroundHelperReceipt { LeaseOwner, NoAttempt };
+static void msiNativeForegroundReceipt(const char*,const char*,const char* = nullptr,
+        MsiNativeForegroundHelperReceipt = MsiNativeForegroundHelperReceipt::LeaseOwner){++receipts;}
+static bool msiNativeForegroundSummonTerminalVeto(const MsiNativeForegroundLease&){return unexercisedDependency<bool>("summon terminal veto");}
+static bool msiNativeForegroundStartupReturnCurrentLocked(){return unexercisedDependency<bool>("startup return context");}
+static bool msiNativeForegroundStartupVirtualWorkHasPriorityLocked(){return unexercisedDependency<bool>("startup virtual priority");}
+static bool nativeForegroundRogCurrentXusbTargets(const std::string&,std::vector<std::string>&){return unexercisedDependency<bool>("current root targets");}
+static std::vector<std::wstring> msiForegroundIsolationLocations(const std::string&){return unexercisedDependency<std::vector<std::wstring>>("root locations");}
+namespace ymcc::msi {
+static bool samePhysicalLocation(const std::vector<std::wstring>&,const std::vector<std::wstring>&){return unexercisedDependency<bool>("root location comparison");}
+}
 static bool msiNativeForegroundLeaseCurrent(){return true;}
 static bool nativeDesktopMouseLateRefreshCurrent(const MsiNativeForegroundLease&){return unexercisedDependency<bool>("late desktop refresh admission");}
 static bool msiPostHideContextCurrentLocked(){return unexercisedDependency<bool>("post-hide admission");}

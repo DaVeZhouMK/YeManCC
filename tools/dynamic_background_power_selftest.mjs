@@ -14,7 +14,7 @@ const dynamic = process.env.YMCC_DYNAMIC_BACKGROUND_TEST_BEFORE
   ? fs.readFileSync(process.env.YMCC_DYNAMIC_BACKGROUND_TEST_BEFORE, 'utf8') : read('src/bridge/dynamicBackground.ts');
 const { code } = transformSync([
   pick(ui, 'type DynamicBackgroundWritePower', 'export function setUiWallpaperPosition'),
-  pick(view, 'const dynamicToggleBusy', 'const videoBatteryPauseBusy'),
+  pick(view, 'const dynamicToggleBusy', 'async function onVideoBatteryPauseChange'),
   pick(app, 'function onDynamicBackgroundSettingChanged', 'function onGameRulesChanged'),
   pick(dynamic, 'function sameBackgroundSleep', 'async function refreshDynamicBackgroundImpl'),
 ].join('\n'), { loader: 'ts' });
@@ -151,4 +151,80 @@ for (const mode of ['retired-receipt','native-denied','active-preview','preview-
   if(mode==='preview-deferred')assert(actions.includes('ensure'));
   assert.equal(f.eventsOf('dynamic-background:loaded').length,Number(mode==='active-preview'));
 }
-console.log('DYNAMIC_BACKGROUND_POWER_OK scenarios=14 ports=memory');
+const followups = transformSync([
+  pick(dynamic, 'function sameBackgroundSleep', 'async function withBackgroundPower'),
+  pick(app, 'function onGameRulesChanged', 'function startDynamicBackgroundWatch'),
+].join('\n'), { loader: 'ts' }).code;
+function followupFixture(active = true) {
+  const state = { generation: 4, suspendSerial: 2, observedNotificationSequence: 12, admissionRevision: 0 };
+  const pending = deferred(), media = deferred(), rulesRead = deferred(), writes = [];
+  let timer, reads = 0, gameReads = 0, currentGame = null;
+  const c = {
+    power: state, admitted: true, enabled: true, confirmed: true, backgroundPresentationDisposed: false,
+    dynamicBackgroundGeneration: 0, dynamicBackgroundFollowup: null, dynamicBackgroundNoGameTimer: null,
+    dynamicBackgroundActive: { value: active }, lastDynamicGameIdentity: 'original', lastFixedBackgroundState: { url: 'fixed' },
+    dynamicOriginalFallback: null, sharedMediaDirty: false, DYNAMIC_BACKGROUND_NO_GAME_GRACE_MS: 4000,
+    dynamicBackgroundAllowed: () => c.enabled, getSharedPowerLifecycle: () => c.power,
+    isSharedPowerLifecycleAdmitted: p => !!p && c.admitted, isGameStatusCurrent: () => c.confirmed,
+    isCurrentGameTarget: game => c.confirmed && game === currentGame, getCurrentGame: () => currentGame,
+    window: { setTimeout: cb => { timer = cb; return 1; }, clearTimeout: () => { timer = null; }, dispatchEvent: () => {} },
+    detectGame: () => { ++gameReads; return pending.promise; }, readDynamicGameBackground: () => media.promise,
+    backgroundGet: () => { ++reads; return rulesRead.promise; }, applyBackgroundState: (v, source) => writes.push([v?.url, source]),
+    requestSharedBackgroundRefresh: () => { c.sharedMediaDirty = true; }, console,
+  };
+  vm.runInNewContext(followups, c);
+  return { c, pending, media, rulesRead, writes, counts: () => ({ reads, gameReads }),
+    fire: () => { const cb = timer; timer = null; assert(cb); cb(); },
+    change: patch => { c.power = { ...c.power, ...patch }; }, game: value => { currentGame = value; } };
+}
+{
+  const f = followupFixture(); f.c.lastFixedBackgroundState = null; f.c.onGameRulesChanged();
+  assert.equal(f.counts().reads, 1); f.change({ admissionRevision: 1 }); f.rulesRead.resolve({ url: 'old-rule-read' }); await tick();
+  assert.equal(f.c.lastFixedBackgroundState, null, 'old rule fallback must not borrow coalesced Ready');
+  assert.deepEqual(f.writes, [[undefined, 'fixed']]);
+  assert(f.c.sharedMediaDirty, 'retirement before fanout leaves a fresh read owed');
+}
+{
+  const f = followupFixture(); f.c.lastFixedBackgroundState = null; f.c.onGameRulesChanged();
+  f.change({ publicationRevision: 7 }); f.rulesRead.resolve({ url: 'new-fixed' }); await tick();
+  assert.equal(f.c.lastFixedBackgroundState.url, 'new-fixed'); assert.deepEqual(f.writes.at(-1), ['new-fixed', 'fixed']);
+}
+{
+  const f = followupFixture(); f.c.lastFixedBackgroundState = null; f.change({ scopeReadbackPending: true });
+  f.c.onGameRulesChanged(); assert.equal(f.counts().reads, 0); assert(f.c.sharedMediaDirty);
+  assert.equal(f.c.dynamicBackgroundActive.value, false, 'rule invalidation itself is always immediate');
+}
+{
+  const f = followupFixture(); f.c.onDynamicGameStatus(null); f.change({ observedNotificationSequence: 13 }); f.fire();
+  assert.equal(f.counts().gameReads, 0, 'old grace timer cannot start a fresh read after same-generation Ready');
+  assert.equal(f.c.dynamicBackgroundActive.value, true);
+}
+for (const next of ['power', 'rules', 'unconfirmed', 'unchanged']) {
+  const f = followupFixture(); f.c.onDynamicGameStatus(null); f.fire();
+  assert.equal(f.counts().gameReads, 1);
+  if (next === 'power') f.change({ suspendSerial: 3 });
+  if (next === 'rules') f.c.onGameRulesChanged();
+  if (next === 'unconfirmed') f.c.confirmed = false;
+  const before = f.writes.length;
+  f.pending.resolve(null); await tick();
+  assert.equal(f.writes.length - before, Number(next === 'unchanged'), next);
+  if (next === 'unchanged') assert.equal(f.c.dynamicBackgroundActive.value, false);
+}
+{
+  const f = followupFixture(false); f.c.onDynamicGameStatus(null); assert.equal(f.counts().reads, 1);
+  f.change({ admissionRevision: 1 }); f.rulesRead.resolve({ url: 'old-no-game-read' }); await tick();
+  assert.equal(f.writes.length, 0);
+}
+{
+  const f = followupFixture(false); const game = { pid: 9, processCreated: 'p', path: 'game.exe' };
+  f.game(game); f.c.onDynamicGameStatus(game); f.change({ observedNotificationSequence: 13 });
+  f.media.resolve({ state: { url: 'old-media' } }); await tick();
+  assert.equal(f.c.dynamicBackgroundActive.value, false);
+  assert.deepEqual(f.writes, [['fixed', 'fixed']]);
+}
+{
+  const f = followupFixture(); f.c.lastFixedBackgroundState = null; f.c.onGameRulesChanged();
+  f.c.backgroundPresentationDisposed = true; f.rulesRead.resolve({ url: 'disposed' }); await tick();
+  assert.equal(f.c.lastFixedBackgroundState, null); assert.equal(f.c.sharedMediaDirty, false);
+}
+console.log('DYNAMIC_BACKGROUND_POWER_OK scenarios=25 ports=memory');

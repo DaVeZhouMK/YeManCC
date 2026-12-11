@@ -44,9 +44,10 @@ const identity = (info: UpdateInfo) => info.version + ':' + info.sha256.toUpperC
  * manager. No installation API is available in this dependency contract. */
 export function createUpdatePredownloadScheduler(deps: PredownloadDependencies): UpdatePredownloadProvider & {
   start(): void; stop(): void; wake(recover?: boolean): void; wakeInitialization(): void;
-  invalidateCache(): void; progress(): void; run(): Promise<void>;
+  hasEnabledPolicy(): boolean; invalidateCache(): void; progress(): void; run(): Promise<void>;
 } {
   let policy: PredownloadPolicy | null = null, loading: Promise<void | 'retired'> | null = null;
+  let writingPolicy = false, policyReadbackOwed = false;
   let ended = false, running = false, started = false, timer: unknown = null;
   let verified = '', probed = '', verifiedAt = 0, revision = 0, lastRecovery = -Infinity;
   // A loaded policy does not prove that Native transfer state was recovered.
@@ -74,9 +75,14 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
     clearTimer();
     timer = deps.timer(() => { timer = null; void run(); }, ms);
   }
+  const canReadBackPolicy = () => deps.canInitialize?.() !== false && deps.captureWritePermit?.() !== null;
   function scheduleNext() {
     if (ended || !started) return;
-    if (!policy) { arm(); return; } // An unknown policy still needs recovery.
+    if (!policy) {
+      if (policyReadbackOwed && !canReadBackPolicy()) clearTimer();
+      else arm();
+      return;
+    }
     if (!managerInitialized) {
       if (deps.canInitialize?.() === false) clearTimer();
       else arm();
@@ -129,6 +135,7 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
       quietUntil = Math.max(quietUntil, Math.min(deps.now() + 600000, Number(saved.cacheQuietUntil) || 0));
       next.nextCheckAt = Math.max(next.nextCheckAt, quietUntil);
       policy = next;
+      policyReadbackOwed = false;
       publish({ phase: saved.enabled ? 'waiting' : 'paused', message: saved.enabled ? '等待后台检查更新' : '后台预下载已关闭' });
     })().finally(() => { loading = null; });
     return await loading;
@@ -173,7 +180,7 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
     } else if (!running) arm(1000);
   }
   async function run() {
-    if (ended || running) return;
+    if (ended || running || writingPolicy || policyReadbackOwed && !canReadBackPolicy()) return;
     running = true;
     const runRevision = revision;
     let retryRetiredRead = false;
@@ -187,7 +194,7 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
     };
     try {
       if (await load() === 'retired') { retryRetiredRead = true; return; }
-      if (ended || !policy) return;
+      if (ended || !policy || runRevision !== revision) return;
       if (!managerInitialized) {
         if (deps.canInitialize?.() === false) return;
         currentPower = deps.capturePolicyScope?.() ?? (() => true);
@@ -322,21 +329,34 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
   }
   return {
     async read() { await load(); return { ...state }; },
-    async setEnabled(enabled) {
-      const permit = deps.captureWritePermit?.();
+    async setEnabled(enabled, originalPermit) {
+      const permit = originalPermit ?? deps.captureWritePermit?.();
       const expired = () => ended || permit === null || permit?.current() === false;
       if (expired()) throw Error('电源状态已变化，后台更新开关未确认');
       await load();
       if (expired()) throw Error('电源状态已变化，后台更新开关未确认');
-      const saved = await deps.setEnabled(enabled, permit ?? undefined);
-      if (expired()) throw Error('电源状态已变化，后台更新开关未确认');
-      if (saved.enabled !== enabled) throw Error('后台更新开关保存回读不一致');
-      revision++;
-      policy = saved;
-      publish({ phase: enabled ? 'waiting' : 'paused', message: enabled ? '已启用后台预下载' : '后台预下载已关闭，下载缓存已保留' });
-      if (!enabled) { await deps.cancel(); scheduleNext(); }
-      else { policy.nextCheckAt = 0; arm(1000); }
-      return { ...state };
+      if (writingPolicy) throw Error('后台更新开关保存中');
+      writingPolicy = true;
+      const writingRevision = ++revision;
+      let confirmed = false;
+      try {
+        const saved = await deps.setEnabled(enabled, permit ?? undefined);
+        if (expired() || writingRevision !== revision) throw Error('电源状态已变化，后台更新开关未确认');
+        if (saved.enabled !== enabled) throw Error('后台更新开关保存回读不一致');
+        confirmed = true;
+        policy = saved;
+        publish({ phase: enabled ? 'waiting' : 'paused', message: enabled ? '已启用后台预下载' : '后台预下载已关闭，下载缓存已保留' });
+        if (!enabled && !expired() && writingRevision === revision) await deps.cancel();
+        if (enabled && policy === saved) policy.nextCheckAt = 0;
+        return { ...state };
+      } finally {
+        writingPolicy = false;
+        // A rejected or retired receipt does not prove the durable write failed.
+        // Forget the cached policy; recover via a fresh read, never replay the write.
+        if (!confirmed && !ended) { policy = null; policyReadbackOwed = true; }
+        if (confirmed && !enabled || !canReadBackPolicy()) scheduleNext();
+        else arm(1000);
+      }
     },
     subscribe(listener) { listeners.add(listener); listener({ ...state }); return () => { listeners.delete(listener); }; },
     start() { if (started || ended) return; started = true; arm(15000); },
@@ -347,13 +367,14 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
       arm(1000);
     },
     wakeInitialization() {
-      if (!managerInitialized && deps.canInitialize?.() !== false) arm(1000);
+      if ((!managerInitialized || !policy) && deps.canInitialize?.() !== false) arm(1000);
     },
     invalidateCache() {
       revision++; quietUntil = deps.now() + 600000; verified = ''; probed = ''; verifiedAt = 0; policy = null;
       publish({ phase: 'waiting', version: '', percent: 0, message: '正在刷新更新缓存状态' });
       arm(30000);
     },
+    hasEnabledPolicy: () => !writingPolicy && policy?.enabled === true,
     progress, run,
   };
 }

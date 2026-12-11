@@ -45,7 +45,7 @@ static void advanceArchive(ULONGLONG until){
   at(until);
 }
 static void replayArchivedWakeOrder(const char* label,const char* raw,unsigned eventCount,AmdVeto veto=AmdVeto::None,
-                                    bool entryFailureEnabled=true,bool firstExitOnly=false){
+                                    bool entryFailureEnabled=true,bool firstExitOnly=false,bool missingSecondEntry=false){
  const auto archived=json::parse(raw);
  baseCycle(false,true,false);g_sgRetrySleepTimeout=false;g_sgRetryEntryFailure=entryFailureEnabled;
  joinInjectSuspendOnDispatch=joinInjectManualOnDispatch=false;
@@ -59,7 +59,9 @@ static void replayArchivedWakeOrder(const char* label,const char* raw,unsigned e
   }
  };
  ULONGLONG cutoff=0;
+ unsigned omittedEntries=0;
  for(const auto& event:archived.at("events")){
+  if(missingSecondEntry&&event.value("id",0)==506&&event.value("eventAtMs",0)==4060000){++omittedEntries;continue;}
   const auto tick=event.at("atMs").get<ULONGLONG>();
   if(firstExitOnly&&!edges.empty()&&edges.back().value("event",0)==507){cutoff=tick;break;}
   ++observed;
@@ -121,6 +123,8 @@ static void replayArchivedWakeOrder(const char* label,const char* raw,unsigned e
    <<" budget="<<g_sgAutomaticSleepBudget.requests()<<"\n";
   check(observed==eventCount&&requestCount==expected&&expected==0&&g_sgAutomaticSleepBudget.requests()==0&&entriesClaimedByMockRequest.empty(),
        "short Intel wakes consumed the unexpected-wake budget with independent entry repair disabled");
+  std::cout<<"ARCHIVED_WAKE "<<json({{"selector",label},{"events",observed},{"requests",requestCount},
+      {"historicalExpected",expected},{"independentEntryFailureEnabled",false},{"realSleep",false}}).dump()<<"\n";
   return;
  }
  json dispatchFacts=json::array(),callsByKind=json::object();
@@ -141,6 +145,15 @@ static void replayArchivedWakeOrder(const char* label,const char* raw,unsigned e
      key=="user-initiated-sleep"||key=="internal-sleep-506")dispatchFacts.push_back({key,value});
  }
  check(!haveRoute&&correlatedCalls==requestCount,"archive sender receipts do not reconcile with counted API terminal");
+ if(missingSecondEntry){
+  std::cout<<"ARCHIVED_AMD_MISSING_SECOND_506 "<<json({{"events",observed},{"omittedEntries",omittedEntries},
+      {"callsByKind",callsByKind},{"requests",requestCount},{"budget",g_sgAutomaticSleepBudget.requests()},
+      {"entriesClaimedByMockRequest",entriesClaimedByMockRequest},{"realSleep",false}}).dump()<<"\n";
+  check(observed==eventCount&&omittedEntries==1&&requestCount==1&&callsByKind.value("unexpected-wake",0U)==1&&
+        g_sgAutomaticSleepBudget.requests()==1&&entriesClaimedByMockRequest.empty(),
+        "AMD missing original second 506 must not grant a second Windows call");
+  return;
+ }
  if(firstExitOnly){
   check(!edges.empty(),"isolated Intel replay lost the first exit edge");
   const auto& firstExit=edges.back();
@@ -162,24 +175,38 @@ static void replayArchivedWakeOrder(const char* label,const char* raw,unsigned e
         "Intel first reason-5 exit did not independently reach exactly one short-entry mock request");
   return;
  }
- std::cout<<"ARCHIVED_WAKE "<<json({{"selector",label},{"events",observed},{"requests",requestCount},{"historicalExpected",expected},{"recoveries",resumeCount},
+ const bool intel=std::string_view(label)=="archived-intel-usb4-order";
+ std::cout<<(intel?"ARCHIVED_INTEL_COMBINED ":"ARCHIVED_WAKE ")<<json({{"selector",label},{"events",observed},{"requests",requestCount},{"historicalExpected",expected},{"recoveries",resumeCount},
    {"ageTrace",ageTrace},{"holdsAndEdges",edges},{"dispatchFacts",dispatchFacts},{"callsByKind",callsByKind},
    {"entriesClaimedByMockRequest",entriesClaimedByMockRequest},{"independentEntryFailureEnabled",entryFailureEnabled},
    {"independentTimeoutEnabled",false},{"realSleep",false}}).dump(-1,' ',true)<<"\n";
- if(std::string_view(label)=="archived-intel-usb4-order")
-  check(callsByKind.value("entry-failure",0U)==requestCount,"short Intel replay called sleep outside its independent short-entry repair");
+ if(intel){
+  std::vector<std::pair<ULONGLONG,ULONGLONG>> shortEntries;
+  for(const auto& [key,value]:facts)
+   if(key=="s0-wake-message"&&value.value("reason",-1)==5&&value.value("entryFailure",false))
+    shortEntries.emplace_back(value.value("attemptFileTime100ns",0ULL),value.value("eventFileTime100ns",0ULL));
+  const auto stamp=[](ULONGLONG ms){return epoch+ms*10000ULL;};
+  const std::vector<std::pair<ULONGLONG,ULONGLONG>> expectedShortEntries{
+    {stamp(74000),stamp(81000)},{stamp(102000),stamp(109000)}};
+  check(observed==eventCount&&expected==0&&requestCount==2&&callsByKind.value("entry-failure",0U)==2&&
+        shortEntries==expectedShortEntries&&entriesClaimedByMockRequest.size()==1&&
+        entriesClaimedByMockRequest.at(0).value("eventAtMs",0)==89000,
+        "Intel combined replay must send only the two independently qualified short-entry repairs");
+  return;
+ }
  check(observed==eventCount&&requestCount==expected,"joined field replay differs from original expected requests");
 }
 static void joinArchivedAmdOrder(){
  replayArchivedWakeOrder("archived-amd-usb4-order",originalFieldArchive0,50);
+ replayArchivedWakeOrder("archived-amd-usb4-order",originalFieldArchive0,49,AmdVeto::None,true,false,true);
  for(const auto veto:{AmdVeto::New506,AmdVeto::New507,AmdVeto::Suspend,AmdVeto::Button})
   replayArchivedWakeOrder("archived-amd-usb4-order",originalFieldArchive0,50,veto);
  passed("archived-amd-usb4-delivery-order-through-actual-coordinator");
 }
 static void joinArchivedIntelOrder(){
  // The historical 120-second-only contract and the combined current-policy run are different tests.
- // Keep the historical total assertion visible in the combined replay. Archive events can become
- // feedback for mocked requests, so the combined result is not an old-build field reconstruction.
+ // Preserve the historical zero-call check in the disabled arm. Later rows may become feedback
+ // for mocked calls in the enabled arm, so it is not an old-build field reconstruction.
  replayArchivedWakeOrder("archived-intel-usb4-order",originalFieldArchive3,21,AmdVeto::None,false);
  replayArchivedWakeOrder("archived-intel-usb4-order",originalFieldArchive3,7,AmdVeto::None,true,true);
  replayArchivedWakeOrder("archived-intel-usb4-order",originalFieldArchive3,21);
@@ -277,8 +304,9 @@ static void replayArchivedG3E(bool forwardedBeforeExit){
   {"holdsAndEdges",edges},{"wakeFacts",wakeFacts},{"suspendReceiptTime",boundary.fileTime100ns},
   {"suspendTimeBasis",forwardedBeforeExit?"archive-steam-boundary-projected-as-native-ingress":"archived-ui-observation-only"},
   {"kernelWakePosts",joinKernelS0Posts-initialPosts}}).dump(-1,' ',true)<<"\n";
- check(forwardedBeforeExit||receiptVeto,"G3E window projection lost precise veto provenance");
- check(observed==7&&admitted&&age==(wake-normalized)/10000ULL&&requestCount==expected&&resumeCount==0,
+ check(forwardedBeforeExit ? boundary.fileTime100ns<wake&&!receiptVeto : boundary.fileTime100ns>wake&&receiptVeto,
+       "G3E did not preserve the original wake versus exact suspend receipt order");
+ check(observed==7&&admitted&&age==(wake-normalized)/10000ULL&&requestCount==(forwardedBeforeExit?expected:0U)&&resumeCount==0,
        "G3E delayed 506 failed original age/request contract");
 }
 static void joinArchivedG3E(){

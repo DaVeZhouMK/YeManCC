@@ -40,6 +40,7 @@ function Invoke-YmccWorkspaceFixture {
     param(
         [Parameter(Mandatory)][ValidatePattern('^[a-z0-9][a-z0-9-]*$')][string]$Prefix,
         [string]$OutputDirectory,
+        [switch]$SingleScratch,
         [Parameter(Mandatory)][string]$ToolsDirectory,
         [Parameter(Mandatory)][scriptblock]$Action
     )
@@ -50,7 +51,10 @@ function Invoke-YmccWorkspaceFixture {
     Assert-YmccFixturePlainDirectory $ToolsDirectory
     $base = Join-Path $workspace 'Temp'
     $ephemeral = !$OutputDirectory
-    if ($ephemeral) { $OutputDirectory = Join-Path $base ($Prefix + '-' + [guid]::NewGuid().ToString('N')) }
+    $slot = Join-Path $base ($Prefix + '-scratch')
+    if ($ephemeral) {
+        $OutputDirectory = if ($SingleScratch) { $slot } else { Join-Path $base ($Prefix + '-' + [guid]::NewGuid().ToString('N')) }
+    }
     if ($OutputDirectory -notmatch '^[A-Za-z]:[\\/]' -or $OutputDirectory -match '["*?\[\]<>|\x00-\x1f]' -or
         @(($OutputDirectory.Substring(3) -split '[\\/]') | Where-Object { $_ -match '^[ ]|[ .]$|^(?:CON|CONIN\$|CONOUT\$|AUX|NUL|PRN|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)|:' }).Count) {
         throw 'Unsupported fixture output path spelling'
@@ -60,7 +64,15 @@ function Invoke-YmccWorkspaceFixture {
     if (!($admitted | Where-Object { $OutputDirectory.StartsWith($_ + '\', [StringComparison]::OrdinalIgnoreCase) })) {
         throw 'Fixture output must be under workspace Temp, Build or Testing\YMCC\Evidence'
     }
+    if ($SingleScratch -and !$ephemeral -and ($OutputDirectory -ieq $slot -or
+            $OutputDirectory.StartsWith($slot + '\', [StringComparison]::OrdinalIgnoreCase))) {
+        throw 'Explicit evidence cannot use the reserved fixture scratch slot'
+    }
     Assert-YmccFixturePlainDirectory (Split-Path -Parent $OutputDirectory)
+    if ($SingleScratch -and $ephemeral -and (Test-Path -LiteralPath $slot)) {
+        throw "Fixture scratch slot is already occupied: $slot"
+    }
+    # No -Force: a concurrent claim after the precheck must fail, not share ownership.
     $created = (New-Item -ItemType Directory -Path $OutputDirectory -ErrorAction Stop).CreationTimeUtc
     $environment = @{}
     $pushed = $false

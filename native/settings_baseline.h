@@ -3,6 +3,7 @@
 #include <cmath>
 #include <limits>
 #include <string_view>
+#include <utility>
 
 // Constants are checked against PowerControl/settings-baseline.json at build time.
 namespace ymcc::settingsBaseline {
@@ -17,12 +18,18 @@ inline void retireBootMousePresetOnPreferenceChange(const Json& before, Json& af
     static const Pointer input("/extensions/bootModes/activeSnapshot/input");
     static const Pointer mode("/gamepad/mouseMode"), backend("/gamepad/mouseBackend");
     if (!after.contains(preset)) return;
-    const auto changed = [&](const Pointer& key, const Json& fallback) {
-        const auto& a = before.contains(key) ? before.at(key) : fallback;
-        const auto& b = after.contains(key) ? after.at(key) : fallback;
-        return a != b;
+    // Compare the startup-effective preference, not the disk representation.
+    // Missing values inherit the defaults; malformed values and retired aliases
+    // use the same safety fallbacks as summonLoad and the settings repository.
+    const auto preference = [&](const Json& doc) {
+        const auto* savedMode = doc.contains(mode) ? &doc.at(mode) : nullptr;
+        const auto* savedBackend = doc.contains(backend) ? &doc.at(backend) : nullptr;
+        const bool steam = savedBackend && *savedBackend == "steam";
+        const int policy = steam ? 0 : (!savedMode || *savedMode == "auto") ? 1 : *savedMode == "on" ? 2 : 0;
+        const bool ymcc = !savedBackend || *savedBackend == "ymcc" || *savedBackend == "gamebar";
+        return std::pair{policy, ymcc};
     };
-    if (changed(mode, "auto") || changed(backend, "ymcc")) after.at(input).erase("desktopMousePreset");
+    if (preference(before) != preference(after)) after.at(input).erase("desktopMousePreset");
 }
 inline bool integer(const Json& value) {
     if (!value.is_number()) return false;
@@ -42,13 +49,19 @@ inline long long integerOr(const Json& object,const char* key,long long fallback
         return it->is_number_integer()?it->get<long long>():fallback;
     }catch(...){return fallback;}
 }
-inline Json parseDocument(const std::string& raw) noexcept {
+inline Json parseDocument(const std::string& raw, int destinationDepth = 0) noexcept {
     // Abort before building a recursive value that cannot be safely normalized,
     // copied or serialized. The caller still owns the untouched raw preimage.
     struct DepthLimit {};
+    if (destinationDepth < 0 || destinationDepth > 64) return Json(Json::value_t::discarded);
+    // The JSON lexer treats a raw NUL as end-of-input, even with trailing bytes.
+    // Reject it before parsing; escaped \u0000 inside strings is still valid.
+    if (raw.find('\0') != std::string::npos) return Json(Json::value_t::discarded);
+    const int maxDepth = 64 - destinationDepth;
     try {
-        return Json::parse(raw,[](int depth,Json::parse_event_t,Json&){
-            if(depth>64)throw DepthLimit{};return true;
+        return Json::parse(raw,[maxDepth](int depth,Json::parse_event_t,Json&){
+            if (depth > maxDepth) throw DepthLimit{};
+            return true;
         },false);
     }catch(...){return Json(Json::value_t::discarded);}
 }
@@ -74,6 +87,7 @@ public:
 }
 // Keep the storage parser's depth limit while skipping per-node callbacks on IPC reads.
 inline Json parseReadSnapshotDocument(const std::string& raw) noexcept {
+    if (raw.find('\0') != std::string::npos) return Json(Json::value_t::discarded);
     try {
         Json result;
         readSnapshotDetail::BoundedDom dom(result, false);

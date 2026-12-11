@@ -277,6 +277,222 @@ class FieldAudit(unittest.TestCase):
         self.assertEqual(summary["recent"][-1]["fact"]["writerSequence"], 54)
         self.assertEqual(self.run_audit(row(1, "legacy", {}))["retryAdmissionDiagnostics"]["recorded"], 0)
 
+    def test_final_s0_veto_distinguishes_unsupported_and_unreadable_without_claiming_no_call(self):
+        def veto(seq, known=True, aoac=False, **extra):
+            return row(seq, "sleep-request-s0-capability-veto",
+                       dict(generation=8, capabilitiesKnown=known, aoAc=aoac, apiCalled=False) | extra)
+
+        duplicate = veto(2)
+        foreign = dict(veto(13), writerProcessCreation100ns=str(BASE + 1))
+        result = self.run_audit(
+            duplicate, veto(3, False, None), veto(4), row(4, "conflict", {}),
+            veto(5, True, 0), veto(6, False, False), veto(7, True, None),
+            veto(8, 1, False), veto(9, apiCalled=0), veto(10, generation=True),
+            veto(11, apiCalled=True), veto(12, generation=0), foreign,
+            veto(0), veto((1 << 64) - 1), previous=[duplicate])
+        summary = result["finalS0CapabilityVetoDiagnostics"]
+        self.assertEqual((summary["recorded"], summary["invalidRows"],
+                          summary["otherWriterRows"], summary["conflictingSequences"]), (2, 10, 1, 1))
+        self.assertEqual([item["reason"] for item in summary["recent"]],
+                         ["s0-not-supported", "capability-read-failed"])
+        self.assertEqual(summary["recent"][0]["fact"]["writerSequence"], 2)
+        self.assertEqual(result["counts"]["calls"], 0)
+        self.assertEqual(result["status"], "NO_CONFLICT_ESTABLISHED")
+        self.assertFalse(any(result["claims"].values()))
+        # A different call in the same generation is real evidence, not negated
+        # or assigned to the veto solely by adjacent sequence or generation.
+        result = self.run_audit(veto(1), route(2))
+        self.assertEqual(result["counts"]["calls"], 1)
+        self.assertEqual(result["finalS0CapabilityVetoDiagnostics"]["recorded"], 1)
+        self.assertFalse(result["claims"]["absenceOfCallsProven"])
+
+    def test_final_s0_veto_recent_rows_are_bounded(self):
+        summary = self.run_audit(*(row(seq, "sleep-request-s0-capability-veto", dict(
+            generation=8, capabilitiesKnown=True, aoAc=False, apiCalled=False))
+            for seq in range(1, 41)))["finalS0CapabilityVetoDiagnostics"]
+        self.assertEqual(summary["recorded"], 40)
+        self.assertEqual([item["fact"]["writerSequence"] for item in summary["recent"]], list(range(9, 41)))
+
+    def test_final_classic_veto_does_not_erase_a_real_s0_call_or_borrow_its_identity(self):
+        def veto(seq, **extra):
+            return row(seq, "sleep-request-classic-capability-veto", dict(
+                generation=8, capabilitiesKnown=True, traditionalSleepAvailable=False, apiCalled=False) | extra)
+
+        earlier_call = route(1)
+        duplicate = veto(2)
+        foreign = dict(veto(11), writerProcessCreation100ns=str(BASE + 1))
+        wrong_mode = row(10, "sleep-request-classic-capability-veto", dict(
+            generation=8, capabilitiesKnown=True, aoAc=False, apiCalled=False))
+        result = self.run_audit(earlier_call, duplicate, veto(3, capabilitiesKnown=False, traditionalSleepAvailable=None),
+                                veto(4, traditionalSleepAvailable=0), veto(5, traditionalSleepAvailable=True),
+                                veto(6, apiCalled=True), veto(7), row(7, "other", {}), veto(0), veto((1 << 64) - 1),
+                                wrong_mode, foreign, previous=[duplicate])
+        summary = result["finalClassicCapabilityVetoDiagnostics"]
+        self.assertEqual((summary["recorded"], summary["invalidRows"], summary["otherWriterRows"],
+                          summary["conflictingSequences"]), (2, 6, 1, 1))
+        self.assertEqual([(item["fact"]["writerSequence"], item["reason"]) for item in summary["recent"]],
+                         [(2, "classic-sleep-not-supported"), (3, "capability-read-failed")])
+        self.assertNotIn("windowsCallSerial", summary["recent"][0])
+        self.assertEqual(result["finalS0CapabilityVetoDiagnostics"]["recorded"], 0)
+        self.assertEqual(result["counts"]["calls"], 1)
+        self.assertFalse(result["claims"]["absenceOfCallsProven"])
+
+    def test_final_classic_veto_retains_latest_distinct_rows_only(self):
+        summary = self.run_audit(*(row(seq, "sleep-request-classic-capability-veto", dict(
+            generation=8, capabilitiesKnown=True, traditionalSleepAvailable=False, apiCalled=False))
+            for seq in range(1, 41)))["finalClassicCapabilityVetoDiagnostics"]
+        self.assertEqual(summary["recorded"], 40)
+        self.assertEqual([x["fact"]["writerSequence"] for x in summary["recent"]], list(range(9, 41)))
+
+    def test_final_button_veto_keeps_same_writer_and_exact_stage_without_assigning_a_call(self):
+        def veto(seq, **extra):
+            return row(seq, "sleep-request-button-action-veto",
+                       dict(generation=8, stage="final-before-system-sleep", buttonAction="hibernate") | extra)
+
+        duplicate = veto(2)
+        legacy = row(4, "sleep-request-button-action-veto", dict(generation=8, buttonAction="hibernate"))
+        foreign = dict(veto(12), writerProcessCreation100ns=str(BASE + 1))
+        result = self.run_audit(route(1), duplicate, veto(3, buttonAction="non-sleep-or-unknown"), legacy,
+                                veto(5, generation=True), veto(6, buttonAction="sleep"),
+                                veto(7, stage="earlier"), veto(8, stage=None), veto(9, apiCalled=True),
+                                veto(10), row(10, "conflict", {}), veto(0), veto((1 << 64) - 1), foreign,
+                                previous=[duplicate])
+        summary = result["finalButtonActionVetoDiagnostics"]
+        self.assertEqual((summary["recorded"], summary["invalidRows"], summary["unstagedRows"],
+                          summary["otherWriterRows"], summary["conflictingSequences"]), (2, 7, 1, 1, 1))
+        self.assertEqual([(x["fact"]["writerSequence"], x["buttonAction"]) for x in summary["recent"]],
+                         [(2, "hibernate"), (3, "non-sleep-or-unknown")])
+        self.assertEqual(summary["recent"][0]["generation"], 8)
+        self.assertNotIn("windowsCallSerial", summary["recent"][0])
+        self.assertEqual(result["counts"]["calls"], 1)
+        self.assertFalse(result["claims"]["absenceOfCallsProven"])
+        self.assertEqual(self.run_audit(row(1, "legacy", {}))["finalButtonActionVetoDiagnostics"]["recorded"], 0)
+
+    def test_final_button_veto_retains_only_latest_distinct_valid_rows(self):
+        summary = self.run_audit(*(row(seq, "sleep-request-button-action-veto", dict(
+            generation=8, stage="final-before-system-sleep", buttonAction="hibernate"))
+            for seq in range(1, 41)))["finalButtonActionVetoDiagnostics"]
+        self.assertEqual(summary["recorded"], 40)
+        self.assertEqual([item["fact"]["writerSequence"] for item in summary["recent"]], list(range(9, 41)))
+
+    @staticmethod
+    def game_rows(pid=55, created=BASE + 10):
+        identity = dict(pid=pid, processCreated=str(created))
+        attempt = dict(identity, generation=9, attempt=2, elapsedMs=300, final=False)
+        return (
+            row(30, "sleep-game-pause-receipt", dict(identity, schemaVersion=1, generation=8, candidatePid=pid, paused=True)),
+            row(31, "sleep-game-recovery-attempt", dict(attempt, owner="sleep", sleepOwnerGeneration=8,
+                apiAccepted=True, confirmationOnly=False, ready=True, sameSession=True,
+                threadStateKnown=True, threads=4, suspendedThreads=0)),
+            row(32, "sleep-game-recovery-confirmed", dict(attempt, basis="current-attempt-zero-suspend-counts", markerRemoved=True)),
+        )
+
+    def test_exact_native_game_lease_pair_has_separate_pause_and_no_physical_claim(self):
+        pause, attempt, confirm = self.game_rows()
+        result = self.run_audit(confirm, previous=(pause, attempt, attempt))
+        game = result["gameRecoveryDiagnostics"]
+        self.assertEqual(game["correlatedSleepLeaseConfirmations"], 1)
+        self.assertEqual(game["withEarlierExactPauseReceipt"], 1)
+        matched, = game["recent"]
+        self.assertEqual([matched[role]["writerSequence"] for role in
+                          ("pauseReceipt", "attemptReceipt", "confirmReceipt")], [30, 31, 32])
+        self.assertEqual(matched["processCreated100ns"], str(BASE + 10))
+        self.assertFalse(any(result["claims"].values()))
+
+    def test_game_attempts_do_not_borrow_a_different_process_or_writer(self):
+        pause, attempt, confirm = self.game_rows()
+        for changed in ({"processCreated": str(BASE + 11)}, {"pid": 56}, {"generation": 10}, {"attempt": 3}):
+            with self.subTest(changed=changed):
+                result = self.run_audit(pause, attempt, confirm | {"details": confirm["details"] | changed})
+                game = result["gameRecoveryDiagnostics"]
+                self.assertEqual(game["correlatedSleepLeaseConfirmations"], 0)
+                self.assertEqual(game["unpairedConfirmations"], 1)
+        result = self.run_audit(pause, attempt | {"writerPid": 21}, confirm)
+        game = result["gameRecoveryDiagnostics"]
+        self.assertEqual(game["otherWriterRows"], 1)
+        self.assertEqual(game["unpairedConfirmations"], 1)
+
+    def test_game_readback_rejects_non_sleep_unconfirmed_and_reordered_pairs(self):
+        pause, attempt, confirm = self.game_rows()
+        for changed in ({"owner": "manual"}, {"owner": "orphan-fallback"}, {"threadStateKnown": False},
+                        {"suspendedThreads": 1}, {"threads": 0}, {"apiAccepted": False},
+                        {"elapsedMs": 301}, {"final": True}):
+            with self.subTest(changed=changed):
+                game = self.run_audit(pause, attempt | {"details": attempt["details"] | changed}, confirm)["gameRecoveryDiagnostics"]
+                self.assertEqual(game["correlatedSleepLeaseConfirmations"], 0)
+                self.assertEqual(game["notConfirmedSleepLeasePairs"], 1)
+        without_removal = confirm | {"details": confirm["details"] | {"markerRemoved": False}}
+        for invalid in (without_removal, confirm | {"writerSequence": 29}):
+            game = self.run_audit(pause, attempt, invalid)["gameRecoveryDiagnostics"]
+            self.assertEqual(game["correlatedSleepLeaseConfirmations"], 0)
+        game = self.run_audit(pause, attempt)["gameRecoveryDiagnostics"]
+        self.assertEqual(game["correlatedSleepLeaseConfirmations"], 0)
+
+    def test_ambiguous_game_keys_or_sequence_conflicts_do_not_correlate(self):
+        pause, attempt, confirm = self.game_rows()
+        repeated = attempt | {"writerSequence": 33}
+        game = self.run_audit(pause, attempt, confirm, repeated)["gameRecoveryDiagnostics"]
+        self.assertEqual(game["ambiguousConfirmationKeys"], 1)
+        self.assertEqual(game["recent"], [])
+        conflicting = row(31, "other-event", {})
+        game = self.run_audit(pause, conflicting, attempt, confirm)["gameRecoveryDiagnostics"]
+        self.assertEqual(game["conflictingSequences"], 1)
+        self.assertEqual(game["recent"], [])
+
+    def test_game_confirmation_only_does_not_claim_a_new_resume_call_or_old_pause(self):
+        pause, attempt, confirm = self.game_rows()
+        attempt["details"].update(apiAccepted=False, confirmationOnly=True)
+        confirm["details"]["basis"] = "prior-action-zero-suspend-counts"
+        pause["details"]["processCreated"] = str(BASE + 9)
+        game = self.run_audit(pause, attempt, confirm)["gameRecoveryDiagnostics"]
+        self.assertEqual(game["correlatedSleepLeaseConfirmations"], 1)
+        self.assertEqual(game["withEarlierExactPauseReceipt"], 0)
+        self.assertIsNone(game["recent"][0]["pauseReceipt"])
+        self.assertEqual(game["recent"][0]["basis"], "prior-action-zero-suspend-counts")
+        self.assertFalse(game["recent"][0]["apiAcceptedThisAttempt"])
+
+    def test_game_recent_is_bounded_but_exact_owned_total_is_not_truncated(self):
+        records = []
+        for i in range(40):
+            for j, original in enumerate(self.game_rows(pid=55 + i)):
+                records.append(original | {"writerSequence": 40 + 3 * i + j})
+        game = self.run_audit(*records)["gameRecoveryDiagnostics"]
+        self.assertEqual(game["correlatedSleepLeaseConfirmations"], 40)
+        self.assertEqual(game["withEarlierExactPauseReceipt"], 40)
+        self.assertEqual(len(game["recent"]), 32)
+        self.assertEqual(game["recent"][0]["pid"], 63)
+        self.assertEqual(game["recent"][-1]["pid"], 94)
+
+    def test_timeout_stops_report_reasons_without_inventing_windows_calls_or_sleep(self):
+        def stop(seq, reason="timeout-dispatch-window-expired", **extra):
+            return row(seq, "sleep-timeout-stopped", dict(
+                reason=reason, originalHumanIntent100ns=BASE, mandatoryEvidence=True, detailLogsRequired=False) | extra)
+
+        dup = stop(2)
+        result = self.run_audit(route(1), dup, stop(3, "power-button-wake"),
+                                stop(4, "classified-wake-or-windows-success"), stop(5, "final-deadline-veto"),
+                                stop(6, "unknown-future-native-reason"), stop(7, originalHumanIntent100ns=BASE - 1),
+                                stop(8, mandatoryEvidence=False), stop(9, ""), stop(10, "s" * 100),
+                                stop(11), row(11, "unrelated", {}), stop(0), stop((1 << 64) - 1),
+                                dict(stop(13), writerProcessCreation100ns=str(BASE + 1)), previous=[dup])
+        report = result["timeoutStopDiagnostics"]
+        self.assertEqual((report["recorded"], report["invalidRows"], report["otherWriterRows"],
+                          report["conflictingSequences"]), (5, 6, 1, 1))
+        self.assertEqual(report["reasonGroups"], {"dispatch-window-expired": 1, "power-button-wake": 1,
+                         "classified-wake-or-windows-success": 1, "final-handoff-veto": 1, "other": 1})
+        self.assertEqual([x["fact"]["writerSequence"] for x in report["recent"]], [2, 3, 4, 5, 6])
+        self.assertEqual(report["recent"][0]["originalHumanIntent100ns"], str(BASE))
+        self.assertNotIn("windowsCallSerial", report["recent"][3])
+        self.assertEqual(result["counts"]["calls"], 1)
+        self.assertFalse(result["claims"]["absenceOfCallsProven"])
+
+    def test_timeout_stop_recent_is_bounded_and_counts_all_owned_facts(self):
+        report = self.run_audit(*(row(seq, "sleep-timeout-stopped", dict(
+            reason="observed-original-dispatch-window-expired", originalHumanIntent100ns=BASE,
+            mandatoryEvidence=True, detailLogsRequired=False)) for seq in range(1, 41)))["timeoutStopDiagnostics"]
+        self.assertEqual(report["reasonGroups"]["dispatch-window-expired"], 40)
+        self.assertEqual([x["fact"]["writerSequence"] for x in report["recent"]], list(range(9, 41)))
+
     def test_handoff_rejection_diagnostics_keep_writer_and_timing_scope(self):
         def handoff(seq, **overrides):
             return row(seq, "sleep-hibernate-handoff-ignored",
@@ -711,6 +927,72 @@ class FieldAudit(unittest.TestCase):
                 self.assertEqual(screening['sleepEvidencePairsStartingAtOrAfterCreationByMode']['S0'], int(entered))
                 self.assertEqual(screening['s0ReportedNotEnteredPairsStartingAtOrAfterCreation'], int(not entered))
                 self.assertFalse(screening['fieldAcceptanceProven'])
+
+    def button_episode_availability(self, *, start=BASE + 100, end=BASE + 900,
+                                    entry_reason=1, exit_reason=1, entered=True):
+        payload = availability()[1]
+        identity = [('BootId', '1'), ('ScenarioInstanceIdV2', '2')]
+        terminal = identity + [('Reason', str(exit_reason)), ('SleepEntered', str(entered).lower()),
+                               ('IsCsSessionInProgressOnExit', 'false'), ('DurationInUs', '1000'),
+                               ('SleepDurationInUs', '500' if entered else '0'), ('FirstDripsEntryInUs', '250')]
+        payload['windowsKernelPowerHistory'] = dict(schemaVersion=1, channel='System', provider=PROVIDER,
+            status='events-collected', queryExhausted=True, events=[
+                {'xml': xml(506, 1, identity + [('Reason', str(entry_reason))], time=self.event_stamp(start))},
+                {'xml': xml(507, 2, terminal, time=self.event_stamp(end))},
+            ])
+        return [(AVAILABILITY, payload)]
+
+    @staticmethod
+    def button_activity(seq=1, when=BASE + 100, **changes):
+        return row(seq, 'sleep-activity-evidence', dict(schemaVersion=1, boundary='begin', source='power-button-506',
+            eventReason=1, originalHumanIntent100ns=when, generation=8, currentGeneration=8,
+            observed={'observedFileTime100ns': when + 3}, physicalPowerAssessment='UNKNOWN',
+            powerActionAuthorized=False) | changes)
+
+    def test_button_review_matches_exact_same_writer_anchors_but_never_claims_latency(self):
+        a = self.button_activity()
+        r = self.run_audit(a, wake(2, BASE + 900), previous=(a,), receipts=self.button_episode_availability())
+        review = r['sameWriterS0PowerButtonReview']
+        item, = review['episodes']
+        self.assertEqual(item['sameWriterEntryActivityReceipt']['state'], 'EXACT')
+        self.assertEqual(item['sameWriterAcceptedWakeReceipt']['state'], 'EXACT')
+        self.assertTrue(item['receiptGenerationsAgree'])
+        self.assertEqual(item['windowsSleepStage'], 'entered')
+        self.assertEqual(item['windowsEventInterval100ns'], '800')
+        self.assertEqual(item['reportedFirstDripsEntryUs'], '250')
+        self.assertFalse(review['fieldAcceptanceProven'])
+        self.assertFalse(review['physicalButtonToSleepLatencyProven'])
+        self.assertFalse(r['claims']['absenceOfCallsProven'])
+
+    def test_button_review_rejects_nonexact_or_disputed_receipts(self):
+        receipts = self.button_episode_availability()
+        for facts, expected in (
+            ([self.button_activity(when=BASE + 101), wake(2, BASE + 899)], ('NOT_ESTABLISHED', 'NOT_ESTABLISHED')),
+            ([self.button_activity(currentGeneration=9), wake(2, BASE + 900, pid=21)], ('NOT_ESTABLISHED', 'NOT_ESTABLISHED')),
+            ([self.button_activity(1), self.button_activity(1, when=BASE + 103), wake(2, BASE + 900),
+              row(2, 'different-event', {})], ('NOT_ESTABLISHED', 'NOT_ESTABLISHED')),
+            ([self.button_activity(1), self.button_activity(3), wake(2, BASE + 900), wake(4, BASE + 900)],
+             ('AMBIGUOUS', 'AMBIGUOUS')),
+        ):
+            with self.subTest(expected=expected):
+                item, = self.run_audit(*facts, receipts=receipts)['sameWriterS0PowerButtonReview']['episodes']
+                self.assertEqual((item['sameWriterEntryActivityReceipt']['state'],
+                                  item['sameWriterAcceptedWakeReceipt']['state']), expected)
+                self.assertIsNone(item['receiptGenerationsAgree'])
+
+    def test_button_review_separates_old_or_nonbutton_pairs_and_untouched_not_entered_status(self):
+        for start, end in ((BASE - 10, BASE - 1), (BASE - 10, BASE + 900)):
+            review = self.run_audit(wake(2, end), receipts=self.button_episode_availability(start=start, end=end)
+                                    )['sameWriterS0PowerButtonReview']
+            self.assertEqual((review['earlierOrCrossingPairCount'], review['episodes']), (1, []))
+        for entry_reason, exit_reason, expected in ((12, 12, []), (1, 12, ['NOT_ESTABLISHED'])):
+            review = self.run_audit(self.button_activity(), wake(2, BASE + 900), receipts=
+                self.button_episode_availability(entry_reason=entry_reason, exit_reason=exit_reason, entered=False)
+            )['sameWriterS0PowerButtonReview']
+            self.assertEqual([e['sameWriterAcceptedWakeReceipt']['state'] for e in review['episodes']], expected)
+            for e in review['episodes']:
+                self.assertEqual(e['windowsSleepStage'], 'not-entered')
+                self.assertIsNone(e['reportedFirstDripsEntryUs'])
 
     def test_invalid_transition_order_flows_to_candidate_bound_field_summary(self):
         payload = availability()[1]

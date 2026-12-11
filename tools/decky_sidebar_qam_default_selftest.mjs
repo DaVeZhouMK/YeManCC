@@ -10,7 +10,7 @@ const patcherSource=tar('package/src/utils/patcher.ts'),navigationSource=tar('pa
 const evaluate=(text,globals={})=>{const module={exports:{}};vm.runInNewContext(transformSync(text,{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,console:{debug(){},warn(){},error(){},info(){}},...globals});return module.exports;};
 const patcher=evaluate(patcherSource),helper=evaluate(fs.readFileSync(path.join(root,'decky-plugin/src/qamDefaultTab.ts'),'utf8'));
 const id=100019,cases=[];const check=(name,fn)=>{fn();cases.push(name);};
-function fixture({after=true}={}){
+function fixture({around=true}={}){
  const events=[],selections=[],connectionChecks=[];
  const enums={None:0,Main:1,QuickAccess:2},tabs={Settings:4,Friends:3,Decky:999,Notifications:0};
  const Menu=vm.runInNewContext(source+';h;',{i:enums,n:tabs,a:{Gn(){},fm:fn=>fn},m:{Pf:class{Init(){}}},p:{oy:{GamepadUIAudio:{PlayNavSound:sound=>events.push(sound)}}},c:{PN:{OpenSideMenu:'open',CloseSideMenu:'close'}},d:{y:{ReportTrackedAction:()=>{}}},g:{LN:{SetQAMFriendsChatExpanded(){}}},console:{info(){}}});
@@ -18,7 +18,7 @@ function fixture({after=true}={}){
  const host={SteamUIStore:{GetFocusedWindowInstance:()=>focused},Event:class{constructor(type){this.type=type;}},dispatchEvent(event){assert.equal(this,host);connectionChecks.push({event,menu:(focused??main).MenuStore.GetOpenSideMenu()});return true;}};let owner=true;
  const Router={WindowStore:windowStore};
  const navigation=evaluate(navigationSource,{window:host,require:name=>{if(name==='../logger')return {default:class{warn(){}error(){}},__esModule:true};if(name==='../webpack')return {findModuleExport:()=>Router};throw Error('Unexpected navigation import '+name);}});
- const dfl={...patcher,...navigation,Router,afterPatch:after?patcher.afterPatch:undefined};
+ const dfl={...patcher,...navigation,Router,replacePatch:around?patcher.replacePatch:undefined};
  function addWindow({vr=false,gamepad=true,primary=false}={}){
   const w={IsAnyVRWindow:()=>vr,IsGamepadUIWindow:()=>gamepad};w.MenuStore=new Menu(w);
   // Emulate Steam's actual immutable own MobX bound action; leave it intact throughout.
@@ -57,8 +57,20 @@ check('revoked console ownership still checks a real opening without selecting t
 check('closing, non-QAM actions and repeated already-open requests send no connection check',()=>{const f=fixture();f.menu.ToggleSideMenu(2,false);f.menu.OpenSideMenu(1);f.menu.OpenSideMenu(0);assert.equal(f.connectionChecks.length,0);f.menu.ToggleSideMenu(2,true);assert.equal(f.connectionChecks.length,1);f.menu.ToggleSideMenu(2,true);f.menu.OpenSideMenu(2);f.dfl.Navigation.OpenSideMenu(2);f.menu.OpenQuickAccessMenu(999,false);assert.equal(f.connectionChecks.length,1);f.menu.ToggleSideMenu(2,false);assert.equal(f.connectionChecks.length,1);f.h.dispose();});
 check('suppressed, VR and non-gamepad openings do not send checks',()=>{for(const flags of [{},{vr:true},{gamepad:false}]){const f=fixture(),w=Object.keys(flags).length?f.addWindow(flags):f.main;f.focus(w);if(!Object.keys(flags).length)w.MenuStore.m_cSuppressRequests=1;w.MenuStore.ToggleSideMenu(2);f.dfl.Navigation.OpenSideMenu(2);w.MenuStore.OpenSideMenu(2);f.dfl.Navigation.OpenQuickAccessMenu(999);assert.equal(f.connectionChecks.length,0);f.h.dispose();}});
 check('nested calls to the same opening are coalesced without changing the native sound or return',()=>{const f=fixture();let nested=false;const other=patcher.beforePatch(f.Menu.prototype,'OpenSideMenu',function(args){if(args[0]===2&&!nested){nested=true;this.OpenSideMenu(2);nested=false;}});assert.equal(f.menu.OpenSideMenu(2),undefined);assert.equal(f.connectionChecks.length,1);assert.deepEqual(f.events,['open']);other.unpatch();f.h.dispose();});
+check('reentry after the native open state changes does not erase the opening receipt',()=>{
+ const f=fixture();let state=0;
+ Object.defineProperty(f.menu,'m_eOpenSideMenu',{get:()=>state,set(value){state=value;if(value===2)f.menu.OpenSideMenu(2);}});
+ try{assert.equal(f.menu.OpenSideMenu(2),undefined);assert.equal(f.menu.GetOpenSideMenu(),2);assert.deepEqual(f.events,['open']);assert.equal(f.connectionChecks.length,1);}
+ finally{f.h.dispose();}
+});
 check('verified future gamepad windows and missing-focus fallback both check actual openings',()=>{const f=fixture(),overlay=f.addWindow();f.focus(overlay);overlay.MenuStore.ToggleSideMenu(2);assert.equal(f.connectionChecks.length,1);assert.equal(f.connectionChecks[0].menu,2);f.focus(null);f.dfl.Navigation.OpenSideMenu(2);assert.equal(f.connectionChecks.length,2);assert.equal(f.connectionChecks[1].menu,2);f.h.dispose();});
-check('missing afterPatch preserves original selection behavior and sends no check',()=>{const f=fixture({after:false});assert.equal(f.h.active,true);f.menu.ToggleSideMenu(2);assert.equal(f.menu.GetQuickAccessTab(),id);assert.equal(f.menu.GetOpenSideMenu(),2);assert.equal(f.connectionChecks.length,0);f.menu.ToggleSideMenu(2);assert.deepEqual(f.events,['open','close']);f.h.dispose();});
+check('missing replacePatch preserves original selection behavior and sends no check',()=>{const f=fixture({around:false});assert.equal(f.h.active,true);f.menu.ToggleSideMenu(2);assert.equal(f.menu.GetQuickAccessTab(),id);assert.equal(f.menu.GetOpenSideMenu(),2);assert.equal(f.connectionChecks.length,0);f.menu.ToggleSideMenu(2);assert.deepEqual(f.events,['open','close']);f.h.dispose();});
+check('a throwing native action releases the observation without emitting a check',()=>{
+ const f=fixture(),error=Error('native action failed');let state=0,fail=true;
+ Object.defineProperty(f.menu,'m_eOpenSideMenu',{get:()=>state,set(value){if(fail)throw error;state=value;}});
+ try{assert.throws(()=>f.menu.OpenSideMenu(2),e=>e===error);assert.equal(f.connectionChecks.length,0);fail=false;f.menu.OpenSideMenu(2);assert.equal(f.connectionChecks.length,1);}
+ finally{f.h.dispose();}
+});
 check('event receiver errors do not change the original menu action or its return value',()=>{const f=fixture();f.host.dispatchEvent=()=>{throw Error('observation receiver failed');};assert.equal(f.menu.OpenSideMenu(2),undefined);assert.equal(f.menu.GetOpenSideMenu(),2);assert.equal(f.menu.GetQuickAccessTab(),4);assert.deepEqual(f.events,['open']);f.h.dispose();});
-check('unload restores OpenSideMenu and stops checks while a foreign patch remains intact',()=>{const f=fixture(),original=f.Menu.prototype.OpenSideMenu.__deckyPatch.original.__deckyPatch.original;let calls=0;const other=patcher.afterPatch(f.Menu.prototype,'OpenSideMenu',(_,result)=>{calls++;return result;});f.menu.ToggleSideMenu(2);assert.equal(f.connectionChecks.length,1);f.menu.CloseSideMenus();f.h.dispose();f.h.dispose();f.menu.ToggleSideMenu(2);assert.equal(f.connectionChecks.length,1);assert.equal(calls,2);assert.equal(other.hasUnpatched,false);other.unpatch();assert.equal(f.Menu.prototype.OpenSideMenu,original);});
+check('unload restores OpenSideMenu and stops checks while a foreign patch remains intact',()=>{const f=fixture(),original=f.Menu.prototype.OpenSideMenu.__deckyPatch.original;let calls=0;const other=patcher.afterPatch(f.Menu.prototype,'OpenSideMenu',(_,result)=>{calls++;return result;});f.menu.ToggleSideMenu(2);assert.equal(f.connectionChecks.length,1);f.menu.CloseSideMenus();f.h.dispose();f.h.dispose();f.menu.ToggleSideMenu(2);assert.equal(f.connectionChecks.length,1);assert.equal(calls,2);assert.equal(other.hasUnpatched,false);other.unpatch();assert.equal(f.Menu.prototype.OpenSideMenu,original);});
 const result={status:'passed',checks:cases.length,cases,actualValveMenuClassSha256:crypto.createHash('sha256').update(source).digest('hex'),exactDeckyNavigation:true,exactDeckyPatcher:true,actualSteamOperated:false,timersCreated:0};fs.writeFileSync(path.join(validation,'QAM-DEFAULT-REGRESSION.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result));

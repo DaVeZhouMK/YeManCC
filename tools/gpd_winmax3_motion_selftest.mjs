@@ -6,13 +6,21 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { extract } from './fixtures/legion_motion_consumer/extract_main.mjs';
 import { calibrationToolchainPreamble } from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import { omitGenericFreshnessGuard } from './fixtures/hc_generic_windows/rebind.mjs';
 import { buildMotionArtifacts } from './lib/hc_motion_catalog.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const read = file => fs.readFileSync(path.join(repo, file), 'utf8');
-assert(process.argv.length === 4 && process.argv[2] === '--out', 'Use --out <fresh directory>');
+const freshnessMutant=process.argv[4]==='--owner-freshness-mutant',releaseMutant=process.argv[4]==='--owner-release-mutant',rollbackMutant=process.argv[4]==='--owner-rollback-mutant',finalizeMutant=process.argv[4]==='--owner-finalize-mutant';
+const mutation=freshnessMutant||releaseMutant||rollbackMutant||finalizeMutant;
+assert((process.argv.length===4||(process.argv.length===5&&(mutation)))&&process.argv[2]==='--out',
+       'Use --out <fresh directory> [--owner-freshness-mutant|--owner-release-mutant|--owner-rollback-mutant|--owner-finalize-mutant]');
 const out = path.resolve(process.argv[3]);
-fs.mkdirSync(out);
+const workspace=path.resolve(repo,'../../..'),rel=path.relative(workspace,out);
+assert(rel&&!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith(`..${path.sep}`),'Output must be within the workspace');
+const parent=path.dirname(out);
+assert.equal(fs.realpathSync(parent).toLowerCase(),parent.toLowerCase(),'Output parent must not be redirected');
+assert.equal(fs.realpathSync(repo).toLowerCase(),repo.toLowerCase(),'Source must not be redirected');
 const catalog = JSON.parse(read('capabilities/hc-device-catalog.json'));
 const generated = buildMotionArtifacts({ repo, catalog });
 assert.deepEqual(generated.metadata, catalog.domains.motion);
@@ -31,6 +39,35 @@ const pitchGate = onGamepad.match(/^    const bool reverseMax3LocalPitch = [^;]+
 const projection = onGamepad.match(/^    MotionSensorFrame motionSensor;[\s\S]+?    const MotionContribution motionContribution = inputCaptureProcessMotionContribution\([^;]+;/m)?.[0];
 assert(pitchGate && projection, 'Compile the production MAX 3 direction decision and contribution call');
 
+const ownerMotion=['inputCaptureMotionDeviceClass','inputCaptureWindowsProcessingRetire','inputCaptureWindowsProcessingRecipeMatches',
+    'inputCaptureWindowsProcessingMetadataMatches','inputCaptureWindowsProcessingInputMatchesImpl','inputCaptureWindowsProcessingInputMatches',
+    'inputCaptureWindowsProcessingFrameCurrentImpl','inputCaptureWindowsProcessingFrameCurrent','inputCaptureWindowsProcessingAdopt',
+    'inputCaptureWindowsProcessingProcess','inputCaptureWindowsProcessingNoteFrame','inputCaptureManualGyroRelease',
+    'inputCaptureReviewedCalibrationReject',
+    'inputCaptureReviewedCalibrationOwnerMatches','inputCaptureReviewedCalibrationFinish','inputCaptureWindowsProcessingAbortCalibration'];
+const gyroCalibStage=main.match(/^enum class GyroCalibStage : int \{[^\r\n]+\};/m)?.[0];
+assert(gyroCalibStage,'Missing actual calibration stage declaration');
+const ownerFixture=read('tools/fixtures/hc_generic_windows/apex_owner.inc');
+const ownerBodies=ownerMotion.map(name=>{
+    const body=fn(name);
+    if(name.endsWith('Impl'))return 'template<bool metadataAlreadyMatched>\n'+body;
+    if(name==='inputCaptureReviewedCalibrationFinish'&&finalizeMutant){
+        const gate='&&inputCaptureReviewedCalibrationSourceCurrent(transaction.source)';
+        assert.equal(body.split(gate).length,2,'Expected exactly one original finalization source gate');
+        return body.replace(gate,'&&(inputCaptureReviewedCalibrationSourceCurrent(transaction.source)||sourceCurrent)');
+    }
+    if(name==='inputCaptureReviewedCalibrationFinish'&&rollbackMutant){
+        const gate='if(!accepted&&inputCaptureReviewedCalibrationOwnerMatches(transaction))';
+        assert.equal(body.split(gate).length,2,'Expected exactly one original rollback owner check');
+        return body.replace(gate,'if(!accepted)');
+    }
+    if(name==='inputCaptureManualGyroRelease'&&releaseMutant){
+        const fence='g_windowsManualGyroRequest.compare_exchange_strong(request,{})';
+        assert.equal(body.split(fence).length,2,'Expected exactly one original manual request fence');
+        return body.replace(fence,'g_windowsManualGyroRequest.store({})');
+    }
+    return name==='inputCaptureWindowsProcessingAdopt'&&freshnessMutant?omitGenericFreshnessGuard(body):body;
+}).join('\n');
 const cpp = `#define NOMINMAX
 #include <windows.h>
 #include <Xinput.h>
@@ -38,6 +75,7 @@ const cpp = `#define NOMINMAX
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <tuple>
 #include "HcOemInputCapabilityBinding.h"
 #include "HcMotionCapabilityCatalog.h"
 #include "hc_model_motion_catalog.h"
@@ -47,6 +85,12 @@ const cpp = `#define NOMINMAX
 #include "msi_motion_capabilities.h"
 #include "hc_oem_windows_motion_catalog.h"
 #include "windows_source_view.h"
+#include "windows_motion_processing.h"
+#include "reviewed_gyro_calibration.h"
+#include <utility>
+#include "json.hpp"
+#include <string_view>
+using json=nlohmann::json;
 #include "windows_source_eligibility.h"
 #include "gyro_calibration_policy.h"
 ${families}
@@ -85,6 +129,11 @@ static int checks=0;
 static void check(bool ok, const char* message) {
     if(!ok){std::cerr<<message<<'\\n';std::exit(1);} ++checks;
 }
+${gyroCalibStage}
+${ownerFixture}
+#define GetTickCount64 fixtureOwnerTick
+${ownerBodies}
+#undef GetTickCount64
 int main(){
     using namespace ymcc::capabilities::motion;
     auto select=[](const char* vendor,const char* board){
@@ -190,6 +239,19 @@ int main(){
     for(auto& part:view.parts){part.usable=true;part.generation=6;part.timestamp100ns=1;part.sequence=1;part.receipt=1000;}
     check(inputCaptureWindowsStrictPairCurrent(view,true,1350),"MAX3 current exact pair");
     for(const auto age:{351,422,438,485})check(!inputCaptureWindowsStrictPairCurrent(view,true,1000+age),"stale samples never admitted");
+    // WinMax3 2026-12-09 15:13:19-21: gyro seq 9230 was fixed while accel advanced.
+    // Replay receipt ages in virtual ticks; not evidence of the cause of the stalled stream.
+    auto split=view;
+    split.parts[0].sequence=9230;split.parts[0].receipt=1000;
+    for(const auto& [now,seq,accelAge]:{std::tuple<UINT64,UINT64,UINT64>{14906,17858,15},
+                                         {15906,17923,0},{16906,17987,15}}){
+        split.parts[1].sequence=seq;split.parts[1].receipt=now-accelAge;
+        check(!inputCaptureWindowsStrictPairCurrent(split,true,now),"MAX3 live accel cannot refresh stalled gyro");
+    }
+    split.parts[0].sequence=9231;split.parts[0].receipt=16906;
+    check(inputCaptureWindowsStrictPairCurrent(split,true,16906),"MAX3 fresh gyro and accel restore pair eligibility");
+    split.parts[0].sequence=9232;split.parts[0].receipt=17300;
+    check(!inputCaptureWindowsStrictPairCurrent(split,true,17300),"MAX3 fresh gyro cannot refresh stale accel either");
     auto bad=view;bad.parts[1].generation=5;
     check(!inputCaptureWindowsStrictPairCurrent(bad,true,1001),"previous binding generation rejected");
     bad=view;bad.parts[1].axes[0]=std::numeric_limits<double>::quiet_NaN();
@@ -202,6 +264,25 @@ int main(){
     bad=view;bad.metadata.gyroFamily=bad.metadata.accelFamily="sensorapi";
     check(!inputCaptureWindowsStrictPairCurrent(bad,true,1001),"unobserved MAX3 SensorAPI route rejected");
     check(inputCaptureWindowsStrictPairCurrent(bad,false,1001),"existing generic SensorAPI unchanged");
+    // APEX AIR field shape: a live accel receipt must not refresh an old gyro.
+    // These are synthetic queue ticks, not a WinRT capture or sensor event replay.
+    auto apex=view;
+    apex.metadata.gyroDeviceId="ACPI#GENERIC-IMU#1#{gyro}";
+    apex.metadata.accelDeviceId="ACPI#GENERIC-IMU#1#{accel}";
+    apex.parts[0].sequence=283;
+    const auto accelAt=[&](UINT64 tick,UINT64 sequence){auto& a=apex.parts[1];a.receipt=tick;a.timestamp100ns=tick*10000;a.sequence=sequence;};
+    accelAt(1350,901);
+    check(inputCaptureWindowsStrictPairCurrent(apex,false,1350),"APEX: old gyro accepted at exact 350 ms with new accel");
+    for(const auto [tick,sequence]:{std::pair<UINT64,UINT64>{1351,902},{2000,903},{52000,904}}){
+        accelAt(tick,sequence);
+        check(!inputCaptureWindowsStrictPairCurrent(apex,false,tick),"APEX: advancing accel never renews stopped gyro");
+    }
+    apex.parts[0].sequence=284;apex.parts[0].receipt=52000;apex.parts[0].timestamp100ns=520000000;
+    check(inputCaptureWindowsStrictPairCurrent(apex,false,52000),"APEX: next gyro receipt restores a matched current pair");
+    accelAt(52001,905);
+    check(!inputCaptureWindowsStrictPairCurrent(apex,false,52000),"APEX: future accel cannot complete the pair");
+    accelAt(52000,905);apex.parts[1].sequence=0;
+    check(!inputCaptureWindowsStrictPairCurrent(apex,false,52000),"APEX: absent accel sequence cannot complete the pair");
     auto selected=view;
     selected.privateSource=true;
     selected.providers={inputCaptureSensorProviderKey(view.metadata.gyroDeviceId),inputCaptureSensorProviderKey(view.metadata.accelDeviceId)};
@@ -209,16 +290,50 @@ int main(){
     check(!inputCaptureWindowsStrictPairCurrent(selected,true,1351),"explicit source must also stay fresh");
     selected.providers[1]="ACPI#BMI0160#2";
     check(!inputCaptureWindowsStrictPairCurrent(selected,true,1001),"explicit source cannot mix IMUs");
+    select("ONE-NETBOOK","ONEXPLAYER APEX AIR");
+    check(inputCaptureGenericHcMotionRecipe(g_machineIdentity)!=nullptr,"APEX owner: live generic recipe");
+    apex.parts[1].sequence=1;
+    exerciseApexOwner(apex);
+    exerciseApexAbortPreservesNewerRequest();
+    exerciseApexReviewedRollback();
+    exerciseApexReviewedFinalize();
     std::cout<<"PASS "<<checks<<" checks; no hardware IO\\n";
 }
 `;
+fs.mkdirSync(out);
 fs.writeFileSync(path.join(out,'test.cpp'),cpp);
 const vcvars = 'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
 fs.writeFileSync(path.join(out,'run.cmd'), calibrationToolchainPreamble(vcvars) +
-    `cl /nologo /std:c++20 /EHsc /utf-8 /I"${path.join(repo,'native')}" /I"${path.join(repo,'capabilities')}" test.cpp\r\nif errorlevel 1 exit /b 1\r\ntest.exe\r\n`);
-const run = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d','/c','run.cmd'], { cwd:out, encoding:'utf8', timeout:60000, windowsHide:true });
-const output = (run.stdout || '') + (run.stderr || '');
-fs.writeFileSync(path.join(out,'run.log'),output);
-assert.equal(run.status,0,output || String(run.error));
-assert.match(output,/PASS \d+ checks; no hardware IO/);
-console.log(output.trim());
+    `cl /nologo /std:c++20 /EHsc /utf-8 /I"${path.join(repo,'native')}" /I"${path.join(repo,'capabilities')}" /I"${path.join(repo,'deps/json')}" test.cpp\r\nif errorlevel 1 exit /b 1\r\ntest.exe\r\n`);
+const env={...process.env,TEMP:out,TMP:out,TMPDIR:out};
+for(const key of Object.keys(env))if(/^(CL|_CL_|LINK|_LINK_)$/i.test(key))delete env[key];
+const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
+const result={status:'failed',freshnessMutant,releaseMutant,rollbackMutant,finalizeMutant,scope:'Exact Native owner, abort/release/reject and reviewed finish/owner match; simulated samples, GM callbacks, legacy prior restore, event/power/source seams and supplied storage receipts; no real WinRT or product launch',
+    ownerFixtureSha256:sha(ownerFixture),ownerBodies:ownerMotion.map(name=>({name,sha256:sha(fn(name))})),
+    mainSha256:sha(main),strictPairSha256:sha(fn('inputCaptureWindowsStrictPairCurrent')),generatedSha256:sha(cpp),removed:[]};
+try{
+    const run=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/c','run.cmd'],{cwd:out,env,encoding:'utf8',timeout:60000,windowsHide:true});
+    const output=(run.stdout||'')+(run.stderr||'');
+    fs.writeFileSync(path.join(out,'run.log'),output);
+    result.exit=run.status;
+    if(mutation){
+        assert.equal(run.status,1,output||String(run.error));
+        const witness=finalizeMutant?/^APEX finalize: revalidate source after verified apply before accepting result\r?$/m:rollbackMutant?/^APEX rollback: retired transaction cannot touch a different current GM owner\r?$/m:releaseMutant?/^APEX abort: old exit-manual cannot consume successor or repeat the result\r?$/m:
+            /^APEX owner: stale gyro prevents reuse of live owner\r?$/m;
+        assert.match(output,witness,'Mutation must fail the named runtime assertion');
+    }else{
+    assert.equal(run.status,0,output||String(run.error));
+    result.checks=Number(output.match(/PASS (\d+) checks; no hardware IO/)?.[1]);
+    assert(Number.isSafeInteger(result.checks)&&result.checks>0,'Actual scenario summary missing');
+    }
+    assert.equal(sha(read('native/main.cpp')),result.mainSha256,'main.cpp changed during the fixture run');
+    result.executableSha256=sha(fs.readFileSync(path.join(out,'test.exe')));
+    result.status=(mutation)?'mutant-detected':'passed';console.log(output.trim());
+}finally{
+    assert.equal(fs.realpathSync(out).toLowerCase(),out.toLowerCase(),'Fixture output was redirected');
+    for(const name of ['test.exe','test.obj']){
+        const file=path.join(out,name),entry=fs.lstatSync(file,{throwIfNoEntry:false});
+        if(entry){assert(entry.isFile()&&!entry.isSymbolicLink(),'Unexpected build output');fs.unlinkSync(file);result.removed.push({name,bytes:entry.size});}
+    }
+    fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n');
+}

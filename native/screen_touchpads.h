@@ -420,6 +420,8 @@ inline std::atomic<HWND> owner{nullptr};
 inline std::atomic<int> activeProfile{0}, appliedProfile{0};
 inline std::atomic<bool> presentationSuspended{false}; // Temporary candidate visibility/input lease; never saved.
 inline bool (*inputPowerAllowed)()=nullptr; // Pure common-owner admission; never an OS power query.
+inline bool (*ownerPowerCapture)(ymcc::sleeppower::SharedPowerV1&)=nullptr;
+inline bool (*ownerPowerCurrent)(const ymcc::sleeppower::SharedPowerV1&)=nullptr;
 inline bool sharedInputAllowed() noexcept {
     if(presentationSuspended.load(std::memory_order_acquire)||ymcc::customtouch::editing.load(std::memory_order_acquire))return false;
     try{return !inputPowerAllowed||inputPowerAllowed();}catch(...){return false;}

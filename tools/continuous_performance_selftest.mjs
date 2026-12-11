@@ -773,6 +773,52 @@ await check('TDP字段提交后快捷操作撤销，旧增量不能绕过新admi
 
 await check(fpsCommitCase,()=>verifyFpsCommitScope(schedule));
 
+await check('Remembered manual core mode restores without a TDP receipt; automatic mode still requires the initial wattage', async()=>{
+ game=null;side='ac';source.value='ac';tdpWriteMode='ack';acceptedLimit=150;
+ const editor=freshSchedule();
+ const initial=await editor.getContinuousPerformanceSnapshot('global');
+ const manual=await editor.updateContinuousPerformanceControls(initial.identity,{mode:'manual',manual:{coreMode:'littleOnly'}});
+ if(manual.powerScheme!=='yeman') await editor.updateContinuousPerformanceControls(manual.identity,{powerScheme:'yeman'});
+ assert.equal(settings.performanceSchedule.controls.ac.manual.coreMode,'littleOnly');
+ const restarted=freshSchedule(), offset=writes.length;
+ try {
+  tdpWriteMode='none';
+  const result=await restarted.restorePerformanceScheduleIfConfigured('ac',{automaticOnly:true,restoreRemembered:true,withReceipt:true});
+  assert.equal(result.application.tdp.accepted,null);
+  assert.equal(result.application.tdp.ok,false);
+  assert.deepEqual(writes.slice(offset).filter(row=>row.kind==='core'),[{kind:'core',side:'ac',mode:'only-small'}]);
+  tdpWriteMode='ack';
+  const count=writes.length;
+  assert.equal(await restarted.reconcilePerformanceScheduleTdp(),true);
+  assert.deepEqual(writes.slice(count).map(row=>row.kind),['tdp']);
+  const snapshot=await editor.getContinuousPerformanceSnapshot('global');
+  await editor.updateContinuousPerformanceControls(snapshot.identity,{mode:'auto'});
+  tdpWriteMode='none';
+  const autoOffset=writes.length;
+  const auto=await freshSchedule().restorePerformanceScheduleIfConfigured('ac',{automaticOnly:true,restoreRemembered:true,withReceipt:true});
+  assert.equal(auto.ownership,'auto');
+  assert.equal(auto.application.tdp.ok,false);
+  assert.deepEqual(writes.slice(autoOffset).filter(row=>row.kind==='core'),[]);
+ } finally {tdpWriteMode='ack';}
+});
+
+await check('A legacy boot performance preset preserves saved SMT, while an explicit default can clear it', async()=>{
+ const editor=freshSchedule();
+ const initial=await editor.getContinuousPerformanceSnapshot('global');
+ await editor.updateContinuousPerformanceControls(initial.identity,{hyperThreadMode:'off'});
+ assert.equal(settings.performanceSchedule.hyperThreadPolicy,'off');
+ const legacy=clone(settings.performanceSchedule);
+ delete legacy.hyperThreadPolicy;
+ const frames=frameModel.frameRatePair(settings.rtss.frameRates);
+ const boot=freshSchedule();
+ await boot.applyPerformanceConfiguration(legacy,frames,{withReceipt:true});
+ assert.equal(settings.performanceSchedule.hyperThreadPolicy,'off');
+ assert.equal((await boot.getContinuousPerformanceSnapshot('global')).hyperThreadMode,'off');
+ await boot.applyPerformanceConfiguration({...legacy,hyperThreadPolicy:'default'},frames,{withReceipt:true});
+ assert.equal(settings.performanceSchedule.hyperThreadPolicy,'default');
+ assert.equal((await boot.getContinuousPerformanceSnapshot('global')).hyperThreadMode,'default');
+});
+
 const result={pass:true,count:cases.length,cases};
 writePrimary?.(result);
 preparePerformanceEvidence(output,'profile-input-hotkey-interleave.json',evidenceOptions)?.(profileReport);

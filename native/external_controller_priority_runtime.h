@@ -488,8 +488,13 @@ static void externalControllerPriorityMaintenanceImpl(){
             if(overdue)externalPriorityStatus("degraded","port-refresh-receipt-pending-duty-retained");
             return;
         }
-        DWORD code=1;GetExitCodeProcess(r.cycleProcess,&code);CloseHandle(r.cycleProcess);r.cycleProcess=nullptr;
-        if(!r.cycleRestoring && code!=0)externalPriorityEnd(("builtin-port-refresh-failed:"+std::to_string(code)).c_str());
+        DWORD code=1;const bool read=GetExitCodeProcess(r.cycleProcess,&code)!=FALSE;
+        CloseHandle(r.cycleProcess);r.cycleProcess=nullptr;
+        if(!read){
+            if(r.cycleRestoring)externalPriorityStatus("degraded","return-port-refresh-exit-code-unavailable");
+            else externalPriorityEnd("builtin-port-refresh-exit-code-unavailable");
+        }
+        else if(!r.cycleRestoring && code!=0)externalPriorityEnd(("builtin-port-refresh-failed:"+std::to_string(code)).c_str());
         else if(!r.cycleRestoring){
             if(r.returning || !r.enabled || !externalPriorityFreshCandidate(r.admittedExternal))externalPriorityEnd("external-unavailable-after-builtin-refresh");
             else {r.active=true;r.auditAt=0;externalPriorityStatus("active","external-ready-builtin-hidden-virtual-removed");}

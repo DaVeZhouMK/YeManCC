@@ -41,7 +41,9 @@ function evaluate(source, imports = {}, globals = {}) {
   return module.exports;
 }
 const bridgeSlice = slice(bridgeSource, 'export function captureTaskBatchPower(', 'export type TaskPower') +
+  slice(bridgeSource, 'export function bindScheduledTaskPower(', 'export async function withFirstTaskPower(') +
   slice(bridgeSource, 'export interface MsiControllerShieldState', '// ── 更新加速器');
+const positionPowerSlice = slice(settingsSource, 'function capturePositionPower()', 'let bgPositionPower:');
 const stateSlice = slice(settingsSource, '// ── 微星可选前端屏蔽', '// ── 更新加速器');
 const toggleSlice = slice(settingsSource, 'async function onMsiControllerShieldToggle(', 'async function onUpdateAccelToggle(');
 const settingsParsed = parse(settingsSource, { filename: 'SettingsView.vue' });
@@ -101,7 +103,7 @@ function port() {
       return typeof response === 'function' ? await response() : structuredClone(response);
     },
   });
-  return { bridge, calls, gets, sets, fact, set power(value) { power = value; }, set readback(value) { readback = value; } };
+  return { bridge, calls, gets, sets, fact, getPower:()=>power, set power(value) { power = value; }, set readback(value) { readback = value; } };
 }
 function element(type, text = '') {
   return { type, text, props: {}, parent: null, children: [],
@@ -141,10 +143,12 @@ import InlineIcon from '@/components/InlineIcon.vue';
 import { msiControllerShieldGet, msiControllerShieldSet, type MsiControllerShieldState } from '@/bridge/yeman';
 const errMsg = ref('');
 const settingsFeedbackEpoch = 0;
+const settingsActive = ref(true);
+${positionPowerSlice}
 ${stateSlice}
 ${toggleSlice}
 defineExpose({ msiControllerShield, msiShieldBusy, msiShieldStatus, msiShieldSnapshotCurrent,
-  msiShieldExecutionStatus, refreshMsiControllerShield, onMsiControllerShieldToggle });
+  msiShieldExecutionStatus, refreshMsiControllerShield, reconcileMsiShieldPower, onMsiControllerShieldToggle });
 </script><template>${cardSlice}</template>`;
 const { descriptor, errors } = parse(componentSource, { filename: 'MsiControllerShieldSelftest.vue' });
 assert.equal(errors.length, 0);
@@ -155,6 +159,9 @@ function harness(p = port()) {
     '@/bridge/yeman': p.bridge,
     '@/components/Toggle.vue': { __esModule: true, default: toggleStub },
     '@/components/InlineIcon.vue': { __esModule: true, default: iconStub },
+  }, { getSharedPowerLifecycle:p.getPower,isUiVisible:()=>true,
+    sharedPowerWriteScope:p=>p?.known?[p.generation,p.suspendSerial,p.observedNotificationSequence]:null,
+    sharedPowerOperationKey:p=>p?.known?[p.generation,p.suspendSerial,p.observedNotificationSequence,p.admissionRevision].join(':'):undefined,
   }).default;
   const container = element('root');
   const app = renderer.createApp(component);
@@ -175,8 +182,8 @@ await check('get/set preserve identical coherent snapshot and all safety evidenc
   assert.deepEqual(plain(get), raw);
   assert.deepEqual(plain(set), raw);
   assert.deepEqual(p.calls, [
-    { command: 'msiControllerShield.get', args: {}, options: undefined },
-    { command: 'msiControllerShield.set', args: { enabled: true, powerScope: [4,7,11] }, options: { timeoutMs: 5000 } },
+    { command: 'msiControllerShield.get', args: { powerScope: [4,7,11], powerPublicationRevision: 2 }, options: undefined },
+    { command: 'msiControllerShield.set', args: { enabled: true, powerScope: [4,7,11], powerPublicationRevision: 2 }, options: { timeoutMs: 5000 } },
   ]);
 });
 await check('unknown and unconfirmed power scopes never send an MSI write', async () => {
@@ -192,6 +199,11 @@ await check('success from a retired admission is not confirmed or replayed', asy
   p.sets.push(() => { p.power = { ...p.fact, admissionRevision: 2 }; return pending(); });
   await assert.rejects(p.bridge.msiControllerShieldSet(true), /电源状态已变化/);
   assert.equal(p.calls.length, 1);
+});
+await check('publication-only retired admission cannot confirm MSI shield',async()=>{
+  const p=port();p.sets.push(()=>{p.power={...p.fact,publicationRevision:3};return pending();});
+  await assert.rejects(p.bridge.msiControllerShieldSet(true),/电源状态已变化/);
+  assert.equal(p.calls.length,1);
 });
 await check('a newer Native notification rejects delayed success before frontend notification arrives', async () => {
   const p = port();
@@ -454,13 +466,47 @@ await check('refresh keeps detailed evidence in state without fresh service quer
   assert.deepEqual(h.p.calls.map(call => call.command), ['msiControllerShield.get']);
   h.app.unmount();
 });
+await check('stale displayed Ready cannot submit a toggle in the successor',async()=>{
+  const h=harness();await h.read(snapshot({enabled:false}));
+  h.p.power={...h.p.fact,publicationRevision:3};
+  h.p.gets.push(snapshot({enabled:true}));
+  let accepted=0;
+  await h.ui.onMsiControllerShieldToggle(true,()=>{++accepted;});
+  await vue.nextTick();await vue.nextTick();
+  assert.equal(accepted,0);
+  assert.deepEqual(h.p.calls.map(x=>[x.command,x.args.powerPublicationRevision]),[['msiControllerShield.get',2],['msiControllerShield.get',3]]);
+  h.app.unmount();
+});
+await check('late MSI set receipt cannot replace the independent successor read',async()=>{
+  const h=harness();await h.read(snapshot({enabled:false}));
+  let finish;
+  h.p.sets.push(()=>new Promise(resolve=>{finish=resolve;}));
+  let accepted=0;
+  const old=h.ui.onMsiControllerShieldToggle(true,()=>{++accepted;});
+  h.p.power={...h.p.fact,publicationRevision:3};
+  h.p.gets.push(snapshot({enabled:false}));
+  h.ui.reconcileMsiShieldPower();
+  finish(snapshot({enabled:true,applied:true}));
+  await old;await vue.nextTick();await vue.nextTick();
+  assert.equal(accepted,0);assert.equal(h.ui.msiControllerShield.enabled,false);
+  assert.deepEqual(h.p.calls.map(x=>[x.command,x.args.powerPublicationRevision]),[['msiControllerShield.get',2],['msiControllerShield.set',2],['msiControllerShield.get',3]]);
+  h.app.unmount();
+});
+await check('a late status read cannot reveal or enable the old MSI switch',async()=>{
+  const h=harness();let finish;
+  h.p.gets.push(()=>new Promise(resolve=>{finish=resolve;}));
+  const work=h.ui.refreshMsiControllerShield();
+  h.p.power={...h.p.fact,publicationRevision:3};finish(snapshot({enabled:true}));
+  await work;await vue.nextTick();assert.equal(h.ui.msiShieldSnapshotCurrent,false);assert.equal(h.shieldToggle(),undefined);
+  h.app.unmount();
+});
 await check('source integration uses manual getter with no polling or unrelated input writes', async () => {
-  assert.equal((settingsSource.match(/await msiControllerShieldGet\(\)/g) || []).length, 1);
-  assert.match(slice(settingsSource, 'async function load()', 'async function saveAutoClose('), /await refreshMsiControllerShield\(\);/);
+  assert.equal((settingsSource.match(/await msiControllerShieldGet\(permit\.wire\.powerPublicationRevision\)/g) || []).length, 1);
+  assert.match(slice(settingsSource, 'async function load()', 'async function onMsiControllerShieldToggle('), /await refreshMsiControllerShield\(\);/);
   assert.doesNotMatch(stateSlice + toggleSlice + cardSlice, /setInterval|setTimeout|doubleB|LB\+RB|shell\.|registry\.|invoke\(/);
   const parsed = parse(settingsSource, { filename: 'SettingsView.vue' });
   assert.equal(parsed.errors.length, 0);
   compileScript(parsed.descriptor, { id: 'settings-full-syntax-check', inlineTemplate: true });
 });
-if (powerOnly) assert.equal(cases.length, 4);
+if (powerOnly) assert.equal(cases.length, 5);
 console.log('PASS msi_controller_shield_ui_selftest: ' + cases.length + ' cases (mock IPC/Vue only)');

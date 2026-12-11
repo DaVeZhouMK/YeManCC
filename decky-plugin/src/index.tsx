@@ -121,7 +121,7 @@ const consoleIcon = <svg aria-label="野蛮系统控制台" role="img" viewBox="
 </svg>;
 let placement:ReturnType<typeof installConsoleTab>|undefined;
 let directConsoleInstalled=false;
-const committedQamPanels=new Map<object,{runId:string;nativeReady:boolean}>();
+const committedQamPanels=new Map<object,{runId:string;readyReceipt:number|undefined;root:Element}>();
 const fieldLabels: Record<string, string> = { audioOptimization:'掌机专用低音强化', monitor:'监控总开关', padPersona: '虚拟手柄', gyroEnabled: '陀螺仪', gyroPreset: '陀螺仪预设', speedFactor: '游戏变速', losslessScaling: 'LosslessScaling 插帧' };
 const labelStyle = { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '8px', width: '100%', fontSize: '12px', lineHeight: '16px' };
 const smallLabel = (label: string) => <span className="ymcc-field-label">{label}</span>;
@@ -203,7 +203,11 @@ function Content() {
   // needs neither their snapshots nor another wire read on re-entry. Subscribe
   // before paint so the first visible frame uses the current client state.
   React.useLayoutEffect(() => {
-    if(!sessionVisible)return;
+    if(!sessionVisible){
+      // The client can retire business data after this view unsubscribes.
+      setState((current:ClientState)=>current.snapshot?{...current,snapshot:null}:current);
+      return;
+    }
     return client.subscribe((next: ClientState) => {
       const owned=menu.current, current=next.snapshot;
       if(owned && !owned.selecting){
@@ -227,14 +231,16 @@ function Content() {
   const snapshot = (state as ClientState).snapshot;
   const panelRun=window.__YMCC_DECKY_MIRROR__?.runId;
   const panelNativeReady=state.connected===true&&snapshot?.ready===true&&snapshot.runId===panelRun&&snapshot.provenance?.kind==='ymcc-native';
+  const panelReadyReceipt=panelNativeReady?state.qamReadyReceipt:undefined;
   // Observe a React commit, not a render attempt or a matching transport.
   // Do not force layout or infer whether Steam presented the popup on screen.
   React.useLayoutEffect(()=>{
-    if(dismounted||!visible||!panelRun||sidebarRoot.current?.isConnected!==true)return;
+    const root=sidebarRoot.current;
+    if(dismounted||!visible||!panelRun||root?.isConnected!==true)return;
     const owner=visibilityOwner.current;
-    committedQamPanels.set(owner,{runId:panelRun,nativeReady:panelNativeReady});
+    committedQamPanels.set(owner,{runId:panelRun,readyReceipt:panelReadyReceipt,root});
     return()=>{committedQamPanels.delete(owner);};
-  },[visible,panelRun,panelNativeReady]);
+  },[visible,panelRun,panelReadyReceipt]);
   React.useEffect(()=>{if(!visible){frameStart.current=null;setFrameDraft(null);}else if(!sameFrameSource(frameStart.current,snapshot))setFrameDraft(null);},[snapshot?.revision,snapshot?.powerSource,snapshot?.game?.identity,visible]);
   const disabled = !visible || menuActive || !state.connected || !snapshot?.ready || state.busy;
   const entryTdp=snapshot?.performance?.controls.find(control=>control.key==='tdp'&&control.kind==='slider');
@@ -512,8 +518,8 @@ const frontendReceipt=Object.freeze({buildId:__YMCC_DECKY_BUILD_ID__,active:true
     const binding=window.__YMCC_DECKY_MIRROR__;
     if(dismounted||!binding?.runId||binding.revoked===true)return 'unobserved';
     let committed=false;
-    for(const panel of committedQamPanels.values())if(panel.runId===binding.runId){
-      if(panel.nativeReady)return 'native-ready-commit';
+    for(const panel of committedQamPanels.values())if(panel.runId===binding.runId&&panel.root.isConnected===true){
+      if(client.isCurrentQamReadyReceipt(binding,panel.readyReceipt))return 'native-ready-commit';
       committed=true;
     }
     return committed?'committed':'unobserved';

@@ -127,8 +127,8 @@ static void inputCaptureResumeSensorsForPower(){visit("sensor-resume");}
     original='void handlePowerResumeNotification(SgWork w,const char*,SgWorkItem* =nullptr){'
     if p.count(original)!=1:raise RuntimeError('unique original memory common port')
     at=p.index(original);opening=p.index('{',at);end=c['braced'](opening,c['mask_cpp'](p))
-    p=p[:at]+'static void handlePowerResumeNotification(SgWork,const char*,SgWorkItem* =nullptr);'+p[end:]
-    common=common.replace('SgWorkItem* originalS4=nullptr','SgWorkItem* originalS4',1)
+    p=p[:at]+'static void handlePowerResumeNotification(SgWork,const char*,SgWorkItem* =nullptr,bool=false);'+p[end:]
+    common=common.replace('SgWorkItem* originalS4=nullptr,bool gameReadyOnly=false','SgWorkItem* originalS4,bool gameReadyOnly',1)
     p=p.replace('using json = nlohmann::json;', 'using json = nlohmann::json;\nstatic bool fixtureCommonScope=false;\nstatic unsigned fixtureWakeQueueCalls=0;\nstatic unsigned long long fixtureWakeQueueGeneration=0;\nstatic int fixtureWakeQueueKind=-1;\nstatic void armCommonNotificationAllocation();')
     queue_port='void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG=0,const void* =nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr){'
     if p.count(queue_port)!=1:raise RuntimeError('exact original queue port')
@@ -150,8 +150,8 @@ static void inputCaptureResumeSensorsForPower(){visit("sensor-resume");}
     p=p.replace('target={frozen,generation};return frozen;','target={frozen,generation,frozen?1u:0u,frozen?1ull:0ull};return frozen;')
     # The stronger new selections reach the actual deque owner, not the counted
     # common-entry port used by the earlier cases. No worker thread is started.
-    p=p.replace('static void armCommonNotificationAllocation();','static void armCommonNotificationAllocation();\nstatic bool fixtureUseNativeQueue=false;\nenum class SgWork : uint8_t;\nstruct SgWorkItem;\nstatic void fixtureActualQueue(SgWork,unsigned long long,ULONGLONG,const SgWorkItem* =nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr);')
-    p=p.replace(queue_port,'void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG originalWake=0,const SgWorkItem* originalS4=nullptr,const ymcc::sleeppower::Dispatch::Receipt* receipt=nullptr){if(fixtureUseNativeQueue){if(w==SgWork::Suspend)visit("ordinary-queue-entry");fixtureActualQueue(w,g,originalWake,originalS4,receipt);return;}')
+    p=p.replace('static void armCommonNotificationAllocation();','static void armCommonNotificationAllocation();\nstatic bool fixtureUseNativeQueue=false;\nenum class SgWork : uint8_t;\nstruct SgWorkItem;\nstatic void fixtureActualQueue(SgWork,unsigned long long,ULONGLONG,const SgWorkItem* =nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr,bool=false);')
+    p=p.replace(queue_port,'void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG originalWake=0,const SgWorkItem* originalS4=nullptr,const ymcc::sleeppower::Dispatch::Receipt* receipt=nullptr,bool gameReadyOnly=false){if(fixtureUseNativeQueue){if(w==SgWork::Suspend)visit("ordinary-queue-entry");fixtureActualQueue(w,g,originalWake,originalS4,receipt,gameReadyOnly);return;}')
     p=p.replace('visit(fixtureCommonScope?"common-msi-observation":"msi-observation");}', 'visit(fixtureCommonScope?"common-msi-observation":"msi-observation");if(fault=="common-native-queue-allocation-fails")failNextAllocation=true;if(fault=="common-s4-queue-revocation"){faultHit=true;++g_sharedPowerSuspendSerial;}}')
     if c['args'].broadcast_consumer_case and c['args'].broadcast_consumer_case.startswith('common-s4-'):
         p=p.replace('void closeHardwareWriteGate(const char*){++suspendLeafCalls;}','void closeHardwareWriteGate(const char*){++suspendLeafCalls;++g_sharedPowerSuspendSerial;}')
@@ -354,18 +354,25 @@ int main(int argc,char** argv){
    checkReceipt(unknown,"callback");
    check(!g_sleepPowerDispatch.hasPending()&&!g_sleepPowerDispatch.pendingSuspend()&&!requestCount,
        "receipt diagnostics do not create or hold any automatic sleep request");
-  }else if(selected=="suspend-confirmed-receipt-gap"||selected=="suspend-confirmed-intervening-wake"||selected=="suspend-confirmed-following-wake"){
-   const bool wakeBetween=selected=="suspend-confirmed-intervening-wake";
-   const bool wakeAfter=selected=="suspend-confirmed-following-wake";
+  }else if(selected.starts_with("suspend-confirmed-")){
+   const bool bare=selected.starts_with("suspend-confirmed-suspended-");
+   const bool wakeBetween=selected.ends_with("-intervening-wake");
+   const bool wakeAfter=selected.ends_with("-following-wake");
+   const unsigned expectedQueued=bare?0:1;
+   if(bare)suspendConfiguredMode=SgSleepMode::ButtonActionNotSleep;
    ymcc::sleeppower::Dispatch::Receipt followingWake{};
    const auto originalGeneration=currentPowerGeneration();
    check(suspendResumeSubscriptionCallback(nullptr,PBT_APMSUSPEND,nullptr)==ERROR_SUCCESS,"original callback receipt");
    const auto first=g_sleepPowerDispatch.latestActualSuspend();
    broadcast(g_hwnd,kSleepPowerForwardMessage,first.type,static_cast<LPARAM>(first.sequence));
-   check(g_powerLifecycle==PowerLifecycle::Suspending&&currentPowerGeneration()==originalGeneration+1&&
-     fixtureFanCount==1&&suspendQueued==1&&visits["steam-prepare"]==1,"first confirmed generation deliberately remains Suspending");
+   check(g_powerLifecycle==(bare?PowerLifecycle::Suspended:PowerLifecycle::Suspending)&&
+     currentPowerGeneration()==originalGeneration+1&&fixtureFanCount==1&&suspendQueued==expectedQueued&&
+     visits["steam-prepare"]==1,"first confirmed delivery owns exactly one generation");
+   if(bare)check(g_sgTask.generation==0&&g_sgConfirmedSuspendGeneration==currentPowerGeneration(),
+     "bare keep-writer suspend retains confirmation but has no mapped SleepTask");
    const auto stop=fixtureFanBoundary;
-   at(nowTick+1500);
+   const auto leaves=suspendLeafCalls;
+   at(nowTick+(bare?1078:1500));
    if(wakeBetween){
     check(suspendResumeSubscriptionCallback(nullptr,PBT_APMRESUMECRITICAL,nullptr)==ERROR_SUCCESS,"distinct wake ingress awaits UI delivery");
     at(nowTick+1);
@@ -379,14 +386,14 @@ int main(int argc,char** argv){
     broadcast(g_hwnd,kSleepPowerForwardMessage,repeat.type,static_cast<LPARAM>(repeat.sequence));
    }else broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
    if(wakeBetween){
-    check(currentPowerGeneration()==originalGeneration+2&&fixtureFanCount==2&&suspendQueued==2&&
+    check(currentPowerGeneration()==originalGeneration+2&&fixtureFanCount==2&&suspendQueued==2*expectedQueued&&
       fixtureFanBoundary!=stop,"pending intervening wake must not merge the next suspend into the first");
    }else{
-    check(currentPowerGeneration()==originalGeneration+1&&fixtureFanCount==1&&suspendQueued==1&&
-      fixtureFanBoundary==stop&&visits["steam-prepare"]==1&&isolationSuspendCalls==1,
+    check(currentPowerGeneration()==originalGeneration+1&&fixtureFanCount==1&&suspendQueued==expectedQueued&&
+      fixtureFanBoundary==stop&&visits["steam-prepare"]==1&&isolationSuspendCalls==1&&suspendLeafCalls==leaves,
       "corroborating suspend without an intervening wake cannot replay the in-flight confirmed generation");
     const auto found=std::find_if(facts.rbegin(),facts.rend(),[](const auto& item){return item.first=="power-suspend-ignored";});
-    check(found!=facts.rend()&&found->second.value("reason",std::string{})=="confirmed-suspending-no-intervening-resume",
+    check(found!=facts.rend()&&found->second.value("reason",std::string{})=="confirmed-suspend-no-intervening-resume",
       "coalescing reason must be scoped to the in-flight generation, not a longer timer window");
     at(nowTick+2000);
     if(wakeAfter){
@@ -396,7 +403,7 @@ int main(int argc,char** argv){
     check(g_powerLifecycle==PowerLifecycle::Ready,"later wake completes through the original owner");
     at(nowTick+1500);
     broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
-    check(currentPowerGeneration()==originalGeneration+2&&fixtureFanCount==2&&suspendQueued==2,
+    check(currentPowerGeneration()==originalGeneration+2&&fixtureFanCount==2&&suspendQueued==2*expectedQueued,
       "new suspend after committed wake owns a fresh generation");
    }
    check(!g_sleepPowerDispatch.pendingSuspend()&&!g_sleepPowerDispatch.hasPending(),"no notification debt remains");

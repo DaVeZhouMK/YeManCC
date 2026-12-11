@@ -1,29 +1,21 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import Dropdown from './Dropdown.vue';
-import { probeCcd, setCcdMode, type CcdProbe, type CcdSetReceipt } from '@/bridge/cpuctl';
+import { ccdState as ccd, ccdControlAvailable as visible, ccdOptions as options,
+  retryCurrentCcd, refreshCcdRuntime, selectCcdMode } from '@/bridge/ccdRuntime';
 import { captureKeyFeedbackAction, feedbackOnGamepadReturn } from '@/bridge/keyFeedback';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { isControlAvailable, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
 
 const root = ref<HTMLElement | null>(null);
-const capability = ref<CcdProbe | null>(null);
 const draft = ref<number | string>(''), baseline = ref<number | string>('');
-const receipt = ref<CcdSetReceipt | null>(null);
-const busy = ref(false), error = ref('');
+const receipt = computed(() => ccd.receipt);
+const busy = computed(() => ccd.busy);
 let active = false, generation = 0;
-const visible = computed(() => capability.value?.supported === true && capability.value.available === true &&
-  capability.value.operation === 'process_affinity' && !capability.value.physicalCcdPowerOff);
-const options = computed(() => [
-  { value: 0, label: 'CCD · 全部' },
-  ...(capability.value?.domains ?? []).map(domain => ({
-    value: domain.index, label: `CCD · ${domain.index}`, sub: `${domain.logical} 个逻辑处理器`,
-  })),
-]);
 const dirty = computed(() => draft.value !== baseline.value);
 const canApply = computed(() => visible.value && !busy.value && typeof draft.value === 'number' &&
   options.value.some(option => option.value === draft.value) &&
-  (dirty.value || receipt.value?.applicationState !== 'applied'));
+  (dirty.value || retryCurrentCcd.value));
 const requested = computed(() => options.value.find(option => option.value === baseline.value)?.label ?? '尚未提交');
 const unconfirmedText = computed(() => {
   const a = receipt.value?.affected;
@@ -45,18 +37,18 @@ async function activate() {
   if (active) return;
   active = true;
   const epoch = ++generation;
-  capability.value = null; receipt.value = null; error.value = ''; busy.value = false;
   draft.value = baseline.value = '';
   try {
-    const next = await probeCcd();
-    if (!active || epoch !== generation) return;
-    capability.value = next;
-    const mode = next.lease?.active ? next.lease.mode : undefined;
-    if (typeof mode === 'number' && options.value.some(option => option.value === mode))
-      draft.value = baseline.value = mode;
+    await refreshCcdRuntime();
+    if (active && epoch === generation && visible.value && !dirty.value) draft.value = baseline.value = ccd.mode;
   } catch { /* An unknown capability has no Settings control. */ }
 }
-function suspend() { active = false; ++generation; capability.value = null; }
+watch(() => ccd.mode, mode => {
+  if (!active) return;
+  if (!dirty.value) draft.value = mode;
+  baseline.value = mode;
+});
+function suspend() { active = false; ++generation; }
 function chooseDraft(value: string | number, accepted: () => void) {
   if (!active || busy.value || draft.value === value || !options.value.some(option => option.value === value)) return;
   draft.value = value;
@@ -92,16 +84,8 @@ async function apply(event: MouseEvent) {
   if (!canApply.value || !ownsAction(event)) return;
   const confirm = captureKeyFeedbackAction(event);
   const epoch = generation, mode = Number(draft.value);
-  busy.value = true; error.value = ''; receipt.value = null;
-  try {
-    const result = await setCcdMode(mode);
-    if (!active || epoch !== generation) return;
-    if (!result.ok || !result.receipt) { error.value = result.msg || 'CCD 请求未取得接受回执'; return; }
-    receipt.value = result.receipt; baseline.value = mode;
-    if (result.receipt.applicationState === 'applied' && confirm && !openGamepadDropdown(topGamepadModal(document))) confirm();
-  } catch (e) {
-    if (active && epoch === generation) error.value = (e as Error).message || 'CCD 请求失败';
-  } finally { if (active && epoch === generation) busy.value = false; }
+  const current = () => active && epoch === generation;
+  if (await selectCcdMode(mode, current) && current() && !openGamepadDropdown(topGamepadModal(document))) confirm?.();
 }
 onMounted(() => {
   window.addEventListener('gp:page-command', pageCommand);
@@ -132,7 +116,7 @@ onBeforeUnmount(() => {
       <span v-if="unconfirmedText">首轮未确认：{{ unconfirmedText }}</span>
       <span v-if="receipt">{{ receipt.backgroundRefresh ? '后台继续跟进后续进程；此处显示首轮回执' : '后台跟进未启动' }}</span>
     </div>
-    <p v-if="error" class="cpu-setting-error" role="alert">{{ error }}</p>
+    <p v-if="ccd.notice" :class="{ 'cpu-setting-error': ccd.noticeError }" :role="ccd.noticeError ? 'alert' : undefined">{{ ccd.notice }}</p>
     <p class="cpu-setting-hint">选择后点击应用才提交；取消不提交，打开设置不会自动套用。</p>
   </section>
 </template>

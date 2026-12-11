@@ -17,6 +17,8 @@ let holdNextActivityPolicy=false;const heldActivityPolicy:((fail?:boolean)=>void
 let holdNextIdleAdmission=false;const heldIdleAdmissions:(()=>void)[]=[];
 let holdPowerRead=false;const heldPowerReads:(()=>void)[]=[];
 let pending:any=null,native:any={phase:'idle',downloadActive:false},gate=false;
+const retiredToggleOnly=process.argv.includes('--retired-toggle');
+let settleToggle: (()=>void)|undefined;
 const initializationResumeOnly=process.argv.includes('--power-initialization-resume');
 const powerSequenceOnly=process.argv.includes('--power-sequence');
 const powerActivityReadmissionOnly=process.argv.includes('--power-activity-readmission');
@@ -39,7 +41,7 @@ win.clearTimeout=(id:number)=>windowTimers.delete(id);
 win.chrome={webview:{addEventListener(_name:string,fn:typeof receive){receive=fn;},postMessage(req:any){if(typeof req.id!=='number')return;calls.push(req);queueMicrotask(()=>{
  const result=(value:any)=>receive({data:{id:req.id,result:value}}),error=(text:string)=>receive({data:{id:req.id,error:text}});
  if(req.cmd==='power.lifecycle'){
-  const snapshot=initializationResumeOnly||powerSequenceOnly||powerActivityReadmissionOnly||powerCacheResumeOnly||powerAdoptedResumeOnly||powerManifestResumeOnly||powerInitialManifestResumeOnly?power:initialPower;
+  const snapshot=retiredToggleOnly||initializationResumeOnly||powerSequenceOnly||powerActivityReadmissionOnly||powerCacheResumeOnly||powerAdoptedResumeOnly||powerManifestResumeOnly||powerInitialManifestResumeOnly?power:initialPower;
   if(holdPowerRead)heldPowerReads.push(()=>result(snapshot));else result(snapshot);
  }
  else if(req.cmd==='app.updatePredownloadActivity'){
@@ -48,7 +50,11 @@ win.chrome={webview:{addEventListener(_name:string,fn:typeof receive){receive=fn
   if(req.args.idle&&holdNextIdleAdmission){holdNextIdleAdmission=false;heldIdleAdmissions.push(()=>result(!reject));}
   else result(!reject);
  }
- else if(req.cmd==='app.updatePredownloadSet'){policy.enabled=req.args.enabled;result({...policy});}
+ else if(req.cmd==='app.updatePredownloadSet'){
+  policy.enabled=req.args.enabled;
+  if(retiredToggleOnly)settleToggle=()=>error('Background update scope expired after commit');
+  else result({...policy});
+ }
  else if(req.cmd==='app.updatePredownloadRead'){
   assert.equal(Number.isSafeInteger(req.args.powerPublicationRevision),true);
   assert.equal(req.args.powerScope?.length,3);
@@ -80,7 +86,52 @@ try{
  const {startUpdatePredownload}=await import('../src/bridge/updatePredownloadService');
  const {updatePredownloadState}=await import('../src/bridge/updatePredownload');
  const idleTimersOnly=process.argv.includes('--idle-timers');
- if(initializationResumeOnly){
+ if(retiredToggleOnly){
+  const {setUpdatePredownloadEnabled}=await import('../src/bridge/updatePredownload');
+  const {captureSharedPowerPublicationPermit}=await import('../src/bridge/powerLifecycleState');
+  observe(true,false);
+  const service=startUpdatePredownload();
+  const requests=(command:string)=>calls.filter(r=>r.cmd===command);
+  const publish=(patch:Partial<typeof power>)=>{
+   power={...power,...patch,publicationRevision:power.publicationRevision+1};
+   receive({data:{event:'power.lifecycleChanged',data:power}});
+  };
+  try{
+   await flush();
+   const permit=captureSharedPowerPublicationPermit();assert.ok(permit);
+   const toggle=setUpdatePredownloadEnabled(false,permit);await flush();
+   check('durable OFF dispatch carries the original Ready publication',()=>{
+    assert.equal(policy.enabled,false);assert.equal(updatePredownloadState.enabled,true);
+    assert.equal(requests('app.updatePredownloadSet').length,1);
+    assert.deepEqual(requests('app.updatePredownloadSet')[0].args,{enabled:false,...permit.wire});
+   });
+   publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:2,observedNotificationSequence:2});
+   await flush();settleToggle?.();
+   const accepted=await toggle;
+   check('retired receipt does not report success or publish an old error',()=>{
+    assert.equal(accepted,false);assert.notEqual(updatePredownloadState.phase,'failed');
+   });
+   const reads=requests('app.updatePredownloadRead').length;
+   await advance(1000);
+   check('suspended service does not read the durable policy or start transfer',()=>{
+    assert.equal(requests('app.updatePredownloadRead').length,reads);
+    assert.equal(requests('app.checkUpdate').length,0);
+   });
+   publish({phase:'ready',hardwareWritesAllowed:true,generation:2,observedNotificationSequence:3});
+   await flush();await advance(1000);
+   check('fresh Ready reads persisted OFF without write replay or network work',()=>{
+    assert.equal(updatePredownloadState.enabled,false);
+    assert.equal(requests('app.updatePredownloadSet').length,1);
+    assert.equal(requests('app.checkUpdate').length,0);assert.equal(requests('app.downloadUpdate').length,0);
+    assert.ok(requests('app.updatePredownloadRead').slice(reads).some(r=>r.args.powerPublicationRevision===power.publicationRevision&&r.args.powerScope?.join(':')==='2:2:3'));
+   });
+   const replay=await setUpdatePredownloadEnabled(true,permit);
+   check('an old input permit cannot be rebound to the new Ready scope',()=>{
+    assert.equal(replay,false);assert.equal(permit.current(),false);
+    assert.equal(requests('app.updatePredownloadSet').length,1);
+   });
+  }finally{service.stop();await flush();}
+ }else if(initializationResumeOnly){
   const {updateSnapshot}=await import('../src/bridge/updateManager');
   const interrupt=process.argv.includes('--interrupt');
   observe(true,true);

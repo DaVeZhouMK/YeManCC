@@ -20,6 +20,7 @@ internal static class PinnedBankedWmiChecks
     internal static IReadOnlyList<(string Name, Action Run)> Cases(Action<bool,string> check, string directory) =>
         new (string,Action)[] {
             ("banked-dormant-endpoint-schema-packing", () => DormantAndPacking(check)),
+            ("banked-apex-air-field-read-replies", () => ApexAirFieldReads(check)),
             ("banked-derived-dispose-return-debt", () => DerivedDisposeDebt(check)),
             ("banked-ambiguous-endpoint-cleanup", () => AmbiguousCleanup(check)),
             ("banked-enumerator-dispose-debt", () => EnumeratorDebt(check)),
@@ -41,6 +42,7 @@ internal static class PinnedBankedWmiChecks
         internal string? Namespace, Query;
         internal TimeSpan? Timeout;
         internal Action<Call>? BeforeInvoke;
+        internal Func<ushort,string>? ReadReply;
         internal World() => Active.Value = this;
         internal FakeResource[] Resources { get { lock(gate) return resources.ToArray(); } }
         internal Call[] Calls { get { lock(gate) return calls.ToArray(); } }
@@ -138,7 +140,7 @@ internal static class PinnedBankedWmiChecks
                 throw new IOException("banked invocation schema changed");
             var call=new Call(method,input,this);World.Record(call);World.BeforeInvoke?.Invoke(call);
             var register=checked((ushort)(((input&0xff)<<8)|((input>>8)&0xff)));
-            if(method=="ReadECReg") arguments[1]="00,"+World.Read(register).ToString("X2");
+            if(method=="ReadECReg") arguments[1]=World.ReadReply?.Invoke(register) ?? ("00,"+World.Read(register).ToString("X2"));
             else if(method=="WriteECReg")
             { World.Write(register,checked((byte)(input>>16)));arguments[1]="00"; }
             else throw new IOException("unexpected banked WMI method");
@@ -161,6 +163,23 @@ internal static class PinnedBankedWmiChecks
     {
         world.ClearFaults();
         if(!owner.TryStop()) throw new InvalidOperationException("banked fixture owner cleanup failed: "+owner.LastFailure);
+    }
+    private static void ApexAirFieldReads(Action<bool,string> check)
+    {
+        using var world=new World();
+        world.ReadReply=register => register switch {
+            0x044A => "0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00",
+            0x044B => "0x00,0x25,0x00,0x00,0x00,0x00,0x00,0x00",
+            _ => throw new IOException("Unexpected AIR field register")
+        };
+        using(var transport=world.Transport())
+        {
+            transport.Initialize();
+            check(transport.ReadByte(0x044A)==0 && transport.ReadByte(0x044B)==37,"banked:air-field-values");
+            check(world.Calls.All(call => call.Method=="ReadECReg") &&
+                world.Calls.Select(call => call.Input).SequenceEqual(new uint[]{0x4A04,0x4B04}),"banked:air-field-read-only-packed-inputs");
+        }
+        world.CheckClosed(check,"air-field-reads");
     }
     private static void DormantAndPacking(Action<bool,string> check)
     {

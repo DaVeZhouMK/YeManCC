@@ -3149,6 +3149,59 @@ static void joinEntryFailureButtonModeBeforeBudget(){
  passed("entry-failure-button-mode-rechecked-before-budget");
 }
 
+// Classifier-side half of the Win5 2026-12-10 nonempty recovery replay.
+// The recovery endpoint is a counted fixture port, not the NT dispatcher.
+static void joinWin5OpenS0ClassifierHandoff(){
+ JoinRepairHooksScope hooks;
+ baseCycle(true,false);
+ auto& wakeFacts=ymcc::sleeppower::nativeWakeFacts;
+ wakeFacts.resetLocked();
+ g_sgLastLiveKernelExit=0;g_sgLastRecoveredKernelExit=0;
+ const auto origin=nowFile,start=nowTick,gen=generation;
+ const auto nativeBoundary=g_sleepPowerDispatch.latestSleepBoundary();
+ check(nativeBoundary&&nativeBoundary.type==PBT_APMSUSPEND&&nativeBoundary.fileTime100ns==origin&&
+       !g_sleepPowerDispatch.pendingSuspend(),"Win5 classifier: original consumed Native suspend receipt missing");
+ joinKernelXml=timeoutXml(506,1,origin);
+ sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+ handle506(1,origin);
+ check(sgLatestKernelControlSuspendEntryFileTime()==origin&&g_sgKernelCycles.latest().entry.at==origin&&
+       !g_sgKernelCycles.latest().exit.at&&frozen&&generation==gen,
+       "Win5 classifier: qualified open 506 or original lease missing");
+ at(start+1375);resumeAutomatic();resumeInteractive();drainActualWake();
+ check(classificationTimerDue&&frozen&&!resumeCount&&!requestCount,
+       "Win5 classifier: early receipts did not hold the exact game owner");
+ const auto firstFact=facts.size();
+ at(classificationTimerDue);sgResumeClassificationTick();
+ const auto complete=std::find_if(facts.begin()+firstFact,facts.end(),[](const auto& row){
+  return row.first=="resume-classification-complete";
+ });
+ check(complete!=facts.end()&&complete->second.at("reason")=="no-entry-failure-evidence"&&
+       complete->second.at("confirmedUserWake")==false,
+       "Win5 classifier: expected actual timeout completion without confirmed wake");
+ check(!actualWakeQueue.empty()&&frozen&&!resumeCount&&!requestCount&&
+       !wakeFacts.snapshot().completedResume.eventFileTime&&generation==gen,
+       "Win5 classifier: timeout did not enqueue common recovery before any terminal 507");
+ check(actualWakeQueue.size()==1&&actualWakeQueue.front().kind==SgWork::WakeSuspend,
+       "Win5 classifier: expected one explicit queued wake");
+ const auto delivery=actualWakeQueue.front();
+ const auto observed=g_sleepPowerDispatch.observedSequence();
+ joinRecoveryHook=+[]{check(!g_sgKernelCycles.latest().exit.at,
+                            "Win5 classifier: unexpected 507 at game recovery endpoint");};
+ drainActualWake();
+ check(!joinRecoveryHook&&!frozen&&resumeCount==1&&!requestCount&&generation==gen&&
+       g_powerLifecycle==PowerLifecycle::Ready,
+       "Win5 classifier: common Ready or game recovery handoff did not reach its counted port");
+ // Serialize only the fixture queue delivery, not a new power/action source.
+ std::cout<<"WIN5_CLASSIFIER_HANDOFF "<<json({{"schema",1},{"kind","WakeSuspend"},
+   {"generation",delivery.generation},{"suspendSerial",delivery.wakeSuspendSerial},
+   {"sleepSequence",delivery.wakeSleepSequence},{"observedSequence",observed},
+   {"manualPauseFence",delivery.wakeManualPauseFence},{"original107",delivery.wakeOriginal107},
+   {"entryOriginal",origin},{"nativeBoundaryTick",start},{"queuedTick",nowTick},
+   {"queuedGameFileTime",delivery.wakeGameQueuedFileTime},{"knownGameEntry",delivery.wakeGameKnownEntry},
+   {"readyAfterWorker",g_powerLifecycle==PowerLifecycle::Ready},{"completed507",false},
+   {"confirmedUserWake",false},{"source","actual-classifier-fixture-queue-port"}}).dump()<<std::endl;
+ passed("win5-open-qualified-s0-classifier-handoff-before-507");
+}
 static void joinS0KernelGeneration(){
  joinAdmissionPrepare(true);
  auto& facts=ymcc::sleeppower::nativeWakeFacts;
@@ -3174,6 +3227,44 @@ static void joinS0KernelGeneration(){
  const auto current=facts.snapshot();
  check(current.completedResume.generation==ingress+1&&current.completedResume.eventFileTime==nowFile&&
        joinKernelSteamNotifications==notifications+1,"current-generation S0 exit lost its completion or Steam notification");
+ // Native records the successor Suspend before its original 506 is delivered.
+ // Let that happen during the old 507 callback, after it captured its original time.
+ const auto latestEntry=g_sgLatestSleepEntryFileTime.load();
+ const auto before=facts.snapshot();
+ const auto steamBefore=joinKernelSteamNotifications;
+ at(nowTick+2);
+ const auto previousExit=nowFile;
+ joinKernelBeforeJournal=[]{
+  at(nowTick+1);
+  g_sleepPowerDispatch.callback(PBT_APMSUSPEND,nowTick,[](const auto&){return true;},nowFile);
+ };
+ deliver();
+ check(!joinKernelBeforeJournal&&g_sleepPowerDispatch.latestSleepBoundary().fileTime100ns>previousExit&&
+       g_sgLatestSleepEntryFileTime.load()==latestEntry,"S0 control did not record the successor Native boundary without a 506");
+ check(facts.snapshot().revision==before.revision&&joinKernelSteamNotifications==steamBefore,
+       "old S0 exit crossed a newer Native Suspend without its 506 and published completion");
+ at(nowTick+1);
+ deliver();
+ check(facts.snapshot().completedResume.eventFileTime==nowFile&&joinKernelSteamNotifications==steamBefore+1,
+       "successor exit newer than Native Suspend must still publish without a delivered 506");
+ const auto beforeUntimed=facts.snapshot();
+ const auto steamBeforeUntimed=joinKernelSteamNotifications;
+ at(nowTick+1);
+ const auto untimed=g_sleepPowerDispatch.callback(PBT_APMSUSPEND,nowTick,[](const auto&){return true;},0);
+ const auto boundary=g_sleepPowerDispatch.latestSleepBoundary();
+ check(untimed&&boundary&&!boundary.fileTime100ns,"untimed Native Suspend control must retain a receipt without original time");
+ const auto postsBeforeUntimed=joinKernelS0Posts;
+ at(nowTick+1);
+ deliver();
+ check(facts.snapshot().revision==beforeUntimed.revision&&joinKernelSteamNotifications==steamBeforeUntimed,
+       "untimed Native Suspend cannot authorize S0 completion or Steam notification");
+ check(joinKernelS0Posts==postsBeforeUntimed+1,"untimed Native Suspend must not erase original window delivery");
+ at(nowTick+1);
+ g_sleepPowerDispatch.callback(PBT_APMSUSPEND,nowTick,[](const auto&){return true;},nowFile);
+ at(nowTick+1);
+ deliver();
+ check(facts.snapshot().completedResume.eventFileTime==nowFile&&joinKernelSteamNotifications==steamBeforeUntimed+1,
+       "known successor boundary must permit a later original exit after an untimed receipt");
  passed("s0-kernel-completion-keeps-ingress-generation");
 }
 
@@ -4868,6 +4959,7 @@ int main(int argc,char** argv){try{
  run("unclassified-wake-publication",joinUnclassifiedWakePublication);
  // The real callback records a manual veto; keep it out of older scenarios.
  run("kernel-publication-time",joinKernelPublicationTime);
+ run("win5-open-s0-classifier-handoff",joinWin5OpenS0ClassifierHandoff);
  run("s0-kernel-generation",joinS0KernelGeneration);
  run("unexpected-wake-button-mode-before-budget",joinUnexpectedWakeButtonModeBeforeBudget);
  run("entry-failure-button-mode-before-budget",joinEntryFailureButtonModeBeforeBudget);

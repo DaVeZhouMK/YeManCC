@@ -5,6 +5,7 @@
 #include <cstdint>
 
 namespace ymcc::monitorgamepad {
+using PowerScope=std::array<std::uint64_t,3>;
 // Same canonical order as gamepad.state and the controller diagrams. Rear/OEM keys
 // are kept in the existing native mask; the status overlay never remaps input.
 enum Button { A, B, X, Y, LB, RB, LT, RT, Back, Start, LS, RS, Up, Down, Left, Right, Count };
@@ -33,4 +34,54 @@ inline Frame project(bool connected,const XINPUT_GAMEPAD& pad,bool guide,std::ui
     if(!connected)return {};
     return {true,guide,buttons(pad),{stickPixel(pad.sThumbLX),-stickPixel(pad.sThumbLY),stickPixel(pad.sThumbRX),-stickPixel(pad.sThumbRY)},oem};
 }
+
+struct PadMark {
+    std::uint8_t x=0,y=0;
+    bool down=false,click=false;
+    bool operator==(const PadMark&) const noexcept=default;
+};
+inline PadMark padMark(bool down,bool click,short x,short y) noexcept {
+    if(!down)return {0,0,false,click};
+    return {std::uint8_t((int(x)+32768)>>10),std::uint8_t((32767-int(y))>>10),true,click};
+}
+struct Accessories {
+    std::array<PadMark,2> pads{};
+    std::uint8_t keys=0; // Steam/PS, then Quick Access/Mute.
+    bool operator==(const Accessories&) const noexcept=default;
+};
+
+struct AccessorySource {
+    PowerScope scope{};
+    std::uint64_t demand=0,intent=0,host=0;
+    bool operator==(const AccessorySource&) const noexcept=default;
+};
+
+// Serialized by the caller. Retain short click edges, not old positions.
+struct AccessorySample {
+    AccessorySource source{};
+    Accessories latest{};
+    std::uint64_t until=0,edgeUntil=0;
+    std::uint8_t clicks=0,keys=0;
+    void update(AccessorySource next,Accessories value,std::uint64_t now) noexcept {
+        if(!next.scope[0]){*this={};return;}
+        if(next!=source||now>=until){*this={};source=next;}
+        if(now>=edgeUntil){clicks=keys=0;}
+        std::uint8_t pressed=0;
+        for(unsigned i=0;i<latest.pads.size();++i)
+            if(value.pads[i].click&&!latest.pads[i].click)pressed|=std::uint8_t(1u<<i);
+        const auto keyDown=std::uint8_t(value.keys&~latest.keys);
+        if(pressed||keyDown){clicks|=pressed;keys|=keyDown;edgeUntil=now+100;}
+        latest=value;until=now+240;
+    }
+    Accessories take(AccessorySource expected,std::uint64_t now) noexcept {
+        if(expected!=source||now>=until){*this={};return {};}
+        auto value=latest;
+        if(now<edgeUntil){
+            for(unsigned i=0;i<value.pads.size();++i)if(clicks&(1u<<i))value.pads[i].click=true;
+            value.keys|=keys;
+        }
+        clicks=keys=0;
+        return value;
+    }
+};
 }

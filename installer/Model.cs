@@ -71,7 +71,18 @@ namespace YeMan.Setup {
   internal static bool IsUserSettingsTarget(string root,string target) {
    return SafeFiles.Under(target,root)&&IsUserSettingsPath(Path.GetFullPath(target).Substring(Path.GetFullPath(root).TrimEnd('\\').Length+1),false);
   }
-  internal static void ExcludeUserSettingsPaths(ISet<string> files) { files.ExceptWith(new List<string>(files).FindAll(p=>IsUserSettingsPath(p,true))); }
+  const string MemReductIni=@"PowerControl\MG-AUTO\memreduct.ini";
+  const string LegacyMemReductIni=@"YeManCC\"+MemReductIni;
+  internal static IEnumerable<string> MemReductIniPaths() { yield return MemReductIni; yield return LegacyMemReductIni; }
+  internal static bool IsMemReductIni(string relative) {
+   string path=relative.Replace('/','\\');
+   return path.Equals(MemReductIni,StringComparison.OrdinalIgnoreCase)||path.Equals(LegacyMemReductIni,StringComparison.OrdinalIgnoreCase);
+  }
+  internal static bool IsMemReductIniTarget(string root,string target) {
+   return SafeFiles.Under(target,root)&&IsMemReductIni(Path.GetFullPath(target).Substring(Path.GetFullPath(root).TrimEnd('\\').Length+1));
+  }
+  // The INI is an optional seed, not an owned removal or rollback target.
+  internal static void ExcludeUserSettingsPaths(ISet<string> files) { files.ExceptWith(new List<string>(files).FindAll(p=>IsUserSettingsPath(p,true)||IsMemReductIni(p))); }
   public static HashSet<string> MutableProgramPaths(string app) {
    var paths=new HashSet<string>(RequiredSettingsPaths,StringComparer.OrdinalIgnoreCase);
    string file=Path.Combine(app,@"PowerControl\settings-baseline.json");

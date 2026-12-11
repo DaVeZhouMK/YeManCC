@@ -774,6 +774,11 @@ def build_handoff(summary_raw, verifier_raw):
             view['fanKeepaliveLeaseBoundariesV1'] = dict(select(fan, ('state', 'scope', 'countsByState')),
                 byArchiveSha256={sha: sources[sha] for item in lane['inputs']
                                  if (sha := item.get('archiveSha256')) in sources})
+        if (acl := verifier.get('fanAclRefusalWitnesses', {})).get('state') == 'verified':
+            sources = acl.get('byArchiveSha256', {})
+            view['fanAclRefusalsV1'] = dict(select(acl, ('state', 'scope', 'countsByState')),
+                byArchiveSha256={sha: sources[sha] for item in lane['inputs']
+                                 if (sha := item.get('archiveSha256')) in sources})
         view['mouseShortcut'] = mouse_shortcut_handoff(lane, verifier)
         view['steamGameLink'] = steam_game_link_handoff(lane, verifier)
         view['virtualSwitch'] = virtual_switch_handoff(lane, verifier)

@@ -13,7 +13,7 @@ internal static class MachineWideInstallTest {
   internal int RecoveryReads, RegistryWrites, VersionReads, RuntimeCalls;
   internal bool CoreBusy, FinalCoreBusy, RestartBeforeRollback, UseRealShortcutGate;
   internal bool ShortcutBundle, RtssBundle, RtssStillRunning;
-  internal Action RuntimeHook;
+  internal Action RuntimeHook, CommittedHook;
   internal string InputBundle;
   internal bool TerminateAfterArchiveIntent;
   internal Boundary(string path) { area=path; Directory.CreateDirectory(area); }
@@ -43,6 +43,7 @@ internal static class MachineWideInstallTest {
   internal override void BackupDirectory(string path) { Directory.CreateDirectory(path); }
   internal override void Save(string path,Receipt receipt) {
    base.Save(path,receipt);
+   if(CommittedHook!=null&&receipt.Phase=="completed"&&receipt.FinishedUtc==null)CommittedHook();
    if(TerminateAfterArchiveIntent&&receipt.Phase=="completed"&&receipt.LegacyInputArchiveCleanup=="pending") {
     using(var self=Process.GetCurrentProcess()){self.Kill();}
    }
@@ -79,6 +80,8 @@ internal static class MachineWideInstallTest {
     files.Add("PowerControl/game-custom.json","incoming per-game");
     files.Add("PowerControl/game-custom.json.bak","incoming per-game backup");
     files.Add("PowerControl/boot_config.json","incoming boot choice");
+    files.Add("PowerControl/MG-AUTO/memreduct.ini","factory Mem Reduct preferences");
+    files.Add("YeManCC/PowerControl/MG-AUTO/memreduct.ini","legacy layout factory INI");
     files.Add("PowerControl/ui-background/dynamic.json.before-upgrade-1","incoming recovery archive");
     files.Add("YeManCC/PowerControl/yeman-settings.json","incoming legacy primary");
     files.Add("YeManCC/PowerControl/yeman-settings.json.bak","incoming legacy backup");
@@ -314,31 +317,62 @@ internal static class MachineWideInstallTest {
    var b=new Boundary(Path.Combine(dir,backupOnly?"backup-only":"clean")){OmitSettingsManifest=backupOnly,IncludeFactorySettingsBackup=true};
    string power=Path.Combine(b.Root,"PowerControl"), settings=Path.Combine(power,"yeman-settings.json"), game=Path.Combine(power,"game-custom.json");
    string legacy=Path.Combine(b.Root,@"YeManCC\PowerControl\yeman-settings.json");
+   string memIni=Path.Combine(power,@"MG-AUTO\memreduct.ini");
+   string legacyIni=Path.Combine(Path.GetDirectoryName(legacy),@"MG-AUTO\memreduct.ini");
+   if(backupOnly){Write(memIni,"custom Mem Reduct preferences");Write(legacyIni,"custom legacy INI");}
    if(backupOnly)Write(legacy+".bak","existing legacy backup");
    if(backupOnly){Write(Image(b),"old core");Write(settings+".bak","user settings backup");Write(game+".bak","user game backup");}
-   Run(b,false);
+   var installed=Run(b,false);
    Check(File.ReadAllText(Image(b))=="new core"&&File.ReadAllText(Path.Combine(power,"settings-defaults-v1.json"))=="managed factory defaults","managed files install");
+   Check(File.ReadAllText(memIni)==(backupOnly?"custom Mem Reduct preferences":"factory Mem Reduct preferences")&&File.ReadAllText(legacyIni)==(backupOnly?"custom legacy INI":"legacy layout factory INI"),"installer preserves an existing Mem Reduct INI and seeds a missing one in both layouts");
+   var journal=Json.Read<FileTransaction.Change[]>(File.ReadAllText(Path.Combine(installed.Backup,"file-journal.json")));
+   Check(!Array.Exists(journal,c=>c.Target==memIni||c.Target==legacyIni),"optional INIs are not managed installer rollback targets");
    Check(!File.Exists(settings)&&!File.Exists(game)&&!File.Exists(Path.Combine(power,"boot_config.json"))&&!File.Exists(Path.Combine(power,@"ui-background\dynamic.json.before-upgrade-1")),"installer never populates absent user-owned paths");
    Check(backupOnly ? File.ReadAllText(settings+".bak")=="user settings backup"&&File.ReadAllText(game+".bak")=="user game backup" : !File.Exists(settings+".bak")&&!File.Exists(game+".bak"),"installed backup ownership is preserved");
    Check(!File.Exists(legacy)&&(backupOnly?File.ReadAllText(legacy+".bak")=="existing legacy backup":!File.Exists(legacy+".bak"))&&File.ReadAllText(Path.Combine(Path.GetDirectoryName(legacy),"managed-resource.dat"))=="managed legacy sibling","legacy user configuration is neither seeded nor replaced and managed sibling still installs");
   }
+  var occupied=new Boundary(Path.Combine(dir,"occupied-ini")){IncludeFactorySettingsBackup=true};
+  string occupiedIni=Path.Combine(occupied.Root,@"PowerControl\MG-AUTO\memreduct.ini");
+  string lateIni=Path.Combine(occupied.Root,@"YeManCC\PowerControl\MG-AUTO\memreduct.ini");
+  Write(Path.Combine(occupiedIni,"user.txt"),"user directory");
+  occupied.CommittedHook=()=>{if(!File.Exists(lateIni))Write(lateIni,"late user preferences");};
+  var occupiedReceipt=Run(occupied,false);
+  Check(File.ReadAllText(Path.Combine(occupiedIni,"user.txt"))=="user directory"&&File.ReadAllText(lateIni)=="late user preferences"&&!HasWarning(occupiedReceipt,"memreduct.ini"),"occupied directory and late first writer survive optional seed without an installation warning");
+  var unavailable=new Boundary(Path.Combine(dir,"ini-parent-blocked")){IncludeFactorySettingsBackup=true};
+  string blockedParent=Path.Combine(unavailable.Root,@"PowerControl\MG-AUTO");
+  Write(blockedParent,"user file in place of a directory");
+  var unavailableReceipt=Run(unavailable,false);
+  Check(File.ReadAllText(blockedParent)=="user file in place of a directory"&&File.ReadAllText(Image(unavailable))=="new core"&&HasWarning(unavailableReceipt,"memreduct.ini")&&File.ReadAllText(Path.Combine(unavailable.Root,@".ymcc-setup\state.json")).Contains("memreduct.ini"),"seed failure is recorded without undoing the committed program or touching the obstruction");
+  var preCommit=new Boundary(Path.Combine(dir,"precommit-failure")){IncludeFactorySettingsBackup=true,RestartBeforeRollback=true};
+  var preCommitReceipt=new Engine(preCommit,s=>{}).Execute(new Plan{DefenderExclusions=false});
+  Check(preCommitReceipt.Phase=="repair-required"&&!File.Exists(Path.Combine(preCommit.Root,@"PowerControl\MG-AUTO\memreduct.ini"))&&!File.Exists(Path.Combine(preCommit.Root,@"YeManCC\PowerControl\MG-AUTO\memreduct.ini")),"an unsuccessful core transaction never publishes optional INIs");
+  var oldSeedOnly=new Boundary(Path.Combine(dir,"obsolete-ini-only"));
+  string seedWork=oldSeedOnly.Work(), seedBackup=Path.Combine(seedWork,"backup"), seedSource=Path.Combine(seedWork,"seed");
+  string existingSeed=Path.Combine(oldSeedOnly.Root,@"PowerControl\MG-AUTO\memreduct.ini");
+  Write(seedSource,"matching first writer bytes");new FileTransaction(seedBackup,seedWork).Put(seedSource,existingSeed);
+  Json.Save(Path.Combine(seedWork,"result.json"),new Receipt{Root=oldSeedOnly.Root,Phase="applying"});
+  Check(new Engine(oldSeedOnly,s=>{}).RecoverInterrupted()==1&&File.ReadAllText(existingSeed)=="matching first writer bytes"&&File.ReadAllText(Path.Combine(seedBackup,"rollback.json")).Contains("memreduct.ini"),"obsolete INI-only intent retains matching bytes without blocking installer recovery");
   var oldInventory=new HashSet<string>(StringComparer.OrdinalIgnoreCase){@"POWERCONTROL\YEMAN-SETTINGS.JSON",@"PowerControl\yeman-settings.json.bak",@"PowerControl\game-custom.json.bak",@"PowerControl\boot_config.json",@"PowerControl\ui-background\dynamic.json.before-upgrade-1",@"PowerControl\Sleep",@"PowerControl\settings-defaults-v1.json",MaintenanceRegistration.MainImage};
+  oldInventory.UnionWith(new[]{@"PowerControl\MG-AUTO\memreduct.ini", "yEMANcc/POWERCONTROL/mg-auto/MEMREDUCT.INI", @"PowerControl\MG-AUTO\memreduct.exe", @"PowerControl\AnotherTool\memreduct.ini"});
   Config.ExcludeUserSettingsPaths(oldInventory);
-  Check(oldInventory.SetEquals(new[]{MaintenanceRegistration.MainImage,@"PowerControl\settings-defaults-v1.json"}),"old removal inventory retains managed claims only");
+  Check(oldInventory.SetEquals(new[]{MaintenanceRegistration.MainImage,@"PowerControl\settings-defaults-v1.json",@"PowerControl\MG-AUTO\memreduct.exe",@"PowerControl\AnotherTool\memreduct.ini"}),"merged removal inventory protects exact Mem Reduct INI paths without excluding other managed files");
 
   var interrupted=new Boundary(Path.Combine(dir,"interrupted"));
   string work=interrupted.Work(), storage=Path.Combine(work,"backup"), source=Path.Combine(work,"candidate"), receipt=Path.Combine(work,"result.json");
   string boot=Path.Combine(interrupted.Root,@"PowerControl\boot_config.json"), gameSettings=Path.Combine(interrupted.Root,@"PowerControl\game-custom.json"), defaults=Path.Combine(interrupted.Root,@"PowerControl\settings-defaults-v1.json");
   string legacyBackup=Path.Combine(interrupted.Root,@"YeManCC\PowerControl\yeman-settings.json.bak");
-  Write(boot,"old boot");Write(defaults,"old template");Write(source,"old installer publication");
+  string interruptedIni=Path.Combine(interrupted.Root,@"PowerControl\MG-AUTO\memreduct.ini");
+  string interruptedLegacyIni=Path.Combine(interrupted.Root,@"YeManCC\PowerControl\MG-AUTO\memreduct.ini");
+  Write(boot,"old boot");Write(defaults,"old template");Write(interruptedLegacyIni,"older user INI");Write(source,"old installer publication");
   var tx=new FileTransaction(storage,work);
-  tx.Put(source,boot);tx.Put(source,gameSettings);tx.Put(source,defaults);tx.Put(source,legacyBackup);
+  tx.Put(source,boot);tx.Put(source,gameSettings);tx.Put(source,defaults);tx.Put(source,legacyBackup);tx.Put(source,interruptedIni);tx.Put(source,interruptedLegacyIni);
   Json.Save(receipt,new Receipt{Root=interrupted.Root,Phase="applying"});
   bool refused=false;
   try{new Engine(interrupted,s=>{}).RecoverInterrupted();}catch(IOException error){refused=error.Message.Contains("boot_config.json")&&error.Message.Contains("game-custom.json");}
   Check(refused&&Json.Read<Receipt>(File.ReadAllText(receipt)).Phase=="repair-required","old protected journal rows remain explicitly unresolved");
   Check(File.Exists(Path.Combine(storage,"file-journal.json"))&&File.ReadAllText(boot)=="old installer publication"&&File.ReadAllText(gameSettings)=="old installer publication","old recovery neither overwrites nor deletes user-owned files, even on matching candidate bytes");
   Check(File.ReadAllText(defaults)=="old template","old recovery still rolls back the managed template");
+  Check(File.Exists(interruptedIni)&&File.ReadAllText(interruptedIni)=="old installer publication"&&File.ReadAllText(interruptedLegacyIni)=="old installer publication","old installer replay neither deletes nor restores Mem Reduct preferences, even with matching candidate bytes");
   Check(File.Exists(legacyBackup)&&File.ReadAllText(legacyBackup)=="old installer publication","old journal does not consume a legacy user backup");
  }
  static void TestRtssUpgrade(string dir) {

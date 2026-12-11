@@ -31,7 +31,7 @@ import {equalSettingsDocuments} from '@/bridge/settingsBaseline';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { createGyroPresentationGate, gyroStickPreviewSample } from '@/bridge/gyroPresentation';
 import { acceptVirtualOutputRuntime, virtualOutputPresentation, type VirtualOutputRuntimeState } from '@/bridge/virtualOutputStatus';
-import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, gyroTelemetryReceiptCurrent, isUiPowerReady, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 
 const simulationOpen = ref(false);
 let simulationFeedbackOrigin: KeyFeedbackScope | null = null;
@@ -56,7 +56,7 @@ const snapshot = ref<InputSettingsSnapshot | null>(null);
 const busy = ref(false);
 const gyroSettingsRoot = ref<HTMLElement|null>(null);
 const removalBusy = ref(false), removalError = ref('');
-const removal = ref<{target:GameCustomProfileTarget;gameName:string;revision:string}|null>(null);
+const removal = ref<{target:GameCustomProfileTarget;gameName:string;revision:string;power:ReturnType<typeof captureSharedPowerPublicationPermit>}|null>(null);
 const inputEditor = ref<GameInputEditor | null>(null);
 const editingGame = computed(() => inputEditor.value?.gameName || '');
 const gameLocked = computed(() => !inputEditor.value);
@@ -64,15 +64,18 @@ const controlsLocked = computed(() => busy.value || removalBusy.value || gameLoc
 async function requestProfileRemoval(): Promise<void> {
   const editor=inputEditor.value;
   if(!editor?.profile || controlsLocked.value)return;
+  const power = isNativeRuntime ? captureSharedPowerPublicationPermit() : null;
+  if (isNativeRuntime && !power) return;
   const target={...editor.target},gameName=editingGame.value;
   removalBusy.value=true;
   try {
-    const config=await loadGameCustomConfig(),current=inputEditor.value;
+    const config=await loadGameCustomConfig('read-only'),current=inputEditor.value;
+    if(power?.current()===false)return;
     const entry=config.entries[target.exe];
     if(!current?.profile || (current.target.exe!==target.exe || current.target.pid!==target.pid || current.target.processCreated!==target.processCreated || current.target.generation!==target.generation) || !entry)
       throw new Error('当前游戏已变化，请重新确认退出专属');
     removalError.value='';
-    removal.value={target,gameName,revision:JSON.stringify([entry,config.rtss[target.exe]])};
+    removal.value={target,gameName,power,revision:JSON.stringify([entry,config.rtss[target.exe]])};
   } catch(error) {status.value=`退出专属失败：${(error as Error).message}`;}
   finally {removalBusy.value=false;}
 }
@@ -84,13 +87,16 @@ function cancelProfileRemoval(): void {
 async function confirmProfileRemoval(): Promise<void> {
   const request=removal.value;
   if(!request || removalBusy.value)return;
+  if (isNativeRuntime && !request.power?.current()) { cancelProfileRemoval(); return; }
   const release=tryAcquireQuickAction('gyro-profile-remove');
   if(!release){removalError.value='已有其它快捷操作正在执行，请稍候';return;}
   removalBusy.value=true;removalError.value='';let deleted=false;
   try {
-    await removeGameCustomProfile(request.target,request.revision);
+    await removeGameCustomProfile(request.target, request.revision, request.power);
     deleted=true;removal.value=null;
-    await restorePerformanceScheduleIfConfigured();
+    if (request.power?.current() === false) throw new Error('电源状态已变化，等待唤醒调度');
+    await restorePerformanceScheduleIfConfigured(undefined, {ownsPowerRequest: request.power?.current});
+    if (request.power?.current() === false) throw new Error('电源状态已变化，等待唤醒调度');
     status.value=`已退出 ${request.gameName} 专属，恢复公用设置`;
   } catch(error) {
     if(deleted)status.value=`专属已删除，恢复公用调度未完成：${(error as Error).message}`;
@@ -341,11 +347,20 @@ const gyroConnected = ref(false);
 let gyroConnectedTimer: ReturnType<typeof window.setTimeout> | null = null;
 let lastSensorEvidenceAt = Number.NEGATIVE_INFINITY;
 let gyroConnectedDeadline = Number.NEGATIVE_INFINITY;
-function expireGyroConnection(): void {
+let gyroConnectionEpoch = 0;
+function clearGyroConnection(): void {
+  ++gyroConnectionEpoch;
+  if (gyroConnectedTimer !== null) window.clearTimeout(gyroConnectedTimer);
+  gyroConnectedTimer = null;
+  lastSensorEvidenceAt = gyroConnectedDeadline = Number.NEGATIVE_INFINITY;
+  gyroConnected.value = false;
+}
+function expireGyroConnection(epoch: number): void {
+  if (epoch !== gyroConnectionEpoch) return;
   gyroConnectedTimer = null;
   const remaining = gyroConnectedDeadline - performance.now();
   if (remaining > 0) {
-    gyroConnectedTimer = window.setTimeout(expireGyroConnection, remaining);
+    gyroConnectedTimer = window.setTimeout(() => expireGyroConnection(epoch), remaining);
   } else {
     gyroConnected.value = false;
   }
@@ -353,16 +368,15 @@ function expireGyroConnection(): void {
 function noteGyroConnected(receivedAt: number): void {
   gyroConnectedDeadline = receivedAt + 1000;
   if (gyroConnectedDeadline <= performance.now()) {
-    if (gyroConnectedTimer) window.clearTimeout(gyroConnectedTimer);
-    gyroConnectedTimer = null;
-    gyroConnected.value = false;
+    clearGyroConnection();
     return;
   }
   gyroConnected.value = true;
   // Extend the deadline, not one new timeout per telemetry frame. The live
   // timer rechecks that deadline, preserving the original one-second expiry.
   if (gyroConnectedTimer === null) {
-    gyroConnectedTimer = window.setTimeout(expireGyroConnection,
+    const epoch = gyroConnectionEpoch;
+    gyroConnectedTimer = window.setTimeout(() => expireGyroConnection(epoch),
       Math.max(1, gyroConnectedDeadline - performance.now()));
   }
 }
@@ -442,8 +456,8 @@ function controllerCalibRequestId(value: unknown): string | null {
   return null;
 }
 function handleCalibStatus(detail: CalibStatusDetail, readback = false): boolean {
+  if (!readback && !controllerCalibrationReceiptCurrent(detail ?? {})) return false;
   if (isScopedCalibrationProvider(detail?.provider)) {
-    if (!readback && !controllerCalibrationReceiptCurrent(detail)) return false;
     const request = controllerCalibRequest;
     const id = controllerCalibRequestId(detail.requestId);
     if (detail.requestId !== undefined && !id) return false;
@@ -467,8 +481,8 @@ function handleCalibStatus(detail: CalibStatusDetail, readback = false): boolean
   return true;
 }
 function handleCalibResult(detail: CalibResultDetail): void {
+  if (!controllerCalibrationReceiptCurrent(detail ?? {})) return;
   if (isScopedCalibrationProvider(detail?.provider)) {
-    if (!controllerCalibrationReceiptCurrent(detail)) return;
     const request = controllerCalibRequest;
     const id = controllerCalibRequestId(detail.requestId);
     if (!request || !id) return;
@@ -973,7 +987,30 @@ function ensureMotionTrigger(): void {
 // 抖动根因 A（2026-09-14）：telemetry 12.5Hz 直写 6 个响应式变量造成页面抖动。
 // 渲染门：最新一帧暂存，requestAnimationFrame 每帧最多应用一次；
 // 拖拽滑块期间冻结页面级 XYZ 芯片刷新（气泡 .dot 照常刷新）。
-const gyroPresentation = createGyroPresentationGate({ present: applyTelemetry });
+let gyroPresentationScope: string | undefined;
+function retireGyroPresentation(): void {
+  gyroPresentation.clear();
+  clearGyroConnection();
+  sampleSequence.value = sampleTimestamp.value = null;
+  gyroAxes.value = {x:0,y:0,z:0}; gyroOrientation.value = null;
+  simulationAdmitted.value = stickPreviewAdmitted.value = false;
+  simulationMotion.value = stickPreviewMotion.value = {x:0,y:0};
+  stickPreviewTarget.value = ''; stickPreviewReceivedAt.value = -Infinity;
+}
+function reconcileGyroPresentationPower(): boolean {
+  if (!isNativeRuntime) return true;
+  const power = getSharedPowerLifecycle();
+  const next = isUiPowerReady(power) ? sharedPowerOperationKey(power) : undefined;
+  if (next !== gyroPresentationScope) {
+    gyroPresentationScope = next;
+    retireGyroPresentation();
+  }
+  return next !== undefined;
+}
+const gyroPresentation = createGyroPresentationGate({ present: (frame, receivedAt) => {
+  const origin = gyroPresentationScope;
+  if (reconcileGyroPresentationPower() && origin === gyroPresentationScope) applyTelemetry(frame, receivedAt);
+} });
 let stopGyroVisibility: (() => void) | null = null;
 let previewPointerDown = false;
 function onGyroPreviewPointerDown(e: PointerEvent): void {
@@ -986,8 +1023,10 @@ function onGyroPreviewPointerUp(): void {
   previewPointerDown = false;
 }
 function telemetry(event: Event): void {
-  const detail = normalizeGyroTelemetry((event as CustomEvent<unknown>).detail);
-  if (!detail) return;
+  const receipt = (event as CustomEvent<unknown>).detail;
+  if (isNativeRuntime && !gyroTelemetryReceiptCurrent(receipt, getSharedPowerLifecycle())) return;
+  const detail = normalizeGyroTelemetry(receipt);
+  if (!detail || !reconcileGyroPresentationPower()) return;
   const receivedAt = performance.now();
   if (hasGyroSensorEvidence(detail)) lastSensorEvidenceAt = receivedAt;
   gyroPresentation.push(detail, receivedAt);
@@ -1398,6 +1437,8 @@ function applyVirtualReceipt(output: VirtualOutputRuntimeState | null): void {
   virtualOutputRuntime.value = accepted;
 }
 function observeVirtualPower(power: SharedPowerLifecycleSnapshot): void {
+  reconcileSourceProbePower();
+  reconcileGyroPresentationPower();
   if (isNativeRuntime && !editorPower?.current()) {
     retireCalibrationPresentation();
     retireGyroRange();
@@ -1494,10 +1535,10 @@ onDeactivated(() => {
   saveFeedback.clear();
   setGyroTelemetryInterest(telemetry, false);
   simulationSettings.value=null;simulationOpen.value=false;
-  ++sourceProbePollToken;
-  sourceProbeRunning.value = false;
+  retireSourceProbe();
   previewPointerDown = false;
   gyroPresentation.setActive(false);
+  retireGyroPresentation();
 });
 onBeforeUnmount(() => {
   gyroPageActive = false;
@@ -1507,13 +1548,13 @@ onBeforeUnmount(() => {
   ++operationFeedbackEpoch;
   saveFeedback.clear();
   setGyroTelemetryInterest(telemetry, false);
-  ++sourceProbePollToken;
+  retireSourceProbe();
   gyroPresentation.dispose();
   stopGyroVisibility?.();
   stopGyroVisibility = null;
   stopOverride?.();
   retireQueuedSave();
-  if (gyroConnectedTimer) window.clearTimeout(gyroConnectedTimer);
+  clearGyroConnection();
   clearCalibTimeout();
   controllerCalibRequest = null;
   if (offCalibResult) offCalibResult();
@@ -1526,23 +1567,45 @@ onBeforeUnmount(() => {
 });
 const sourceProbeRunning = ref(false);
 const sourceProbeMessage = ref('');
-let sourceProbePollToken = 0;
+const sourceProbePowerInterrupted = '检测因电源状态变化而中断，请重试';
+let sourceProbe: { abort: AbortController; powerCurrent: () => boolean } | null = null;
+function retireSourceProbe(message?: string): void {
+  const retired = sourceProbe;
+  if (!retired) return;
+  sourceProbe = null;
+  if (message) sourceProbeMessage.value = message;
+  sourceProbeRunning.value = false;
+  retired.abort.abort();
+}
+function reconcileSourceProbePower(): void {
+  if (sourceProbe && !sourceProbe.powerCurrent()) retireSourceProbe(sourceProbePowerInterrupted);
+}
+function waitSourceProbePoll(signal: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    if (signal.aborted) { resolve(); return; }
+    const finish = () => { signal.removeEventListener('abort', cancel); resolve(); };
+    const cancel = () => { window.clearTimeout(timer); finish(); };
+    const timer = window.setTimeout(finish, 250);
+    signal.addEventListener('abort', cancel, { once: true });
+  });
+}
 async function detectMotionSources(event: MouseEvent): Promise<void> {
-  if (!loaded.value || sourceProbeRunning.value || controlsLocked.value || calibrating.value || calibrationStarting.value) return;
+  if (!gyroPageActive || !loaded.value || sourceProbeRunning.value || controlsLocked.value || calibrating.value || calibrationStarting.value) return;
   const power = getSharedPowerLifecycle();
   const powerScope = sharedPowerWriteScope(power), powerPublicationRevision = power?.publicationRevision;
   const operation = sharedPowerOperationKey(power);
   if (isNativeRuntime && (!isUiPowerReady(power) || power?.known !== true || power.scopeReadbackPending || !operation || !powerScope ||
     typeof powerPublicationRevision !== 'number' || !Number.isSafeInteger(powerPublicationRevision) || powerPublicationRevision < 0)) return;
   const accepted = captureGyroConfirmation(event);
-  const token = ++sourceProbePollToken;
-  const current = () => {
-    if (token !== sourceProbePollToken) return false;
+  const powerCurrent = () => {
     if (!isNativeRuntime) return true;
     const live = getSharedPowerLifecycle();
     return isUiPowerReady(live) && live?.known === true && !live.scopeReadbackPending &&
       live.publicationRevision === powerPublicationRevision && sharedPowerOperationKey(live) === operation;
   };
+  const owned = { abort: new AbortController(), powerCurrent };
+  sourceProbe = owned;
+  const current = () => sourceProbe === owned && gyroPageActive && powerCurrent();
   sourceProbeRunning.value = true;
   sourceProbeMessage.value = '正在检测，请轻轻转动设备';
   const messages: Record<string, string> = {
@@ -1552,13 +1615,13 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
     'source-changed': '来源已变化，请稍后重新检测',
     'sensor-thread-unavailable': '当前无法检测，请开启陀螺仪后重试',
     'sensor-thread-wake-failed': '检测未开始，请重试',
-    'power-transition': '检测因电源状态变化而中断，请重试',
+    'power-transition': sourceProbePowerInterrupted,
     busy: '已有检测正在进行，稍后可导出日志',
   };
   try {
     if (!current()) return;
     const request = await invoke<{ ok: boolean; reason?: string; requestId?: number; truncated?: boolean }>('gyro.windowsSourceProbe.start',
-      isNativeRuntime ? { powerScope, powerPublicationRevision } : {});
+      isNativeRuntime ? { powerScope, powerPublicationRevision } : {}, { signal: owned.abort.signal });
     if (!current()) return;
     if (request?.ok !== true || !Number.isSafeInteger(request.requestId) || Number(request.requestId) <= 0) {
       sourceProbeMessage.value = messages[request?.reason || ''] || '暂时无法检测，请导出日志';
@@ -1566,10 +1629,10 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
     }
     accepted?.();
     for (let i = 0; i < 24 && current(); i++) {
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
+      await waitSourceProbePoll(owned.abort.signal);
       if (!current()) return;
       const result = await invoke<{ busy?: boolean; contextCurrent?: boolean; observationState?: string;
-        lastObservation?: { requestId?: number }; currentPairEvidence?: { parts?: { kind?: string; rawSourceCurrent?: boolean }[] }[] }>('gyro.windowsSourceProbe.get', {});
+        lastObservation?: { requestId?: number }; currentPairEvidence?: { parts?: { kind?: string; rawSourceCurrent?: boolean }[] }[] }>('gyro.windowsSourceProbe.get', {}, { signal: owned.abort.signal });
       if (!current()) return;
       if (result.lastObservation?.requestId !== request.requestId) continue;
       if (result.busy) continue;
@@ -1586,10 +1649,7 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
   } catch {
     if (current()) sourceProbeMessage.value = '检测暂未完成，请导出日志';
   } finally {
-    if (token === sourceProbePollToken) {
-      if (!current()) sourceProbeMessage.value = messages['power-transition'];
-      sourceProbeRunning.value = false;
-    }
+    if (sourceProbe === owned) retireSourceProbe(powerCurrent() ? undefined : sourceProbePowerInterrupted);
   }
 }
 </script>

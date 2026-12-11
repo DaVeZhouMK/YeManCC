@@ -6,7 +6,7 @@ namespace SleepRecoveryApi {
 using namespace ymcc::sleeprecovery;
 struct Ticket {
     std::string id;
-    ULONGLONG issued=0,generation=0,inputEpoch=0;
+    ULONGLONG issued=0,generation=0,inputEpoch=0,qualifiedEntry=0;
     std::shared_ptr<ymcc::inputHost::sharedPower::Scope> repairPower;
     std::vector<SgWakeRecoveryEntry> entries;
     bool stale=false,inputAllowed=false;
@@ -121,12 +121,13 @@ static bool inputAllowed(const json& i,ULONGLONG generation,ULONGLONG epoch) {
         inputBindingAllowed(number(i,"boundGeneration"),generation,number(i,"powerBindingProofGeneration"))&&!flag(i,"faultHold");
 }
 static bool repairPowerCurrent(const Ticket& t) noexcept {
-    return t.repairPower&&t.repairPower->power().generation==t.generation&&t.repairPower->current();
+    return sgSleepRepairPowerCurrent(t.generation,t.qualifiedEntry,t.repairPower);
 }
 static std::string gate(const Ticket& t,const Leases& now,bool confirmed,bool tokenKnown) {
     auto refusal=repairGate(confirmed,g_aiFanMockSession.isolated,g_exitRequested.load(),
         g_powerLifecycle.load()==PowerLifecycle::Ready,hardwareWriteAllowed(),sgSleepRetryActive(),
         sgWakeGameRecoveryHasWork(),tokenKnown,t.issued,GetTickCount64(),t.generation,currentPowerGeneration(),sameLeases(now,t));
+    if(refusal.empty()&&t.qualifiedEntry!=sgLatestKernelControlSuspendEntryFileTime())return "kernel-entry-changed";
     if(refusal.empty()&&!repairPowerCurrent(t))return "power-admission-revoked";
     return refusal;
 }
@@ -136,7 +137,9 @@ static json inspect(const json& a) {
         const auto id=number(a,"appid");if(!id||id>MAXDWORD)throw std::runtime_error("invalid-steam-appid");ids.push_back(id);
     }
     std::lock_guard<std::mutex> lock(mx);Ticket t;
-    t.repairPower=ymcc::inputHost::sharedPower::Scope::create(&readSharedSystemPower,g_sharedPowerRevocations,false);
+    t.qualifiedEntry=sgLatestKernelControlSuspendEntryFileTime();
+    t.repairPower=ymcc::inputHost::sharedPower::Scope::createSleepRepair(&readSharedSystemPower,g_sharedPowerRevocations,
+        &sgLatestKernelControlSuspendEntryFileTime,t.qualifiedEntry);
     t.generation=t.repairPower?t.repairPower->power().generation:currentPowerGeneration();
     t.id="sleep-check-"+std::to_string(GetTickCount64())+"-"+std::to_string(++serial);
     json state,games=json::array(),input;Leases leases;
@@ -231,9 +234,9 @@ static json repair(const json& a,unsigned long long autoEpoch=0) {
     }
     const std::string id=latest.id;latest.id.clear(); // single use; ambiguous IPC never retries a repair
     const auto admission=std::move(latest.repairPower);
-    const auto powerCurrent=[&]{return admission&&admission->current();};
+    const auto powerCurrent=[&]{return sgSleepRepairPowerCurrent(latest.generation,latest.qualifiedEntry,admission);};
     const bool queued=!latest.entries.empty()&&powerCurrent()&&
-        sgBeginUserSleepGameRecoveryUnlocked(latest.generation,latest.entries,id,autoEpoch,admission);
+        sgBeginUserSleepGameRecoveryUnlocked(latest.generation,latest.entries,id,autoEpoch,admission,latest.qualifiedEntry);
     bool reconciled=false;
     if(latest.entries.empty()&&latest.stale&&!now.owner&&now.count==0&&powerCurrent()){
         sgReconcileSleepGameFlagsAfterRecoveryCancel("user-inspected-repair");reconciled=true;

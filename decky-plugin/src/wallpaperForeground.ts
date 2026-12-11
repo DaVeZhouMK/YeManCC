@@ -72,7 +72,14 @@ export class WallpaperForeground {
   }
   // The authenticated host alone supplies current native Big Picture admission.
   // Local focus can request proof, but cannot grant playback by itself.
-  confirmNative(current:boolean){const admitted=current&&!this.screensaver;if(admitted)this.cancelForegroundRecheck();if(this.stopped||this.nativeCurrent===admitted)return;this.nativeCurrent=admitted;this.publish();}
+  confirmNative(current:boolean){
+    // A reply can arrive while CEF is still settling a foreground hint.
+    // Keep waiting for local focus, then ask for fresh host proof.
+    const admitted=current&&!this.screensaver&&!this.recheck;
+    if(admitted)this.cancelForegroundRecheck();
+    if(this.stopped||this.nativeCurrent===admitted)return;
+    this.nativeCurrent=admitted;this.publish();
+  }
   // CEF may restore the document without another Window focus edge. A real
   // DOM focus event can confirm recovery; synthetic/background navigation cannot.
   revalidateFocus(event:Event){
@@ -83,6 +90,12 @@ export class WallpaperForeground {
   }
   private pauseForegroundRecheck(){if(this.recheckTimer===null)return;this.view?.clearTimeout(this.recheckTimer);this.recheckTimer=null;}
   cancelForegroundRecheck(){this.recheck=null;this.pauseForegroundRecheck();}
+  recheckAfterMenuOpen(){
+    // After the finite checks end, a real menu opening can observe silent
+    // focus restoration. It neither starts work nor grants native admission.
+    if(!this.recheck||this.recheck.attempt<=focusSettlementDelays.length)return;
+    this.advanceForegroundRecheck();
+  }
   recheckFromNativeHint(receipt:(veto:string|null,settled:boolean)=>void){
     if(this.stopped)return;
     // CEF can settle focus or visibility without dispatching a DOM edge.
@@ -102,6 +115,10 @@ export class WallpaperForeground {
     }
     if(renewedReceipt)return false;
     if(work.attempt>focusSettlementDelays.length)return false;
+    if(this.nativeCurrent){
+      this.nativeCurrent=false;this.publish();
+      if(this.recheck!==work)return false;
+    }
     if(veto==='document-hidden'||veto==='document-suspended'||veto==='screensaver'){
       // Park one hint without a timer until the covering state is removed.
       work.receipt(veto,settled);return false;
@@ -131,9 +148,10 @@ export class WallpaperForeground {
     this.publish();
   };
   private blur=()=>{
-    // Hidden, frozen or screensaver-covered CEF can report stale focus with a late blur.
+    // If the document already reported focus loss, a delayed blur confirms it;
+    // it must not cancel the pending return hint based on the old Window flag.
     if(this.recheck&&!this.screensaver&&!this.frozen&&this.doc.visibilityState!=='hidden'&&
-      (this.focused||this.documentFocused()))this.cancelForegroundRecheck();
+      this.documentFocused())this.cancelForegroundRecheck();
     if(!this.focused&&!this.nativeCurrent)return;
     this.focused=false;this.nativeCurrent=false;this.publish();
   };

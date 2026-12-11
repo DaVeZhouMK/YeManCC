@@ -23,6 +23,21 @@ internal static class PinnedFanSourceChecks
     private const string Token="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     private const string Max3Class="YeManCC.SourceDevices.GPDWinMax3";
 
+    internal static void CheckApexAirIdentity(Action<bool,string> check)
+    {
+        const string vendor = "ONE-NETBOOK";
+        check(FanCapabilityCatalog.MatchPinnedFanSource(vendor, "ONEXPLAYER APEX AIR") is null,
+            "air:observed-board-has-no-pinned-fan-route");
+        check(FanCapabilityCatalog.FindPinnedFanSource("YeManCC.SourceDevices.OneXPlayerApexAir") is null,
+            "air:ymcc-input-identity-does-not-register-a-fan-writer");
+        foreach (var (board, model) in new[] { ("ONEXPLAYER 3", "OneXPlayer3"), ("ONEXPLAYER X2", "OneXPlayerX2") })
+        {
+            var source = FanCapabilityCatalog.MatchPinnedFanSource(vendor, board);
+            check(source is not null && source.ModelClass == "HandheldCompanion.Devices." + model &&
+                source.Transport == PinnedFanTransportKind.WmiBankedEc, "air:exact-existing-wmi-route-" + model);
+        }
+    }
+
     internal static void CheckMax3(Action<bool,string> check)
     {
         var source=FanCapabilityCatalog.FindPinnedFanSource(Max3Class)!;

@@ -504,13 +504,16 @@ static void recordLifecycleWire(const json& value){emitted.push_back(value);stag
 static std::vector<std::pair<std::string,json>> acdcWire;
 static unsigned acdcMainRefusals=0,acdcMainAttempts=0,acdcChildDeliveries=0;
 static bool acdcSuspendDuringMainPost=false;
+using AcDcWirePort=std::pair<int,std::string>;
+static std::function<void(const AcDcWirePort&)> acdcBeforePost;
+static std::vector<AcDcWirePort> acdcPosted;
 static ymcc::sleeppower::Dispatch::Receipt acdcReenteredSuspend;
 static bool recordAcDcMain(const json& value){
  ++acdcMainAttempts;
  if(acdcMainRefusals){--acdcMainRefusals;return false;}
  acdcWire.emplace_back("power.sourceChanged",value);return true;
 }
-static void ipc_emit(const char* name,const json& value){if(std::string_view(name).starts_with("power.resume-ui-")){webViewProbeEvents.emplace_back(name);return;}if(std::string(name)=="fan.resume-ready"){++fixtureFanReadySignals;return;}if(std::string(name)=="cpu.undervolt.state"){stage("cpu-undervolt-state",g_powerGeneration.load());return;}if(std::string_view(name)=="power.sourceChanged"){recordAcDcMain(value);return;}if(std::string_view(name)=="power.acChanged"||std::string_view(name)=="power.sourceHeartbeat"){acdcWire.emplace_back(name,value);return;}if(std::string(name)!="power.lifecycleChanged")throw std::runtime_error("unexpected event");if(value.value("fanWakeOnly",false)){ipc_broadcast_json_event({{"event",name},{"data",value}});return;}recordLifecycleWire(value);}
+static void ipc_emit(const char* name,const json& value){if(std::string_view(name).starts_with("power.resume-ui-")){webViewProbeEvents.emplace_back(name);return;}if(std::string(name)=="fan.resume-ready"){++fixtureFanReadySignals;return;}if(std::string(name)=="cpu.undervolt.state"){stage("cpu-undervolt-state",g_powerGeneration.load());return;}if(std::string_view(name)=="power.sourceChanged"){recordAcDcMain(value);return;}if(std::string_view(name)=="power.sourceHeartbeat"){ipc_broadcast_json_event({{"event",name},{"data",value}});return;}if(std::string_view(name)=="power.acChanged"){acdcWire.emplace_back(name,value);return;}if(std::string(name)!="power.lifecycleChanged")throw std::runtime_error("unexpected event");if(value.value("fanWakeOnly",false)){ipc_broadcast_json_event({{"event",name},{"data",value}});return;}recordLifecycleWire(value);}
 struct UiCostIpcScope{explicit UiCostIpcScope(const char*){}};
 struct FixtureIpcChild{bool view=true;};
 static FixtureIpcChild fixtureIpcChild;
@@ -526,8 +529,21 @@ static json sharedFactChildLast;
 static std::map<int,unsigned> sharedFactChildAttempts,sharedFactChildRefusals;
 static std::map<int,std::vector<json>> sharedFactChildReceived;
 static json childRetryObservations=json::array();
-[[maybe_unused]] static bool ipc_post_json(int child,const json& message,const std::string&,std::optional<std::wstring>*){
- if(message.at("event")=="power.acDcChanged")return true;
+[[maybe_unused]] static bool ipc_post_json(int child,const json& message,const std::string&,std::optional<std::wstring>*,
+    const std::function<bool()>& deliveryCurrent={}){
+ const auto& event=message.at("event").get_ref<const std::string&>();
+ if(event=="power.sourceChanged"||event=="power.acChanged"||event=="power.acDcChanged"||event=="power.sourceHeartbeat"){
+  if(!ipc_view_for_child(child))return false;
+  const AcDcWirePort endpoint{child,event};
+  if(acdcBeforePost)acdcBeforePost(endpoint);
+  if(deliveryCurrent&&!deliveryCurrent())return false;
+  acdcPosted.push_back(endpoint);
+ }
+ if(event=="power.acDcChanged")return true;
+ if(event=="power.sourceHeartbeat"){
+  if(!child)acdcWire.emplace_back(event,message.at("data"));
+  return true;
+ }
  if(message.at("event")=="power.acChanged"){
   if(!child)acdcWire.emplace_back("power.acChanged",message.at("data"));
   return true;
@@ -539,6 +555,9 @@ static json childRetryObservations=json::array();
    acdcReenteredSuspend=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPEND,++serial);
   return accepted;
  }
+ // This projects the converter / COM boundary, not another power source.
+ if(faultStage=="wire-convert")stage("wire-convert",g_powerGeneration.load());
+ if(deliveryCurrent&&!deliveryCurrent())return false;
  if(child){
   ++sharedFactChildPosts;++sharedFactChildAttempts[child];
   if(auto& refusals=sharedFactChildRefusals[child];refusals){--refusals;return false;}
@@ -684,7 +703,8 @@ static void sgClearInternalSleepRequest(const char*){}
 static void sgClearUnexpectedWake(const char*,bool,ULONGLONG=0){}
 static void sleepRecoveryAutoInteractiveResume(unsigned long long,ULONG,ULONGLONG){++classificationInteractive;}
 static void sgRecordFact(const char*,const json&){++classificationFacts;stage("classification-record",g_powerGeneration.load());}
-static void handlePowerResumeNotification(SgWork,const char*){++classificationHandlerCalls;stage("classification-handler",g_powerGeneration.load());sgCompleteSharedWakeClassification(g_powerGeneration.load());}
+struct SgWorkItem;
+static void handlePowerResumeNotification(SgWork,const char*,SgWorkItem*,bool){++classificationHandlerCalls;stage("classification-handler",g_powerGeneration.load());sgCompleteSharedWakeClassification(g_powerGeneration.load());}
 
 static void sgRevokeResumeEntryObservation(){}
 static void sgSleepTimeoutClassificationComplete(unsigned long long){}
@@ -2077,6 +2097,61 @@ int main(int argc,char** argv){
        "the current scope picks up the edge after superseded main delivery");
    g_children.clear();
  });
+ run("power-source-wire-rechecks-every-receiver",[]{
+   const std::vector<AcDcWirePort> immediate{{0,"power.sourceChanged"},{0,"power.acDcChanged"},
+       {1,"power.sourceChanged"},{1,"power.acDcChanged"},{2,"power.sourceChanged"},{2,"power.acDcChanged"}};
+   const std::vector<AcDcWirePort> debounced{{0,"power.acChanged"},{0,"power.acDcChanged"},
+       {1,"power.acChanged"},{1,"power.acDcChanged"},{2,"power.acChanged"},{2,"power.acDcChanged"}};
+   const std::vector<AcDcWirePort> heartbeat{{0,"power.sourceHeartbeat"},{1,"power.sourceHeartbeat"},{2,"power.sourceHeartbeat"}};
+   for(const auto* route:{&immediate,&debounced,&heartbeat})for(size_t i=0;i<route->size();++i){
+    reset();acdcPosted.clear();acdcWire.clear();acdcMainRefusals=0;
+    g_children.emplace_back(1,&fixtureIpcChild);g_children.emplace_back(2,&fixtureIpcChild);
+    ymcc::sleeppower::SharedPowerV1 captured;
+    require(ymcc::sleeppower::capturePowerObservation(&readSharedSystemPower,captured),"capture the actual public Ready reader");
+    ymcc::sleeppower::Dispatch::Receipt pending;
+    acdcBeforePost=[&](const AcDcWirePort& port){
+      if(port==route->at(i))pending=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPEND,++serial);
+    };
+    const auto sent=emitScopedPowerSource(route->front().second.c_str(),{{"known",true},{"ac",true}},captured);
+    acdcBeforePost={};
+    require(pending&&!sent&&acdcPosted==std::vector<AcDcWirePort>(route->begin(),route->begin()+i),
+       "an interrupted source fact stops at the conversion boundary for primary, compatibility and heartbeat posts");
+    g_sleepPowerDispatch.complete(pending,++serial);settle();
+   }
+   acdcPosted.clear();g_view=false;
+   ymcc::sleeppower::SharedPowerV1 captured;
+   require(ymcc::sleeppower::capturePowerObservation(&readSharedSystemPower,captured),"capture current Ready for a child-only heartbeat");
+   require(emitScopedPowerSource("power.sourceHeartbeat",{{"known",true}},captured)&&
+       acdcPosted==std::vector<AcDcWirePort>(heartbeat.begin()+1,heartbeat.end()),
+       "a current informational heartbeat can still reach children without a main view");
+   g_view=true;acdcPosted.clear();
+   acdcBeforePost=[](const AcDcWirePort&){++g_sharedPowerPublicationRevision;};
+   const auto sent=emitScopedPowerSource("power.sourceChanged",{{"known",true}},captured);
+   acdcBeforePost={};
+   require(sent&&acdcPosted==immediate,"a diagnostic-only revision does not break a healthy source edge");
+   // The actual source owner must leave an interrupted main edge uncommitted.
+   ymcc::powerSource::setExternalReader(acdcFixtureSource);
+   struct Restore{~Restore(){ymcc::powerSource::setExternalReader(nullptr);}} restore;
+   (void)ymcc::powerSource::refresh(true);
+   acdcPosted.clear();acdcWire.clear();acdcMainAttempts=acdcChildDeliveries=0;
+   g_lastAcState=g_lastPublishedAcState=0;g_acSwitchTicks.clear();acdcDebounceFixtureCallback=nullptr;
+   ymcc::sleeppower::Dispatch::Receipt pending;
+   acdcBeforePost=[&](const AcDcWirePort& port){
+    if(port==immediate.front())pending=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPEND,++serial);
+   };
+   productionPublishPowerSourceReceipt(g_hwnd,"fixture-conversion-interrupted");
+   acdcBeforePost={};
+   require(pending&&g_lastAcState==1&&g_lastPublishedAcState==0&&acdcPosted.empty()&&
+       !acdcDebounceFixtureCallback&&g_acSwitchTicks.size()==1,
+       "interrupted conversion records the physical edge but does not commit IPC or arm debounce");
+   g_sleepPowerDispatch.complete(pending,++serial);settle();
+   productionPublishPowerSourceReceipt(g_hwnd,"fixture-next-current-source");
+   productionPublishPowerSourceReceipt(g_hwnd,"fixture-duplicate-sample");
+   require(g_lastPublishedAcState==1&&acdcMainAttempts==1&&acdcChildDeliveries==2&&
+       acdcDebounceFixtureCallback&&g_acSwitchTicks.size()==1,
+       "the next current sample settles the edge once without counting it again or adding a retry");
+   g_children.clear();
+ });
  run("power-source-refused-timer-continues-current-scope",[]{
    ymcc::powerSource::setExternalReader(acdcFixtureSource);
    struct ResetSource{~ResetSource(){refuseAcDcTimer=false;ymcc::powerSource::setExternalReader(nullptr);}} resetSource;
@@ -2349,6 +2424,41 @@ int main(int argc,char** argv){
        count("sensors")==sensors&&msiAttempts==msiReady&&!g_sharedPowerProjectionPending&&!g_sleepPowerRedeliveryArmed,
        "both child views and the main view receive current denial, without replaying Native work");
    settle();g_powerLifecycle=PowerLifecycle::Ready;g_hardwareWriteGate=true;start();currentReady();
+  }
+ });
+ run("conversion-supersedes-shared-power-fanout",[]{
+  for(const unsigned earlierRefusals:{0u,1u,2u}){
+   reset();g_children.emplace_back(1,&fixtureIpcChild);g_children.emplace_back(2,&fixtureIpcChild);
+   if(earlierRefusals){
+    sharedFactRefusals=earlierRefusals;start();
+    for(unsigned i=1;i<earlierRefusals;++i)productionTimer();
+   }
+   const auto priorSensors=count("sensors"),priorMsi=msiAttempts;
+   const auto priorChildPosts=sharedFactChildPosts,priorMainPosts=sharedFactMainPosts;
+   faultStage="wire-convert";edge="fanout-suspend";publishIngressCompletion=true;
+   if(earlierRefusals)productionTimer();else start();
+   require(injected&&g_sleepPowerDispatch.pendingSuspend(),"a new suspend reaches the original reader during wire preparation");
+   require(emitted.empty()&&sharedFactMainPosts==priorMainPosts&&sharedFactChildPosts==priorChildPosts,
+       "superseded Ready cannot cross the conversion-to-post boundary or continue old fanout");
+   // The last-attempt correction can queue a window message without a timer.
+   for(unsigned i=0;i<4&&(projectionQueue||g_sleepPowerRedeliveryArmed);++i){
+    if(projectionQueue)deliverProjection();else productionTimer();
+   }
+   require(!projectionQueue&&!g_sleepPowerRedeliveryArmed&&!g_sharedPowerProjectionPending,
+       "replacement delivery settles on the already-queued projection or timer");
+   fanoutObservations.push_back({{"route","shared-power-wire-conversion"},{"previousRefusals",earlierRefusals},
+       {"main",emitted},{"child1",sharedFactChildReceived[1]},{"child2",sharedFactChildReceived[2]},
+       {"priorMainPosts",priorMainPosts},{"mainPosts",sharedFactMainPosts},
+       {"priorChildPosts",priorChildPosts},{"childPosts",sharedFactChildPosts}});
+   // A final-attempt correction can report pending denial before the raw
+   // forwarded suspend has completed; that is not a completed suspend.
+   require(emitted.size()==1&&(earlierRefusals==2?emitted.back().value("notificationPending",false):
+       emitted.back().value("phase",std::string{})=="suspended")&&
+       !emitted.back().value("hardwareWritesAllowed",true)&&sharedFactChildLast==emitted.back()&&
+       sharedFactMainPosts==priorMainPosts+1&&sharedFactChildPosts==priorChildPosts+2,
+       "replacement denial reaches all live views, not just the previously refused receiver");
+   require(count("sensors")==priorSensors+(earlierRefusals?0u:1u)&&msiAttempts==priorMsi+(earlierRefusals?0u:1u),
+       "replacement fact does not replay already accepted Native work");
   }
  });
  run("child-webview-refusal-replays-only-current-read-only-fact",[]{
@@ -3455,6 +3565,23 @@ int main(int argc,char** argv){
    }
    require(!projectionQueue&&g_sharedPowerPublicationRevision.load()==publication&&
        fixtureFanStarts.empty()&&count("sensors")==0,"scoped delivery cannot invent a shared publication or replay Native work");
+  }
+  for(const auto* change:{"raw-entry","fan-intent"})for(const bool retry:{false,true}){
+   reset();fixtureFanReset();g_powerLifecycle=PowerLifecycle::Suspended;g_hardwareWriteGate=false;
+   const auto base=g_sleepPowerDispatch.latestSleepBoundary().fileTime100ns+100;
+   const auto fan=prepare(base);fixtureKernelNow=base+20;
+   g_children.emplace_back(1,&fixtureIpcChild);
+   if(retry)publishSharedFanWake(fan);
+   const auto priorMain=sharedFactMainPosts,priorChild=sharedFactChildPosts;
+   const auto publication=g_sharedPowerPublicationRevision.load();
+   faultStage="wire-convert";edge=change;
+   if(retry)fire();else publishSharedFanWake(fan);
+   require(injected&&sharedFactMainPosts==priorMain&&sharedFactChildPosts==priorChild,
+       "Fan-only wire drops the old generation or control intent during conversion");
+   fire();
+   require(!fanWakeFixtureCallback&&emitted.size()==(retry?1u:0u)&&!hardwareWriteAllowed()&&
+       !projectionQueue&&g_sharedPowerPublicationRevision.load()==publication&&fixtureFanStarts.empty(),
+       "stale Fan-only retry neither grants shared admission nor starts work or another retry");
   }
   fixtureKernelNow=0;fixtureFanReset();
  });

@@ -9,11 +9,13 @@
 #include <vector>
 #include "msi_legacy_sensor.h"
 #include "sensor_inventory_cache.h"
+#include "input_host_shared_power.h"
 
 // Metadata only: no GetData, subscriptions, interval writes, source selection or
 // processing. The single worker stays owned until its actual handle is signalled.
 namespace ymcc::sensors::sensorapi_inventory {
 using inventory::Ticket;
+using PowerScope=inputHost::sharedPower::Scope;
 struct Entry {
     msi_sensor::Descriptor descriptor;
     HRESULT idError=E_FAIL,typeError=E_FAIL,nameError=E_FAIL,pathError=E_FAIL,intervalError=E_FAIL,fieldsError=E_FAIL;
@@ -23,6 +25,7 @@ struct Entry {
 };
 struct Observation {
     inventory::Snapshot receipt;
+    std::shared_ptr<const PowerScope> power;
     std::optional<std::uint64_t> reportedTotal;
     std::vector<Entry> entries;
     std::uint64_t visited=0,unavailableEntries=0;
@@ -38,6 +41,7 @@ class Census final {
     };
     struct Worker {
         Scope scope;
+        std::shared_ptr<const PowerScope> power;
         HANDLE thread=nullptr;
         std::atomic<bool> cancelled{false};
         const std::uint64_t requested=GetTickCount64();
@@ -50,6 +54,7 @@ class Census final {
         std::mutex mutex;
         std::shared_ptr<Worker> worker;
         inventory::Schedule schedule;
+        std::shared_ptr<const PowerScope> scheduledPower;
         inventory::ObservationStore<Observation> observations;
         bool pending=false;
     };
@@ -65,7 +70,7 @@ class Census final {
     }
     static void guard(const std::shared_ptr<Worker>& worker,std::uint64_t deadline) {
         if(worker->cancelled.load(std::memory_order_acquire))throw inventory::Error{inventory::State::Cancelled,HRESULT_FROM_WIN32(ERROR_CANCELLED)};
-        if(!windows_motion::current(worker->scope.ticket().binding))throw inventory::Error{inventory::State::Retired,HRESULT_FROM_WIN32(ERROR_CANCELLED)};
+        if(!worker->power->current()||!windows_motion::current(worker->scope.ticket().binding))throw inventory::Error{inventory::State::Retired,HRESULT_FROM_WIN32(ERROR_CANCELLED)};
         if(GetTickCount64()>=deadline)throw inventory::Error{inventory::State::TimedOut,HRESULT_FROM_WIN32(ERROR_TIMEOUT)};
     }
     static HRESULT text(ISensor* sensor,DWORD pid,std::wstring& out,bool& truncated) {
@@ -128,7 +133,7 @@ class Census final {
             result.phase="complete";
         }catch(const inventory::Error& error){receipt.state=error.state;result.error=static_cast<HRESULT>(error.code);}
         catch(...){receipt.state=inventory::State::Failed;result.error=E_FAIL;}
-        receipt.finished=GetTickCount64();receipt.sourceCurrent=windows_motion::current(worker->scope.ticket().binding);
+        receipt.finished=GetTickCount64();receipt.sourceCurrent=worker->power->current()&&windows_motion::current(worker->scope.ticket().binding);
         if(!receipt.sourceCurrent){receipt.state=inventory::State::Retired;result.error=HRESULT_FROM_WIN32(ERROR_CANCELLED);}
         else if(worker->cancelled.load(std::memory_order_acquire)){receipt.state=inventory::State::Cancelled;result.error=HRESULT_FROM_WIN32(ERROR_CANCELLED);}
         return result;
@@ -140,6 +145,11 @@ class Census final {
             Observation result;
             if(FAILED(com)){result.receipt.started=result.receipt.finished=GetTickCount64();result.receipt.state=inventory::State::Failed;result.receipt.sourceCurrent=windows_motion::current(worker->scope.ticket().binding);result.error=com;result.phase="com-initialization";}
             else result=collect(worker);
+            result.power=worker->power;
+            if(!result.power->current()){
+                result.receipt.sourceCurrent=false;result.receipt.state=inventory::State::Retired;
+                result.error=HRESULT_FROM_WIN32(ERROR_CANCELLED);
+            }
             const auto receipt=result.receipt;registry().observations.publish(worker->scope.ticket(),receipt,std::move(result));
         }catch(...){/* Metadata failure cannot tear down the selected source. */}
         if(SUCCEEDED(com))CoUninitialize();return 0;
@@ -153,36 +163,57 @@ public:
         inventory::ObservationStore<Observation>::View observation;
         bool workerRunning=false,workerRetireRequested=false,pendingCurrentContext=false,workerOverBudget=false;
         std::uint64_t workerBindingGeneration=0,workerPowerGeneration=0;
+        void retireExpiredPower() noexcept {
+            const auto& recorded=observation.lastObservation;
+            if(recorded&&(!recorded->power||!recorded->power->current())){
+                observation.metadataContextCurrent=false;
+                observation.state=inventory::State::Retired;
+                observation.reason="observation-power-retired";
+            }
+        }
     };
     // Called only by the existing acquisition owner's metadata schedule. Query
     // and export never call request. A busy old COM call cannot stack workers.
-    static bool request(const Ticket& ticket
+    static bool request(const Ticket& ticket,sleeppower::Reader read,sleeppower::RevocationMirrors& revocations
 #ifdef YMCC_FAULT_INJECT
         ,std::function<HRESULT(ISensorManager**)> factory={}
 #endif
     ) {
         if(!ticket.power||!windows_motion::current(ticket.binding))return false;
         auto& value=registry();std::lock_guard<std::mutex> lock(value.mutex);reap(value);
+        if(value.scheduledPower&&!value.scheduledPower->current()){
+            value.schedule.reset();value.scheduledPower.reset();
+        }
+        sleeppower::SharedPowerV1 live;
+        if(!sleeppower::capturePower(read,live)||live.generation!=ticket.power){value.pending=false;return false;}
         if(value.worker){
             const bool same=inventory::sameScope(value.worker->scope.ticket(),ticket)&&
+                value.worker->power->current()&&
                 !value.worker->cancelled.load(std::memory_order_acquire);
             if(!same)value.worker->cancelled.store(true,std::memory_order_release);
             value.pending=!same;return false;
         }
-        value.pending=false;if(!value.schedule.claim(ticket.binding,ticket.power))return false;
+        value.pending=false;
+        if(!value.schedule.claim(ticket.binding,ticket.power))return false;
+        auto permit=PowerScope::create(read,revocations,false);
+        if(!permit||!sleeppower::samePowerRevocation(live,permit->power())||!permit->current()){
+            value.schedule.reset();return false;
+        }
+        value.scheduledPower=permit;
         auto worker=std::make_shared<Worker>();worker->scope={ticket.binding.activeBinding,ticket.binding.bindingGeneration,ticket.power};
+        worker->power=std::move(permit);
 #ifdef YMCC_FAULT_INJECT
         worker->factory=factory?std::move(factory):factoryForTest();
 #endif
         auto argument=std::make_unique<std::shared_ptr<Worker>>(worker);
         worker->thread=CreateThread(nullptr,0,&entry,argument.get(),0,nullptr);
-        if(!worker->thread){const auto error=GetLastError();Observation failed;failed.receipt.started=failed.receipt.finished=GetTickCount64();failed.receipt.sourceCurrent=windows_motion::current(ticket.binding);failed.receipt.state=inventory::State::Failed;failed.error=HRESULT_FROM_WIN32(error);failed.phase="thread-create";value.observations.publish(ticket,failed.receipt,failed);return false;}
+        if(!worker->thread){const auto error=GetLastError();Observation failed;failed.power=worker->power;failed.receipt.started=failed.receipt.finished=GetTickCount64();failed.receipt.sourceCurrent=windows_motion::current(ticket.binding);failed.receipt.state=inventory::State::Failed;failed.error=HRESULT_FROM_WIN32(error);failed.phase="thread-create";value.observations.publish(ticket,failed.receipt,failed);return false;}
         argument.release();value.worker=std::move(worker);return true;
     }
     static void cancel() noexcept {
         auto& value=registry();std::lock_guard<std::mutex> lock(value.mutex);reap(value);
         if(value.worker)value.worker->cancelled.store(true,std::memory_order_release);
-        value.pending=false;value.schedule.reset();
+        value.pending=false;value.schedule.reset();value.scheduledPower.reset();
     }
     // Cancel plus one nonblocking observation. A blocked/unknown/unclosed
     // worker remains owned; a later retire may retry after actual completion.
@@ -191,7 +222,7 @@ public:
             auto& value=registry();std::unique_lock<std::mutex> lock(value.mutex,std::try_to_lock);
             if(!lock.owns_lock()) return false;
             if(value.worker)value.worker->cancelled.store(true,std::memory_order_release);
-            value.pending=false;value.schedule.reset();reap(value);
+            value.pending=false;value.schedule.reset();value.scheduledPower.reset();reap(value);
             return !value.worker;
         } catch(...) { return false; }
     }
@@ -205,7 +236,8 @@ public:
     static View inspect(const Ticket& current,std::uint64_t now) {
         auto& value=registry();std::lock_guard<std::mutex> lock(value.mutex);reap(value);View result;
         result.observation=value.observations.inspect(current,now);result.pendingCurrentContext=value.pending;
-        if(value.worker){result.workerRunning=true;result.workerRetireRequested=value.worker->cancelled.load(std::memory_order_acquire);
+        result.retireExpiredPower();
+        if(value.worker){result.workerRunning=true;result.workerRetireRequested=value.worker->cancelled.load(std::memory_order_acquire)||!value.worker->power->current();
             result.workerBindingGeneration=value.worker->scope.generation;result.workerPowerGeneration=value.worker->scope.power;
             result.workerOverBudget=now>=value.worker->requested&&now-value.worker->requested>=1500;}
         return result;

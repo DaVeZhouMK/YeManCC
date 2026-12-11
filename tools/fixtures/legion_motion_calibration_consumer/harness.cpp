@@ -1,5 +1,6 @@
 #include "windows_motion_submission.h"
 // Reuse read-only existing topology/native effect boundaries; new scenarios only.
+#define YMCC_CALIBRATION_ONLY 1
 #define main previous_consumer_main
 #define scenarios previous_consumer_scenarios
 #include "../legion_motion_consumer/harness.cpp"
@@ -12,6 +13,7 @@ static const Scenario scenarios[] = {
     {"four-model-calibration",fourModelsCalibrate},
     {"request-missing-stale",missingAndStale},
     {"request-route-busy",routeAndBusy},
+    {"request-power-publication-scope",powerPublicationScopeGate},
     {"request-before-first-handle",requestBeforeHandle},
     {"pre-request-receipt-no-training",preRequestSamples},
     {"repeat-receipt-timeout",repeatedReceiptAndTimeout},

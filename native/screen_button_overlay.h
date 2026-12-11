@@ -7,6 +7,8 @@ inline std::array<HWND,7> buttonWindows{},buttonOutlines{};
 struct QuickAccessActivation { HWND button=nullptr, previous=nullptr; DWORD previousPid=0,previousThread=0; ULONGLONG tick=0, edgeTime=0; };
 inline QuickAccessActivation quickAccessActivation;
 inline ScreenQuickAccessPress quickAccessPress;
+inline ScreenQuickAccessPress mainMenuPress;
+inline auto& standaloneButtonPress(int index) noexcept {return index==1?mainMenuPress:quickAccessPress;}
 inline void (*quickAccessCapture)(ScreenQuickAccessPress&,const QuickAccessActivation&) noexcept=nullptr;
 inline UINT64 buttonRefreshEpoch=0; // Invalidates a refresh superseded during dispatcher work.
 struct ButtonInputRecovery {unsigned long long aborts=0,retries=0,recovered=0,failed=0;DWORD lastError=0;int lastIndex=-1;};
@@ -19,11 +21,33 @@ inline std::array<std::atomic<ULONGLONG>,2> menuSignalExpires{};
 inline std::array<bool,7> buttonArmed{};
 inline std::array<UINT32,7> buttonFeedbackContacts{};
 inline std::array<bool,7> buttonFeedbackPressed{};
+// UI-only accessory projection; not the independently admitted mapped action.
+inline std::array<ymcc::sleeppower::SharedPowerV1,2> specialVisualDownPower{};
+// Null withdraws the accessory immediately; index 0 withdraws both.
+inline void (*specialVisualEdge)(int profile,int index,bool down,const ymcc::sleeppower::SharedPowerV1*) noexcept=nullptr;
 inline bool renderButton(int index,int transparency,bool force=false,DWORD* submissionError=nullptr);
 inline unsigned buttonHapticContacts=0; // Owner-thread only, maintained on contact edges.
 inline unsigned buttonFeedbackMask() {return buttonHapticContacts;}
 inline unsigned buttonEventCount=0,buttonSummonCount=0,buttonSummonPostCount=0;
 inline HWND buttonSummonTestOwner=nullptr; // Developer pointer test only; never set by the app.
+inline ymcc::sleeppower::SharedPowerV1 summonDownPower{},summonPostedPower{};
+inline UINT_PTR summonSequence=0,summonPostedToken=0;
+inline bool buttonPermitted(const Config& cfg,int index);
+inline bool summonPowerCurrent(const ymcc::sleeppower::SharedPowerV1& power) {
+    return ownerPowerCurrent&&ownerPowerCurrent(power)&&sharedInputAllowed()&&buttonPermitted(getConfig(),0);
+}
+inline UINT_PTR stageSummonClick(const ymcc::sleeppower::SharedPowerV1& power) {
+    if(!summonPowerCurrent(power)||summonSequence==(std::numeric_limits<UINT_PTR>::max)())return 0;
+    summonPostedPower=power;return summonPostedToken=++summonSequence;
+}
+inline void discardSummonClick(UINT_PTR token) noexcept {
+    if(token==summonPostedToken){summonPostedToken=0;summonPostedPower={};}
+}
+inline bool takeSummonClick(UINT_PTR token,ymcc::sleeppower::SharedPowerV1& power) {
+    if(!token||token!=summonPostedToken)return false;
+    power=summonPostedPower;discardSummonClick(token);
+    return summonPowerCurrent(power);
+}
 struct ButtonUpload {bool ready=false,whiteIcon=false,hasIcon=false;DWORD transparentBackground=1;unsigned maxAlpha=0;RECT ink{};int width=0,height=0,transparency=-1,profile=-1;bool pressed=false;int padding=0;};
 inline unsigned long long buttonUploadCount=0,buttonCacheHits=0,buttonPositionMoves=0;
 inline std::array<ButtonUpload,7> buttonUploads{},buttonArtwork{};
@@ -81,7 +105,8 @@ inline void buttonsReleaseMapped() {
     if(quickAccessEdgeObserver)quickAccessEdgeObserver(-1,false);
     standaloneCancel();screenButtonMask.store(0,std::memory_order_release);
     buttonContacts={};buttonArmed={};
-    quickAccessPress={};quickAccessActivation={};
+    summonDownPower={};discardSummonClick(summonPostedToken);
+    mainMenuPress={};quickAccessPress={};quickAccessActivation={};
 }
 inline bool buttonsHaveMappedWork() {
     // Own-UI MOVE can arrive at touch sampling rate. Once the game mapping is
@@ -95,22 +120,47 @@ inline bool buttonsHaveMappedWork() {
 inline void buttonsRelease() {
     buttonsReleaseMapped();const auto pressed=buttonFeedbackPressed;
     buttonFeedbackContacts={};buttonFeedbackPressed={};buttonHapticContacts=0;outputHaptic({});
+    specialVisualDownPower={};
+    if(specialVisualEdge)specialVisualEdge(0,0,false,nullptr);
     const int transparency=getConfig().transparency;
     for(int i=0;i<7;++i)if(pressed[i] && buttonOutlines[i])renderButton(i,transparency);
     autoHideSync();
 }
 inline void buttonFeedbackAtHit(const Config& cfg,int index,UINT32 id,int phase,bool inside) {
     const bool wasPressed=buttonFeedbackPressed[index];bool pulse=false,changed=false;
+    auto* visualPower=index>=1&&index<=2?&specialVisualDownPower[index-1]:nullptr;
+    ymcc::sleeppower::SharedPowerV1 original;
     if(phase==0){
         if(!id || buttonFeedbackContacts[index] || !inside)return;
         buttonFeedbackContacts[index]=id;buttonFeedbackPressed[index]=true;buttonHapticContacts|=1u<<(index+2);pulse=true;changed=true;
+        if(visualPower){
+            *visualPower={};
+            if(specialVisualEdge&&ownerPowerCapture&&!presentationSuspended.load(std::memory_order_acquire)&&
+               !ymcc::customtouch::editing.load(std::memory_order_acquire)&&!ownerPowerCapture(*visualPower))*visualPower={};
+        }
     }else{
         if(buttonFeedbackContacts[index]!=id || !id)return;
         if(phase==1)buttonFeedbackPressed[index]=inside;
         else {buttonFeedbackContacts[index]=0;buttonFeedbackPressed[index]=false;buttonHapticContacts&=~(1u<<(index+2));changed=true;}
     }
+    const bool pressed=buttonFeedbackPressed[index];
+    if(visualPower){
+        if(wasPressed!=pressed&&specialVisualEdge){
+            if(!ownerPowerCurrent||!ownerPowerCurrent(*visualPower))*visualPower={};
+            original=*visualPower;
+        }
+        if(phase==2)*visualPower={};
+    }
     if(changed){Action feedback;feedback.hapticPulses=pulse?1u:0u;outputHaptic(feedback);}
-    if(wasPressed!=buttonFeedbackPressed[index] && buttonOutlines[index])renderButton(index,cfg.transparency);
+    if(wasPressed!=pressed&&pressed==buttonFeedbackPressed[index]&&buttonFeedbackContacts[index]==(phase==2?0:id)){
+        if(specialVisualEdge&&visualPower){
+            const int active=activeProfile.load();
+            const int profile=active==1||cfg.standaloneSpecialMode==StandaloneSpecialMode::SteamDeck?1:
+                active==2||(active==0&&cfg.standaloneSpecialMode==StandaloneSpecialMode::PS5)?2:0;
+            specialVisualEdge(profile,index,pressed,ymcc::sleeppower::powerAdmitted(original)?&original:nullptr);
+        }
+        if(buttonOutlines[index])renderButton(index,cfg.transparency);
+    }
 }
 inline void buttonFeedbackEvent(int index,UINT32 id,int phase,float x,float y,int width,int height) {
     buttonFeedbackAtHit(getConfig(),index,id,phase,buttonHit(x,y,width,height));
@@ -126,7 +176,8 @@ inline unsigned buttonSnapshot() {
 inline void handleButtonCaptureLoss(int index,UINT32 id,bool all=false) {
     if(index<0||index>=7)return;
     AutoHideTouchScope activity{false};
-    if(index==0)activity.enabled=buttonContacts[0]!=0 && (all || buttonContacts[0]==id);
+    if(index==0){activity.enabled=buttonContacts[0]!=0 && (all || buttonContacts[0]==id);
+        if(all||activity.enabled)summonDownPower={};}
     if(index==1 || index==2) {
         auto& contact=autoHide.specialContacts[index-1];
         if(contact && (all || contact==id)){contact=0;activity.enabled=true;}
@@ -134,7 +185,8 @@ inline void handleButtonCaptureLoss(int index,UINT32 id,bool all=false) {
     }
     if(buttonFeedbackContacts[index] && (all || buttonFeedbackContacts[index]==id))
         buttonFeedbackEvent(index,buttonFeedbackContacts[index],2,0,0,0,0);
-    if(index==2&&(all||buttonContacts[index]==id)){quickAccessPress={};quickAccessActivation={};}
+    if((index==1||index==2)&&(all||buttonContacts[index]==id))standaloneButtonPress(index)={};
+    if(index==2&&(all||buttonContacts[index]==id))quickAccessActivation={};
     if((all||buttonContacts[index]==id)&&buttonContacts[index]&&quickAccessEdgeObserver)quickAccessEdgeObserver(-1,false);
     if(all||buttonContacts[index]==id){buttonContacts[index]=0;buttonArmed[index]=false;if(index)screenButtonMask.fetch_and(~(1u<<(index-1)),std::memory_order_release);}
 }
@@ -148,14 +200,16 @@ inline void retireExpiredMenuContact(const Config& cfg,int index) {
     const auto expiry=menuSignalExpires[index-1].load(std::memory_order_acquire);
     if(!expiry||GetTickCount64()>=expiry)handleButtonCaptureLoss(index,buttonContacts[index]);
 }
-inline bool buttonEventAtHit(const Config& cfg,int index,UINT32 id,int phase,bool inside,bool canceled=false) {
+inline bool buttonEventAtHit(const Config& cfg,int index,UINT32 id,int phase,bool inside,bool canceled=false,UINT_PTR* summonToken=nullptr) {
     if(index<0 || index>=7 || !id)return false;
     if(!sharedInputAllowed()){buttonsRelease();return false;}
     if(!buttonPermitted(cfg,index)) {
         // A matching UP/CANCEL still owns its release after the gate changed.
         if(phase!=0&&buttonContacts[index]==id) {
             buttonContacts[index]=0;buttonArmed[index]=false;
-            if(index==2){quickAccessPress={};quickAccessActivation={};}
+            if(index==0)summonDownPower={};
+            if(index==1||index==2)standaloneButtonPress(index)={};
+            if(index==2)quickAccessActivation={};
             if(index)screenButtonMask.fetch_and(~(1u<<(index-1)),std::memory_order_release);
             if(quickAccessEdgeObserver)quickAccessEdgeObserver(-1,false);
         }
@@ -167,15 +221,16 @@ inline bool buttonEventAtHit(const Config& cfg,int index,UINT32 id,int phase,boo
         retireExpiredMenuContact(cfg,index);
         if(buttonContacts[index])return false;
         buttonContacts[index]=id;buttonArmed[index]=true;
-        if(steamMenuContact(cfg,index)){
+        if(index==0){summonDownPower={};if(ownerPowerCapture&&!ownerPowerCapture(summonDownPower))summonDownPower={};}
+        if(steamMenuContact(cfg,index))
             menuSignalExpires[index-1].store(GetTickCount64()+kMenuSignalMaxMs,std::memory_order_release);
-            if(index==2){
-                quickAccessPress={};
-                quickAccessPress.generation=standaloneGeneration.load(std::memory_order_acquire);
-                if(quickAccessCapture)quickAccessCapture(quickAccessPress,quickAccessActivation);
-                quickAccessActivation={};
-            }
+        if(directSpecialButton(cfg,index)){
+            auto& press=standaloneButtonPress(index);press={};
+            press.generation=standaloneGeneration.load(std::memory_order_acquire);
+            press.action=standaloneAction(cfg,index);
+            if(quickAccessCapture)quickAccessCapture(press,index==2?quickAccessActivation:QuickAccessActivation{});
         }
+        if(index==2)quickAccessActivation={};
         if(bit && activeProfile.load()!=0 && !directSpecialButton(cfg,index))
             screenButtonMask.fetch_or(bit,std::memory_order_release);
         // DOWN fixes intent; only an admitted UP may start the QAM action.
@@ -185,14 +240,24 @@ inline bool buttonEventAtHit(const Config& cfg,int index,UINT32 id,int phase,boo
         if(buttonContacts[index]!=id)return false;
         if(phase==1) {buttonArmed[index]=inside;return false;}
         ScreenQuickAccessPress press;
-        if(index==2){press=quickAccessPress;quickAccessPress={};quickAccessActivation={};}
-        const bool fresh=!press.generation || GetTickCount64()<menuSignalExpires[1].load(std::memory_order_acquire);
+        if(index==1||index==2){auto& held=standaloneButtonPress(index);press=held;held={};}
+        if(index==2)quickAccessActivation={};
+        const bool fresh=press.action!=StandaloneAction::SteamQuickAccess || GetTickCount64()<menuSignalExpires[1].load(std::memory_order_acquire);
         const bool clicked=buttonArmed[index] && !canceled && inside && fresh;
-        const bool summon=index==0 && clicked;
+        bool summon=false;
+        if(index==0){
+            const auto power=std::exchange(summonDownPower,{});
+            if(clicked){
+                const auto token=dryRun?0:stageSummonClick(power);
+                if(summonToken)*summonToken=token;
+                summon=dryRun||token!=0;
+                if(!summonToken&&!dryRun)discardSummonClick(token);
+            }
+        }
         buttonContacts[index]=0;buttonArmed[index]=false;
         if(bit)screenButtonMask.fetch_and(~bit,std::memory_order_release);
         if(index==2 && !clicked && quickAccessEdgeObserver)quickAccessEdgeObserver(-1,false);
-        if(clicked && directSpecialButton(cfg,index))standaloneDispatch(cfg,index,press.generation?&press:nullptr);
+        if(clicked && directSpecialButton(cfg,index))standaloneDispatch(cfg,index,press);
         return summon;
     }
     return false;
@@ -231,11 +296,13 @@ inline LRESULT handleButtonPointer(HWND h,int index,UINT message,UINT32 id,float
         if(buttonsHaveMappedWork())buttonsReleaseMapped();
         return 0;
     }
-    const bool summon=buttonEventAtHit(cfg,index,id,phase,inside,canceled);
+    UINT_PTR summonToken=0;
+    const bool summon=buttonEventAtHit(cfg,index,id,phase,inside,canceled,&summonToken);
     ++buttonEventCount;
     if(testTrace)testTrace->push_back({{"button",index},{"message",message},{"id",id},{"x",x},{"y",y},{"mask",buttonSnapshot()},{"summon",summon},{"canceled",canceled}});
     if(summon){++buttonSummonCount;if(HWND parent=dryRun?buttonSummonTestOwner:owner.load()) {
-        if(PostMessageW(parent,kSummonMessage,0,0))++buttonSummonPostCount;else windowError=GetLastError();}}
+        if(PostMessageW(parent,kSummonMessage,summonToken,0)){++buttonSummonPostCount;return 0;}
+        windowError=GetLastError();}discardSummonClick(summonToken);}
     return 0;
 }
 #ifdef YMCC_SCREEN_NATIVE_INPUT_CANDIDATE

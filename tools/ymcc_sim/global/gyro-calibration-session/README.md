@@ -16,6 +16,8 @@
 
 边界仅校准会话策略。stillness/confidence是夹具观察值；未执行真实GamepadMotion算法、物理IMU、OEM/MSI provider、完整控制器motion、原生应用或系统睡眠。
 
+G 盘专用运行时，先在当前 shell 中将 YMCC_PWSH 指向 G:\YeManCC-Work\Environment\Toolchains\PowerShell\7.4.6\pwsh.exe，并将 TEMP、TMP 指向本轮 G 盘专属临时目录。选定的 PowerShell 路径会加入工具 SHA 锁，不会在运行中静默切换。
+
 单独运行：
 
 ```powershell

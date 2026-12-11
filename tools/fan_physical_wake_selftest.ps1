@@ -129,8 +129,13 @@ $fanRevocation=if($sharedSnapshot.Contains('sharedPowerFanRecoveryRevoked(')){
 }else{''}
 $sharedSnapshot='static bool fanStartupWakeCurrent(const ymcc::sleeppower::SharedPowerV1&,unsigned long long,ULONGLONG);'+"`n"+
     (Get-ProductionFunction 'static unsigned long long fanPublishedWakeGeneration(')+"`n"+$fanRevocation+$fanPublicationPrefix+$sharedSnapshot
-$s0Case=[regex]::Match($native,'(?ms)^    case WM_SG_S0_WAKE: \{(?<before>.*?)        const auto applySharedWakePolicy=\[&\]\(\) -> LRESULT \{.*?^        \};\r?\n(?<after>.*?)^    \}\r?$')
-if(!$s0Case.Success){throw 'production coordinator S0 dispatch wrapper missing'}
+# Bind the outer switch arm first, then close the policy at its actual invocation.
+# An inner eight-space lambda terminator is not the policy terminator.
+$s0Arms=[regex]::Matches($native,'(?ms)^    case WM_SG_S0_WAKE: \{\r?\n(?<body>.*?)^    \}\r?$(?=\n    case WM_SG_S4_WAKE: \{)')
+if($s0Arms.Count -ne 1){throw 'production coordinator S0 dispatch wrapper missing/ambiguous'}
+$s0Policies=[regex]::Matches($s0Arms[0].Groups['body'].Value,'(?ms)\A(?<before>.*?)^        const auto applySharedWakePolicy=\[&\]\(\) -> LRESULT \{\r?\n.*?^        \};\r?\n(?<after>        const auto result=applySharedWakePolicy\(\);\r?\n.*)\z')
+if($s0Policies.Count -ne 1){throw 'production coordinator S0 policy/invocation boundary missing/ambiguous'}
+$s0Case=$s0Policies[0]
 $readyStart=$native.IndexOf('static bool powerLifecycleMatches(', [StringComparison]::Ordinal)
 $readyEnd=$native.IndexOf('static bool commitPowerResumeGate(', [StringComparison]::Ordinal)
 if($readyStart -lt 0 -or $readyEnd -le $readyStart){throw 'production Ready receipt helpers missing'}

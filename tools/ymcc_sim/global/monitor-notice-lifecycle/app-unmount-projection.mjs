@@ -59,7 +59,7 @@ const onBackgroundBlurChanged = inertEvent, onBackgroundPositionChanged = inertE
 const onGamepadRefresh = inertEvent, onGamepadTdpDelta = inertEvent, onGamepadBrightness = inertEvent, onGamepadMouseToggle = inertEvent;
 const clearGamepadTdpTickets = inertEvent;
 const onBackgroundWindowHidden = inertEvent, onBackgroundWindowShown = inertEvent;
-const onBackgroundVideoPauseChanged = inertEvent, onFanGuardState = inertEvent;
+const onFanGuardState = inertEvent;
 const onUiSettingsLoaded = inertEvent, onDynamicBackgroundSettingChanged = inertEvent, onDynamicBackgroundLoaded = inertEvent;
 const onGameRulesChanged = inertEvent, onBackgroundVisibilityChange = inertEvent;
 const onDynamicBackgroundWaiting = inertEvent, onBackgroundFocusChanged = inertEvent, onBackgroundWindowActivation = inertEvent;

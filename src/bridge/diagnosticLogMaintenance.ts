@@ -118,11 +118,11 @@ export function isDiagnosticLogMaintenanceBusy(): boolean { return inFlight; }
  * The native owner restores even if this component or renderer disappears.
  */
 export async function deleteCurrentDiagnosticLogs(
+  permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>,
   transport: DiagnosticLogMaintenanceTransport = invoke,
 ): Promise<DiagnosticLogMaintenanceOutcome> {
   if (inFlight) return { ok: false, status: '', error: '日志删除正在处理中，请勿重复操作', changed: false };
-  const permit = captureSharedPowerPublicationPermit();
-  if (!permit) return { ok: false, status: '未删除日志', error: '电源状态未确认，请在唤醒后重新操作', changed: false };
+  if (!permit.current()) return { ok: false, status: '未删除日志', error: '电源状态未确认，请在唤醒后重新操作', changed: false };
   inFlight = true;
   try {
     return describeReceipt(readReceipt(await transport('logs.deleteCurrent', permit.wire, { timeoutMs: 30000 })));

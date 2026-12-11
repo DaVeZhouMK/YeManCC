@@ -197,19 +197,54 @@ await scenario('late network startup read cannot cross Ready publication or susp
 // Actual Vue setup and template wiring; lifecycle and read ports are in-memory substitutes.
 function createPage(bridge,power,overrides={}){
     const vue=require('vue');
-    let activate,unmount;
+    let mount,activate,unmount;
     const noop=async()=>false;
-    const reads={taskExists:noop,searchState:noop,readBootMirrorState:noop,readBootRtssState:noop,readHardwareGpuSchedule:noop,...overrides};
-    const imports={vue:{...vue,inject:()=>undefined,onMounted:()=>{},onActivated:fn=>{activate=fn;},
-        onDeactivated:()=>{},onUnmounted:fn=>{unmount=fn;}},'@/bridge/yeman':reads,'@/bridge/uiLifecycle':{isUiVisible:()=>true},
-        '@/bridge/networkAccelerationStartup':bridge,'@/bridge/powerLifecycleState':power,'@/bridge/desktopModeStartup':{},'@/bridge/keyFeedback':overrides.keyFeedback??{},
+    const captureTaskBatchPower=()=>{
+        const permit=power.captureSharedPowerPublicationPermit();assert(permit);
+        const check=()=>{if(!permit.current())throw Error('expired');};
+        return {...permit.wire,publicationRevision:permit.wire.powerPublicationRevision,check,confirm:async()=>check()};
+    };
+    const bindScheduledTaskPower=(permit,revision)=>{assert.equal(permit.publicationRevision,revision);return permit;};
+    const reads={captureTaskBatchPower,bindScheduledTaskPower,taskExists:noop,searchState:noop,readBootMirrorState:noop,readBootRtssState:noop,readHardwareGpuSchedule:noop,...overrides};
+    const imports={vue:{...vue,inject:()=>undefined,onMounted:fn=>{mount=fn;},onActivated:fn=>{activate=fn;},
+        onDeactivated:()=>{},onUnmounted:fn=>{unmount=fn;}},'@/bridge/yeman':reads,'@/bridge/uiLifecycle':{isUiVisible:()=>true,onUiVisibilityChange:()=>()=>{}},
+        '@/bridge/networkAccelerationStartup':bridge,'@/bridge/powerLifecycleState':power,'@/bridge/desktopModeStartup':overrides.desktop??{},'@/bridge/keyFeedback':overrides.keyFeedback??{},
         '@/bridge/settingsRepository':{readSettingsSection:async()=>({})},'@/bridge/gameBarControllerStartup':{readGameBarControllerEnabled:noop,...overrides.gameBar}};
     for(const name of ['BootModesPanel','SettingsSections','IntegratedPage','Toggle','InlineIcon'])imports['@/components/'+name+'.vue']={};
     const compiled=compileScript(parse(view).descriptor,{id:'network-maintenance-setup'}).content;
     const page=evaluate(compiled,imports,new EventTarget()).default.setup({}, {expose(){}});
     activate();
+    if(overrides.mount)mount();
     return {page,unmount};
 }
+function startupToolBridge(power,invoke){
+    const path='src/bridge/yeman.ts',ast=ts.createSourceFile(path,read(path),ts.ScriptTarget.Latest,true);
+    const names=new Set(['bindScheduledTaskPower','executePowerScoped','openSearchFolder','openStartupTaskTool','deleteAllYemanTasks','restoreAllYemanTasks']);
+    const selected=ast.statements.filter(node=>ts.isFunctionDeclaration(node)&&names.has(node.name?.text));
+    assert.equal(selected.length,names.size);
+    return evaluate(`const {getSharedPowerLifecycle,invoke,denied}=require('ports');
+        const captureTaskBatchPower=denied, getSettingsGeneration=denied;
+        ${selected.map(node=>node.getText(ast)).join('\n')}`,{ports:{getSharedPowerLifecycle:power.getSharedPowerLifecycle,invoke,
+        denied:()=>assert.fail('explicit permit must not recapture or reach retired task IO')}});
+}
+const explicitTaskPower=()=>({powerScope:[4,7,8],publicationRevision:11,check(){},async confirm(){}});
+await scenario('startup bridge rejects all stale tool permits before dispatch',async({power,publish})=>{
+    const b=startupToolBridge(power,()=>assert.fail('retired permit reached Native'));
+    const permit=explicitTaskPower();publish(ready(4,12));
+    for(const run of [()=>b.openStartupTaskTool(permit),()=>b.openSearchFolder(()=>true,permit),
+        ()=>b.deleteAllYemanTasks(permit),()=>b.restoreAllYemanTasks(permit)])await assert.rejects(run(),/电源状态/);
+});
+await scenario('scoped startup launch uses exact wire and rejects a late IPC success',async({power,publish})=>{
+    const result=defer(),calls=[];let confirms=0;
+    const b=startupToolBridge(power,(op,args)=>{calls.push({op,args});return result.promise;});
+    const permit={...explicitTaskPower(),async confirm(){++confirms;}};
+    const first=b.openStartupTaskTool(permit);
+    assert.equal(calls.length,1);assert.equal(calls[0].op,'shell.executeScoped');
+    assert.deepEqual(calls[0].args.powerScope,[4,7,8]);assert.equal(calls[0].args.powerPublicationRevision,11);
+    result.resolve(true);assert.equal(await first,true);assert.equal(confirms,1);
+    const late=b.openStartupTaskTool(permit);publish(ready(4,12));await assert.rejects(late,/电源状态/);
+    assert.equal(calls.length,2);assert.equal(confirms,1);
+});
 await scenario('startup page rejects GPU result waiting behind unrelated reads across publication',async({bridge,power,publish})=>{
     const slow=defer(),started=defer();
     let sent=0,writes=0;
@@ -228,6 +263,23 @@ await scenario('startup page rejects GPU result waiting behind unrelated reads a
         assert.equal(writes,0,'previously shown state may not submit from a retired publication');
         await page.refresh();
         await page.startupSwitch.gpu(false,()=>{},null);assert.equal(writes,1);
+    }finally{unmount();}
+});
+await scenario('GPU schedule late write completion cannot confirm the prior gesture',async({bridge,power,publish})=>{
+    const entered=defer(),terminal=defer(),readback=defer();let accepted=0,hold=false,submission;
+    const {page,unmount}=createPage(bridge,power,{
+        readHardwareGpuSchedule:async()=>hold?readback.promise:false,
+        writeHardwareGpuSchedule:async (value,permit)=>{submission=permit;entered.resolve();return terminal.promise;},
+    });
+    try{
+        await page.refresh();
+        const pending=page.startupSwitch.gpu(true,()=>{++accepted;},null);
+        await entered.promise;hold=true;
+        publish(ready(4,12));terminal.resolve(true);await pending;
+        assert.equal(accepted,0,'old GPU write displayed confirmed success');
+        assert.equal(submission?.publicationRevision,11);assert.equal(page.gpuScheduleKnown.value,false);
+        readback.resolve(true);await page.refresh();
+        assert.equal(page.hardwareGpuSchedule.value,true);assert.equal(accepted,0);
     }finally{unmount();}
 });
 await scenario('startup page keeps Game Bar presentation and completion in their original publication',async({bridge,power,publish})=>{
@@ -250,6 +302,34 @@ await scenario('startup page keeps Game Bar presentation and completion in their
         await page.refresh();assert.equal(page.gameBarControllerKnown.value,true);
     }finally{unmount();}
 });
+await scenario('startup tool cannot confirm an old launch on a successor publication',async({bridge,power,publish})=>{
+    const done=defer();let launches=0,ack=0,permit;
+    const {page,unmount}=createPage(bridge,power,{keyFeedback:{captureKeyFeedbackControlChange:()=>()=>{++ack;}},
+        openStartupTaskTool:async submitted=>{permit=submitted;return ++launches===1?done.promise:true;}});
+    try{
+        const flight=page.openBootTaskTool({});assert.equal(launches,1);
+        publish(ready(4,12));done.resolve(true);await flight;
+        assert.equal(ack,0,'late launch must not confirm old gesture');
+        assert.equal(page.errMsg.value,'');assert.equal(permit.publicationRevision,11);
+        await page.openBootTaskTool({});assert.equal(ack,1);assert.equal(permit.publicationRevision,12);
+        publish({...ready(5,13),phase:'suspended',hardwareWritesAllowed:false});
+        await page.openBootTaskTool({});assert.equal(launches,2);
+    }finally{unmount();}
+});
+await scenario('startup batches refresh without adopting a retired count or error',async({bridge,power,publish})=>{
+    const done=defer(),restoreDone=defer();let ack=0,del,rest,reads=0;
+    const {page,unmount}=createPage(bridge,power,{keyFeedback:{captureKeyFeedbackControlChange:()=>()=>{++ack;}},
+        taskExists:async()=>{++reads;return false;},deleteAllYemanTasks:async permit=>{del=permit;return done.promise;},
+        restoreAllYemanTasks:async permit=>{rest=permit;return restoreDone.promise;}});
+    try{
+        await page.refresh();const priorReads=reads;
+        const deleting=page.closeAllYemanTasks({});publish(ready(4,12));done.resolve(3);await deleting;
+        assert.equal(page.taskToolsMsg.value,'');assert.equal(ack,0);assert.equal(del.publicationRevision,11);
+        await page.refresh();assert(reads>priorReads);
+        const restoring=page.restoreAllTasks({});publish(ready(5,13));restoreDone.resolve({imported:1,failed:['old task']});await restoring;
+        assert.equal(page.taskToolsMsg.value,'');assert.equal(page.errMsg.value,'');assert.equal(rest.publicationRevision,12);
+    }finally{unmount();}
+});
 await scenario('SearchHost state and maintenance action do not borrow a new Ready publication',async({bridge,power,publish})=>{
     const search=defer(),other=defer(),started=defer();let launch=0,ack=0,reads=0;
     let read=()=>search.promise;
@@ -268,6 +348,36 @@ await scenario('SearchHost state and maintenance action do not borrow a new Read
         assert.equal(page.searchSt.value,null);await page.onSearch({});assert.equal(launch,1);
         read=async()=> 'hidden';await page.refresh();await page.onSearch({});assert.equal(launch,1);
         assert.match(descriptor.template.content,/searchSt===null\?'状态未确认'/);
+    }finally{unmount();}
+});
+await scenario('the bridge rejects the original confirmation before preflight on a successor publication',async({bridge,current,publish,sent,commands})=>{
+    const origin=current();
+    publish(ready(4,12));
+    const before=commands.length;
+    await assert.rejects(bridge.maintainNetworkAccelerationStartup('rollback',1,undefined,origin),/电源状态/);
+    assert.equal(commands.length,before,'stale confirmation must not start a preflight read');
+    assert.equal(sent.length,0);
+});
+await scenario('unconfirmed maintenance intent cannot borrow a new Ready episode',async({bridge,power,publish,sent})=>{
+    const {page,unmount}=createPage(bridge,power);
+    try{
+        page.requestNetworkMaintenance('migrate');assert(page.networkMaintenancePending.value);
+        publish({...ready(4,12),phase:'suspended',hardwareWritesAllowed:false});
+        publish(ready(5,13));
+        await page.confirmNetworkMaintenance();
+        assert.equal(sent.length,0,'a pre-sleep confirmation sent on a successor Ready');
+        assert.equal(page.networkMaintenancePending.value,null);
+        page.requestNetworkMaintenance('migrate');await page.confirmNetworkMaintenance();
+        assert.equal(sent.length,1);assert.equal(sent[0].args.powerPublicationRevision,13);
+    }finally{unmount();}
+});
+await scenario('publication-only change retires the displayed maintenance confirmation',async({bridge,power,publish,sent})=>{
+    const {page,unmount}=createPage(bridge,power,{mount:true});
+    try{
+        page.requestNetworkMaintenance('rollback');assert(page.networkMaintenancePending.value);
+        publish(ready(4,12));
+        assert.equal(page.networkMaintenancePending.value,null,'displayed old confirmation was not cleared');
+        await page.confirmNetworkMaintenance();assert.equal(sent.length,0);
     }finally{unmount();}
 });
 await scenario('collapse retires pending intent and preflight, not a submitted receipt',async({bridge,power,setRead,setSend,sent})=>{
@@ -304,6 +414,36 @@ await scenario('boot toggle cannot submit from a default, failed read, or unconf
         after.resolve(false);await page.refresh();assert.equal(page.steamCommunityBoot.value,false);
         write=async()=>{};await change(true);assert.equal(writes,2);assert.equal(accepted,1);
         assert.match(descriptor.template.content,/:disabled="busy \|\| !networkBootKnown" :commit="startupSwitch.network"/);
+    }finally{unmount();}
+});
+await scenario('startup task switches cannot submit using a stale displayed publication',async({bridge,power,publish})=>{
+    let network=0,rtss=0,desktop=0,logon=0,boot=0;
+    const refreshHeld=defer();let hold=false;
+    const {page,unmount}=createPage({...bridge,setNetworkAccelerationStartup:async()=>{++network;}},power,{
+        toggleBootRtss:async()=>{++rtss;return true;}, toggleTask:async()=>{++logon;return true;},
+        taskExists:async()=>hold?refreshHeld.promise:false,setBootMirrorPreference:async()=>{++boot;return true;},
+        desktop:{setDesktopModeStartup:async()=>{++desktop;}},
+    });
+    try{
+        await page.refresh();hold=true;publish(ready(4,12));
+        const hit=()=>assert.fail('stale switch emitted an acceptance');
+        for(const action of ['network','rtss','desktop','energy','memory','boot'])await page.startupSwitch[action](true,hit,null);
+        assert.deepEqual([network,rtss,desktop,logon,boot],[0,0,0,0,0]);
+    }finally{refreshHeld.resolve(false);unmount();}
+});
+await scenario('pending switch completion cannot publish success on a successor generation',async({bridge,power,publish})=>{
+    const finished=defer(),entered=defer(),fresh=defer();let readback=async()=>false, accepted=0;
+    const {page,unmount}=createPage(bridge,power,{desktop:{setDesktopModeStartup:async(value,permit)=>{
+        assert.equal(value,true);assert.equal(permit.publicationRevision,11);entered.resolve();await finished.promise;
+    }},taskExists:()=>readback()});
+    try{
+        await page.refresh();
+        const request=page.startupSwitch.desktop(true,()=>{++accepted;},null);
+        await entered.promise;readback=()=>fresh.promise;
+        publish(ready(5,13));finished.resolve();await request;
+        assert.equal(accepted,0);assert.equal(page.desktopBootKnown.value,false);
+        fresh.resolve(true);await page.refresh();
+        assert.equal(page.desktopBootOn.value,true);assert.equal(page.desktopBootKnown.value,true);assert.equal(accepted,0);
     }finally{unmount();}
 });
 await scenario('the startup page will not publish a late accelerator read even if IPC completed before aggregate refresh',async({bridge,power,publish})=>{

@@ -13,13 +13,12 @@ import {
   setRtssLimit,
   toggleRtss,
   captureRtssOverlayPower,
-  readOverlayLayout,
+  readRtssMonitorState,
   setOverlayLayout,
   readRtssZoom,
   setRtssZoom,
   RTSS_ZOOM_MIN,
   RTSS_ZOOM_MAX,
-  monitorOn,
   saveFps,
   taskExists,
   toggleTask,
@@ -38,6 +37,12 @@ const tasks = reactive({ bootRtss: false });
 type TaskKey = keyof typeof tasks;
 const overlay = ref<'W' | 'L' | 'J'>('W');
 let overlayRevision = 0;
+let refreshRevision = 0;
+let backendRevision = 0;
+let bootTaskRevision = 0;
+let bootTaskWriting = false;
+let zoomRevision = 0;
+let zoomSaving = false;
 const busy = ref(false);
 const errMsg = ref('');
 const confirmingReset = ref(false);
@@ -211,23 +216,36 @@ function startGameWatch(request: PendingRtssRequest): void {
 // DC 电池模式锁帧任务已移除（锁帧节能完全交给自动浮动优化），保留 FPS 上限档位常量不再需要 dcOpts
 
 async function refresh() {
-  if (busy.value) return;
+  if (!rtssPageActive || rtssPageDisposed || !getUiVisibilityState().visible || busy.value) return;
+  const request = ++refreshRevision;
   const revision = overlayRevision;
+  const backendReadRevision = backendRevision;
+  const bootReadRevision = bootTaskWriting ? null : ++bootTaskRevision;
+  const zoomReadRevision = zoomSaving ? null : zoomRevision;
   errMsg.value = '';
   // 并行异步加载所有数据（不串行等待，不阻塞渲染）
-  const [rtssRes, monRes, layRes, bootTaskRes, zoomRes] = await Promise.allSettled([
-    rtssRunning(), monitorOn(), readOverlayLayout(), readBootRtssState(), readRtssZoom(),
+  const [rtssRes, monitorRes, bootTaskRes, zoomRes] = await Promise.allSettled([
+    rtssRunning(),
+    readRtssMonitorState(),
+    readBootRtssState(), readRtssZoom(),
   ]);
-  if (rtssRes.status === 'fulfilled') rtssOn.value = rtssRes.value;
-  if (!busy.value && revision === overlayRevision && monRes.status === 'fulfilled') monOn.value = monRes.value;
-  if (!busy.value && revision === overlayRevision && layRes.status === 'fulfilled') {
-    if (layRes.value === 'YeManOBS-L-1.ovl') overlay.value = 'L';
-    else if (layRes.value === 'YeManOBS-JJ-1.ovl') overlay.value = 'J';
-    else if (layRes.value === 'YeManOBS-W-1.ovl') overlay.value = 'W';
-    // Empty.ovl must not discard the last visible choice in this page.
+  if (request !== refreshRevision) return;
+  if (!busy.value && backendReadRevision === backendRevision && rtssRes.status === 'fulfilled') rtssOn.value = rtssRes.value;
+  if (!busy.value && revision === overlayRevision) {
+    if (monitorRes.status === 'rejected') {
+      errMsg.value = '监控状态待确认：无法读取 RTSS 布局。';
+    } else {
+      const {layout, visible} = monitorRes.value;
+      if (visible === null) errMsg.value = '监控状态待确认：无法确认 RTSS 显示开关。';
+      else monOn.value = visible;
+      if (layout === 'YeManOBS-L-1.ovl') overlay.value = 'L';
+      else if (layout === 'YeManOBS-JJ-1.ovl') overlay.value = 'J';
+      else if (layout === 'YeManOBS-W-1.ovl') overlay.value = 'W';
+      // Empty.ovl must not discard the last visible choice in this page.
+    }
   }
-  if (bootTaskRes.status === 'fulfilled') tasks.bootRtss = bootTaskRes.value;
-  if (zoomRes.status === 'fulfilled') zoomPct.value = zoomRes.value * 20;
+  if (bootReadRevision === bootTaskRevision && bootTaskRes.status === 'fulfilled') tasks.bootRtss = bootTaskRes.value;
+  if (zoomReadRevision === zoomRevision && zoomRes.status === 'fulfilled') zoomPct.value = zoomRes.value * 20;
 }
 
 async function toggleRtssOn(enable: boolean, accepted: () => void) {
@@ -242,7 +260,10 @@ async function toggleRtssOn(enable: boolean, accepted: () => void) {
     busy.value = true;
     try {
       await toggleRtss(true, async () => rtssPageCurrent(epoch));
-      if (rtssPageCurrent(epoch)) { rtssOn.value = true; accepted(); }
+      if (rtssPageCurrent(epoch)) {
+        ++backendRevision;
+        rtssOn.value = true; accepted();
+      }
     } catch (e) {
       if (rtssPageCurrent(epoch)) errMsg.value = 'RTSS 启动失败：' + (e as Error).message;
     } finally {
@@ -259,6 +280,7 @@ async function doToggleRtssOff(request: PendingRtssRequest) {
     request.effectsStarted = true; // Never replay an uncertain dispatched effect.
     await toggleRtss(false, async () => rtssNoGameCurrent(request), true, request.power);
     requireRtssNoGame(request);
+    ++backendRevision;
     rtssOn.value = false;
     request.accepted?.();
   } catch (e) {
@@ -319,10 +341,12 @@ function cancelZoomRequest() {
   zoomTimer = null;
   zoomRequest?.abort();
   zoomRequest = null;
+  zoomSaving = false;
   zoomHint.value = '';
 }
 function onZoomCommit(z: number) {
   cancelZoomRequest();
+  ++zoomRevision;
   zoomPct.value = z;
   const ratio = Math.round(z / 20); // 百分比 → ZoomRatio 整数
   const request = new AbortController();
@@ -330,6 +354,7 @@ function onZoomCommit(z: number) {
   try { power = captureRtssOverlayPower(request.signal); }
   catch { errMsg.value = '电源状态未就绪，未保存 OSD 缩放。'; return; }
   zoomRequest = request;
+  zoomSaving = true;
   const checkPower = () => {
     if (zoomRequest !== request) return false;
     try { power.check(); return true; }
@@ -337,30 +362,39 @@ function onZoomCommit(z: number) {
   };
   zoomTimer = window.setTimeout(() => {
     zoomTimer = null;
-    if (!checkPower()) return;
+    if (!checkPower()) {
+      if (zoomRequest === request) zoomSaving = false;
+      return;
+    }
     errMsg.value = '';
     setRtssZoom(ratio, power)
-      .then(() => {
+      .then(({mode}) => {
         if (!checkPower()) return;
-        zoomHint.value = 'OSD 缩放已更新，游戏中监控即时生效';
+        zoomHint.value = mode === 'live' ? 'OSD 缩放已实时应用' : 'OSD 缩放已保存，将在 RTSS 启动后生效';
         setTimeout(() => { if (zoomRequest === request) zoomHint.value = ''; }, 4000);
       })
       .catch((e) => {
         if (!checkPower()) return;
         errMsg.value = 'OSD 缩放设置失败：' + (e as Error).message;
-      });
+      })
+      .finally(() => { if (zoomRequest === request) zoomSaving = false; });
   }, 500);
 }
 
 async function toggleTaskSafe(name: string, on: boolean, key: TaskKey) {
   errMsg.value = '';
   busy.value = true;
+  if (key === 'bootRtss') {
+    ++bootTaskRevision;
+    bootTaskWriting = true;
+  }
   try {
     tasks[key] = name === BOOT_RTSS_TASK ? await toggleBootRtss(on) : await toggleTask(name, on);
   } catch (e) {
     tasks[key] = !on; // 回滚
     errMsg.value = '任务计划操作失败：' + (e as Error).message + '（需管理员权限）';
   } finally {
+    if (key === 'bootRtss') bootTaskWriting = false;
     busy.value = false;
   }
 }
@@ -410,6 +444,7 @@ async function doReset(request: PendingRtssRequest) {
     const current = async () => rtssNoGameCurrent(request);
     await toggleRtss(false, current, true, request.power);
     requireRtssNoGame(request);
+    ++backendRevision;
     rtssOn.value = false;
     if (!await setRtssLimit(0, () => rtssNoGameCurrent(request), undefined, request.power.powerScope, false,
       request.power.publicationRevision)) throw Error('未确认清除锁帧');
@@ -421,6 +456,7 @@ async function doReset(request: PendingRtssRequest) {
     // Original global reset only; dedicated records remain independent.
     if (await toggleBootRtss(false, request.power) !== false) throw Error('未确认关闭 RTSS 启动任务');
     requireRtssNoGame(request);
+    ++bootTaskRevision;
     tasks.bootRtss = false;
     await setOverlayLayout('off', undefined, current, request.power);
     requireRtssNoGame(request);
@@ -454,8 +490,11 @@ if (globalRefreshKey) {
 
 onMounted(() => nextTick(refresh));
 async function onBootMirrorChanged() {
+  if (!rtssPageActive || rtssPageDisposed || !getUiVisibilityState().visible || bootTaskWriting) return;
+  const revision = ++bootTaskRevision;
   try {
-    tasks.bootRtss = await readBootRtssState();
+    const state = await readBootRtssState();
+    if (revision === bootTaskRevision) tasks.bootRtss = state;
   } catch {
   }
 }
@@ -464,26 +503,41 @@ onUnmounted(() => window.removeEventListener(BOOT_MIRROR_CHANGED_EVENT, onBootMi
 onMounted(() => {
   rtssPageActive = true;
   window.addEventListener('ipc:gamepad-back', onRtssBack);
-  stopUiVisibility = onUiVisibilityChange(({ visible }) => {
-    if (!visible) { cancelGameWatch(); cancelZoomRequest(); }
-    // Showing the page cannot revive a cancelled destructive request.
+  stopUiVisibility = onUiVisibilityChange(({ visible }, source) => {
+    if (!visible) retireRtssPageWork();
+    // A show event can refresh presentation, but cannot revive a write.
+    else if (source !== 'initial') refreshRtssOnReturn();
   });
 });
 onActivated(() => {
   rtssPageActive = true;
-  refresh().catch(() => {});
+  refreshRtssOnReturn();
 });
-onDeactivated(() => {
-  rtssPageActive = false;
+let refreshPendingOnIdle = false;
+function refreshRtssOnReturn() {
+  if (!rtssPageActive || rtssPageDisposed || !getUiVisibilityState().visible) return;
+  refreshPendingOnIdle = busy.value;
+  if (!refreshPendingOnIdle) void refresh();
+}
+watch(busy, value => {
+  if (!value && refreshPendingOnIdle) refreshRtssOnReturn();
+});
+function retireRtssPageWork() {
+  refreshPendingOnIdle = false;
+  ++refreshRevision;
+  ++bootTaskRevision;
   cancelGameWatch();
   cancelZoomRequest();
-});
+}
+function deactivateRtssPage() {
+  rtssPageActive = false;
+  retireRtssPageWork();
+}
+onDeactivated(deactivateRtssPage);
 onUnmounted(() => {
   rtssPageDisposed = true;
   window.removeEventListener('ipc:gamepad-back', onRtssBack);
-  rtssPageActive = false;
-  cancelGameWatch();
-  cancelZoomRequest();
+  deactivateRtssPage();
   stopUiVisibility?.();
   stopUiVisibility = null;
 });

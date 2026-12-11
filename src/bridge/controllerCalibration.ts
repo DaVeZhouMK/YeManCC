@@ -15,7 +15,7 @@ export interface CalibrationAxes {
   virtual: NormalizedAxes | null;
   local: NormalizedAxes | null;
 }
-export interface ControllerCalibrationSnapshot extends CalibrationSnapshot { axes?: CalibrationAxes; inputDocument?: Record<string, unknown>; observerId?: string; centerSession?: { sessionId: string; active: boolean }; }
+export interface ControllerCalibrationSnapshot extends CalibrationSnapshot { axes?: CalibrationAxes; inputDocument?: Record<string, unknown>; observerId?: string; observerInstance?: string; centerSession?: { sessionId: string; active: boolean }; }
 type CalibrationObservation = ControllerCalibrationSnapshot | CenterReceipt | { observationUnavailable: true };
 
 export interface ControllerCalibrationPort extends Omit<AxisCalibrationPort, 'read' | 'subscribe'> {
@@ -240,6 +240,7 @@ export class CalibrationEditor {
   private life = 0;
   private observed = 0;
   private observationVisible = true;
+  private observationScope: string | null | undefined = null;
   private observationLife = 0;
   private observationRecheck: (() => boolean) | null = null;
   private draftVersion = 0;
@@ -277,6 +278,16 @@ export class CalibrationEditor {
     this.observationVisible = visible;
     if (!this.mounted) return;
     if (visible) { void this.startObservation(); return; }
+    this.retireObservation();
+  }
+  setObservationPower(scope: string | undefined): void {
+    if (this.observationScope === scope) return;
+    this.observationScope = scope;
+    if (!this.mounted) return;
+    this.retireObservation();
+    if (scope) void this.startObservation();
+  }
+  private retireObservation(): void {
     ++this.observationLife;
     this.observationRecheck = null;
     this.unsubscribe?.(); this.unsubscribe = null;
@@ -292,7 +303,7 @@ export class CalibrationEditor {
     void this.startObservation();
   }
   private async startObservation(): Promise<void> {
-    if (!this.mounted || !this.observationVisible || this.unsubscribe) return;
+    if (!this.mounted || !this.observationVisible || this.observationScope === undefined || this.unsubscribe) return;
     const life = this.life, observationLife = ++this.observationLife, observed = this.observed;
     const current = () => this.mounted && this.observationVisible && life === this.life && observationLife === this.observationLife;
     this.state.loading = true; this.state.available = false; this.publish();
@@ -576,9 +587,16 @@ export function createControllerCalibrationPort(): ControllerCalibrationPort {
       } catch (error) { evidence.emit('center', 'cancel-transport-failed', () => ({ sessionId: traceText(sessionId, 256), error: traceError(error), nativeTerminalVerified: false })); throw error; }
     },
     subscribe: listener => {
+      let power: Power;
+      try { power = capturePower(); }
+      catch {
+        let live = true;
+        queueMicrotask(() => { if (live) listener({ observationUnavailable: true }); });
+        return () => { live = false; };
+      }
       // Known before the ACK: timeout/dispose can retire this exact watch even if the reply is lost.
       const requestedWatchId = `axis-watch-client:${crypto.randomUUID()}`;
-      let disposed = false, failed = false, watchId: string | null = null;
+      let disposed = false, failed = false, instance: string | null = null;
       let earlySnapshot: ControllerCalibrationSnapshot | null = null;
       const stopped = new Set<string>();
       const stopWatch = (id: string) => {
@@ -605,27 +623,27 @@ export function createControllerCalibrationPort(): ControllerCalibrationPort {
           void confirmPower(operation.power).then(() => finish(true), () => finish(false));
           return;
         }
-        // Watched snapshots belong to this exact page token; a slot/source match is insufficient.
-        if (typeof event.observerId !== 'string') return;
-        if (!watchId) { earlySnapshot = event; return; }
-        if (event.observerId === watchId) listener(event);
+        if (event.observerId !== requestedWatchId || !event.observerInstance || !powerCurrent(power)) return;
+        if (!instance) { earlySnapshot = event; return; }
+        if (event.observerInstance === instance) listener(event);
       });
       evidence.emit('observe', 'start-requested', () => ({ requestedWatchId }));
-      void invoke<{ watchId: string }>(CONTROLLER_CALIBRATION_COMMANDS.observe, { active: true, watchId: requestedWatchId }, { timeoutMs: 3000 }).then(ack => {
-        if (!ack || typeof ack.watchId !== 'string' || !ack.watchId) throw new Error('校对观测未建立');
-        evidence.emit('observe', 'start-ack-validated', () => ({ requestedWatchId, watchId: traceText(ack.watchId, 256), retired: disposed }));
-        if (disposed) stopWatch(ack.watchId);
-        else {
-          watchId = ack.watchId;
-          if (earlySnapshot && (earlySnapshot as unknown as { observerId: string }).observerId === watchId) listener(earlySnapshot);
-          earlySnapshot = null;
-        }
+      void invoke<{ watchId: string; observerInstance: string }>(CONTROLLER_CALIBRATION_COMMANDS.observe, {
+        active: true, watchId: requestedWatchId, powerScope: power.scope, powerPublicationRevision: power.publication,
+      }, { timeoutMs: 3000 }).then(ack => {
+        if (disposed) return;
+        if (ack?.watchId !== requestedWatchId || typeof ack.observerInstance !== 'string' || !ack.observerInstance || !powerCurrent(power))
+          throw new Error('校对观测未建立');
+        evidence.emit('observe', 'start-ack-validated', () => ({ requestedWatchId }));
+        instance = ack.observerInstance;
+        if (earlySnapshot?.observerInstance === instance) listener(earlySnapshot);
+        earlySnapshot = null;
       }).catch(error => {
         evidence.emit('observe', 'start-failed', () => ({ requestedWatchId, error: traceError(error), retired: disposed }));
-        failed = true; earlySnapshot = null; unsubscribe(); stopWatch(watchId || requestedWatchId);
+        failed = true; earlySnapshot = null; unsubscribe(); stopWatch(requestedWatchId);
         if (!disposed) listener({ observationUnavailable: true });
       });
-      return () => { if (disposed) return; disposed = true; earlySnapshot = null; unsubscribe(); stopWatch(watchId || requestedWatchId); };
+      return () => { if (disposed) return; disposed = true; earlySnapshot = null; unsubscribe(); stopWatch(requestedWatchId); };
     },
   };
   calibrationPortTraces.set(port, evidence);

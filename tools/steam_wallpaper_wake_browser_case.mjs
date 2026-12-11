@@ -263,7 +263,18 @@ export async function wakeForegroundCase(page,check,variant,rangeMedia,contextRe
    check(stillBlurred.contexts.length===blurred.contexts.length&&stillBlurred.video===0,
     'the delayed blur cannot request playback while CEF remains unfocused');
   }
-  if(lateTrustedFocus){
+  if(variant==='late-menu-open'){
+   await page.waitForFunction(()=>startup.logs.filter(l=>l.includes('foreground-recovery-recheck')&&l.includes('document-unfocused')).length===4,null,{timeout:3500});
+   const expired=await sample();
+   await page.evaluate(()=>{for(let i=0;i<20;i++)window.dispatchEvent(new Event('ymcc-decky-connection-check'));});
+   const refused=await sample();
+   check(refused.contexts.length===expired.contexts.length&&refused.receipts.length===expired.receipts.length&&!refused.video,
+    'menu observations cannot rearm the exhausted hint or bypass missing document focus');
+   await page.evaluate(()=>{
+    window.fixtureFocused=true;
+    for(let i=0;i<20;i++)window.dispatchEvent(new Event('ymcc-decky-connection-check'));
+   });
+  }else if(lateTrustedFocus){
    await page.waitForFunction(()=>startup.timers.size===0&&startup.logs.filter(l=>l.includes('foreground-recovery-recheck')&&l.includes('document-unfocused')).length===4,null,{timeout:3500});
    const expired=await sample();
    check(expired.contexts.length===blurred.contexts.length&&!expired.video&&expired.timers===0,'expired focus settlement leaves no background polling');
@@ -293,6 +304,15 @@ export async function wakeForegroundCase(page,check,variant,rangeMedia,contextRe
  check(asked.contexts.length===blurred.contexts.length+1&&request?.appId==='3171764784'&&
   request.visible&&request.requestReady,'focus settlement requests the same card and fresh Ready after sleep OFF');
  check(asked.video===0,'the hint cannot grant playback while waiting for host proof');
+ let concurrentProof;
+ if(contextReissued){
+  await startProbe();
+  concurrentProof=await answerProbe();
+  const stillWaiting=await sample();
+  check(concurrentProof.result.pid===4242&&concurrentProof.afterContext&&stillWaiting.timers===1&&
+   stillWaiting.contexts.length===asked.contexts.length&&stillWaiting.video===0&&videoStages(stillWaiting).length===0,
+   'a successful Decky probe proves the shared link but does not grant wallpaper playback or settle its request');
+ }
  if(olderProbe){
   const probe=await answerProbe();
   const pending=await sample();
@@ -552,12 +572,12 @@ export async function wakeForegroundCase(page,check,variant,rangeMedia,contextRe
  const correlated=wakeStages.map(stage=>restored.receipts.find(row=>row.stage===stage&&row.seq===playbackRequest.contextSeq));
  if(contextReissued){
   const stages=videoStages(restored);
-  fs.writeFileSync(contextReceiptPath,JSON.stringify({hintRevision,initialSeq:request.contextSeq,finalSeq:playbackRequest.contextSeq,correlated,videoStages:stages,receipts:restored.receipts},null,2),{flag:'wx'});
-  check(stages.length===2&&stages[0].stage==='foreground-recovery-video-accepted'&&stages[1].stage==='foreground-recovery-video-revealed'&&
+  fs.writeFileSync(contextReceiptPath,JSON.stringify({hintRevision,initialSeq:request.contextSeq,finalSeq:playbackRequest.contextSeq,concurrentProof,correlated,videoStages:stages,receipts:restored.receipts},null,2),{flag:'wx'});
+  check(stages.map(row=>row.stage).join(',')==='foreground-recovery-video-accepted,foreground-recovery-video-preparing,foreground-recovery-video-revealed'&&
    stages.every(row=>row.seq===playbackRequest.contextSeq&&row.hintRevision===hintRevision)&&
-   stages[0].sinceHintMs<=stages[1].sinceHintMs&&stages[1].sinceHintMs<=correlated.at(-1)?.sinceHintMs&&
-   restored.receipts.indexOf(stages[1])<restored.receipts.indexOf(correlated.at(-1)),
-   'the duplicate video reply records one acceptance and one reveal for the current hint, before the compositor receipt');
+   stages[0].sinceHintMs<=stages[1].sinceHintMs&&stages[1].sinceHintMs<=stages[2].sinceHintMs&&stages[2].sinceHintMs<=correlated.at(-1)?.sinceHintMs&&
+   restored.receipts.indexOf(stages[2])<restored.receipts.indexOf(correlated.at(-1)),
+   'duplicate replies record one acceptance, one source preparation and one reveal for the current hint before compositor submission');
  }
  check(correlated.every(row=>row&&row.hintRevision===hintRevision&&
   (hintRevision!==undefined||!Object.hasOwn(row,'hintRevision')))&&correlated[0].sent===true,

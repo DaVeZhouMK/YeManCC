@@ -100,7 +100,7 @@ static void sgSleepTimeoutRecordKernel(int id,int reason,ULONGLONG at,ULONGLONG 
 static void sgSleepTimeoutStageReentry(ULONGLONG generation,const ymcc::sleeppower::Dispatch::Receipt& receipt) {
     const auto origin=g_sgSleepTimeoutWindow.origin,from=g_sgSleepTimeoutGeneration;
     g_sgSleepTimeoutReentry={};
-    if(!g_sgSleepTimeoutWindow.waiting||g_sgSleepTimeoutWindow.requested||!origin||!from||
+    if(!sgModernStandbyRepairSupported()||!g_sgSleepTimeoutWindow.waiting||g_sgSleepTimeoutWindow.requested||!origin||!from||
        from==~ULONGLONG{0}||generation!=from+1||generation!=currentPowerGeneration()||
        g_sgTask.generation!=generation||g_sgTask.mode!=SgSleepMode::S3||!g_sgRepairEligible||
        receipt.type!=PBT_APMSUSPEND||!receipt.sequence||!receipt.tick||
@@ -116,7 +116,7 @@ static bool sgSleepTimeoutReentryClassicVeto(const SgSleepTimeoutReentry& link) 
 }
 static bool sgSleepTimeoutReentryPending() {
     const auto& link=g_sgSleepTimeoutReentry;
-    return link.pending&&g_sgSleepTimeoutWindow.waiting&&!g_sgSleepTimeoutWindow.requested&&
+    return link.pending&&sgModernStandbyRepairSupported()&&g_sgSleepTimeoutWindow.waiting&&!g_sgSleepTimeoutWindow.requested&&
         link.origin==g_sgSleepTimeoutWindow.origin&&link.from==g_sgSleepTimeoutGeneration&&
         link.to==currentPowerGeneration()&&!g_sleepPowerDispatch.pendingSuspend()&&
         g_sleepPowerDispatch.latestSleepBoundary().sequence==link.receipt.sequence&&
@@ -149,7 +149,7 @@ static bool sgSleepTimeoutDeferReentryPublication() {
 }
 static bool sgSleepTimeoutAdoptReentry() {
     auto& link=g_sgSleepTimeoutReentry;
-    if(!link.pending||link.origin!=g_sgSleepTimeoutWindow.origin||
+    if(!link.pending||!sgModernStandbyRepairSupported()||link.origin!=g_sgSleepTimeoutWindow.origin||
        link.from!=g_sgSleepTimeoutGeneration||link.to!=currentPowerGeneration()||
        g_sleepPowerDispatch.pendingSuspend()||g_sleepPowerDispatch.latestSleepBoundary().sequence!=link.receipt.sequence||
        g_sgLatestUserSleepEntryFileTime.load(std::memory_order_acquire)!=link.origin||
@@ -192,7 +192,7 @@ static bool sgSleepTimeoutObservationCurrent() {
     // Input/game resource completion is independent of this original deadline.
     // Only the same previously admitted observation may outlive its task.
     const bool taskHeld=originalTask || (observation.classificationSettled&&g_sgTask.generation==0);
-    return observation.waiting&&observation.origin&&observation.generation==currentPowerGeneration()&&
+    return observation.waiting&&observation.origin&&observation.generation==currentPowerGeneration()&&sgModernStandbyRepairSupported()&&
         taskHeld&&g_guardEnabled&&g_sgRetrySleepTimeout&&!g_exitRequested.load(std::memory_order_acquire)&&
         inherited&&inherited<=observation.origin&&observation.origin-inherited<=SG_S0_ENTRY_FAILURE_WINDOW_MS*10000ULL&&
         g_sgClosedSleepIntentFileTime.load(std::memory_order_acquire)<inherited&&
@@ -232,7 +232,7 @@ static void sgSleepTimeoutObserveSuspend() {
     const auto origin=g_sgLastPowerButtonSleepIntentFileTime.load(std::memory_order_acquire);
     const auto scopeCurrent=[&]{
         return generation==currentPowerGeneration()&&g_sgTask.generation==generation&&g_sgTask.mode==SgSleepMode::S3&&
-            g_sgRepairEligible&&g_guardEnabled&&g_sgRetrySleepTimeout&&!g_exitRequested.load(std::memory_order_acquire)&&
+            g_sgRepairEligible&&g_guardEnabled&&g_sgRetrySleepTimeout&&!g_exitRequested.load(std::memory_order_acquire)&&sgModernStandbyRepairSupported()&&
             origin&&g_sgLastPowerButtonSleepIntentFileTime.load(std::memory_order_acquire)==origin&&
             origin>g_sgClosedSleepIntentFileTime.load(std::memory_order_acquire)&&
             !sgKernelPowerWakePredatesLatestEntry(0,origin,nullptr)&&
@@ -268,6 +268,7 @@ static bool sgSleepTimeoutObservationDeadlineExpired(ULONGLONG origin,ULONGLONG 
 }
 static bool sgSleepTimeoutWorkerCurrent(const SgSleepTimeoutOriginalJob& job) {
     return !job.retired.load(std::memory_order_acquire)&&
+        sgModernStandbyRepairSupported()&&
         !sgUserWakeCancelsSleepIntent(job.intent,g_sgLastPowerButtonWakeEventFileTime.load(std::memory_order_acquire))&&
         !sgKernelPowerWakePredatesLatestEntry(0,job.observed,nullptr)&&
         !sgSleepTimeoutObservationRecoveryVeto(job.intent,job.power.generation);
@@ -522,7 +523,7 @@ static bool sgSleepTimeoutSupersededByKernelEntry() {
     return sgKernelPowerWakePredatesLatestEntry(0,ownedEntry,nullptr);
 }
 static bool sgSleepTimeoutCurrent() {
-    if(g_sgSleepTimeoutEvidenceEndTick)return false;
+    if(g_sgSleepTimeoutEvidenceEndTick||!sgModernStandbyRepairSupported())return false;
     if(g_sgSleepTimeoutGeneration!=currentPowerGeneration())sgSleepTimeoutAdoptReentry();
     if(!sgSleepTimeoutReentryCurrent())return false;
     const auto origin=g_sgSleepTimeoutWindow.origin;
@@ -532,6 +533,7 @@ static bool sgSleepTimeoutCurrent() {
         // The independent old wake guard may retire its own marker after an
         // early automatic wake. It cannot erase this separately enabled deadline.
         (inherited==0||inherited==origin)&&
+        g_sgClosedSleepIntentFileTime.load(std::memory_order_acquire)<origin&&
         !sgSleepTimeoutOvertakenByNativeSuspend(origin)&&
         !sgSleepTimeoutSupersededByKernelEntry()&&
         // Unlike wake retry, timeout has no classified exit to compare against.
@@ -559,7 +561,8 @@ static void sgSleepTimeoutResumeDeferredReentry() {
         sgSleepTimeoutStop("deferred-reentry-timer-failed");
 }
 static bool sgSleepTimeoutDispatchWindowCurrent(ULONGLONG at) {
-    return g_sgSleepTimeoutWindow.requested&&g_sgSleepTimeoutWindow.canDispatchAt(at);
+    return g_sgSleepTimeoutWindow.requested&&g_sgSleepTimeoutWindow.canDispatchAt(at)&&
+        g_sgClosedSleepIntentFileTime.load(std::memory_order_acquire)<g_sgSleepTimeoutWindow.origin;
 }
 static bool sgSleepTimeoutDispatchPermitted() {
     // Read the applicable AC/DC action only at arm/deadline/actual request.
@@ -577,6 +580,7 @@ static void sgSleepTimeoutArm(int reason,ULONGLONG original) {
         !g_exitRequested.load(std::memory_order_acquire)&&
         g_sgLastPowerButtonSleepIntentFileTime.load(std::memory_order_acquire)==original&&
         g_sgLatestUserSleepEntryFileTime.load(std::memory_order_acquire)==original&&
+        g_sgClosedSleepIntentFileTime.load(std::memory_order_acquire)<original&&sgModernStandbyRepairSupported()&&
         !sgKernelPowerWakePredatesLatestEntry(0,original,nullptr);};
     // Original entry callbacks can advance while the applicable action is read.
     if(!originCurrent()||sgPowerButtonSleepMode()!=SgSleepMode::S3||!originCurrent())return;
@@ -642,6 +646,7 @@ static void sgSleepTimeoutPowerBroadcast(ULONG code) {
 static const char* sgSleepTimeoutEvidenceVeto() {
     const auto origin=g_sgSleepTimeoutWindow.origin;
     if(!g_guardEnabled||!g_sgRetrySleepTimeout||g_exitRequested.load(std::memory_order_acquire))return "settings-or-exit";
+    if(!sgModernStandbyRepairSupported())return "s0-capability-unconfirmed";
     if(g_sgSleepTimeoutGeneration!=currentPowerGeneration()||g_sleepPowerDispatch.pendingSuspend()||
        g_sleepPowerDispatch.observedSleepBoundarySequence()!=g_sgSleepTimeoutOriginalNativeBoundary)return "new-native-suspend";
     if(sgUserWakeCancelsSleepIntent(origin,g_sgLastPowerButtonWakeEventFileTime.load(std::memory_order_acquire)))return "manual-wake";

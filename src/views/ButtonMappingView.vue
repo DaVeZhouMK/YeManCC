@@ -27,7 +27,7 @@ import ControllerCalibrationCard from '@/components/ControllerCalibrationCard.vu
 import ControllerShortcutEditorView from '@/views/ControllerShortcutEditorView.vue';
 import { compareAndSwapInputSettings, onInputSettingsChanged, VirtualStartProtectionActive, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { invoke, isNativeRuntime, on, setGyroTelemetryInterest } from '@/bridge/ipc';
-import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, gyroTelemetryReceiptCurrent, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { onInputShortcutRuntime, type InputShortcutRuntimeSnapshot } from '@/bridge/inputShortcutRuntimeState';
 import { isUiPowerReady, isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { gamepadEnvironmentNotice, LEGACY_HIDHIDE_TARGET_MESSAGE } from '@/bridge/gamepadEnvironmentNotice';
@@ -80,6 +80,7 @@ const physicalBackButtonsCaptured = ref<number | null>(null);
 let stopPhysicalGyro: (() => void) | null = null;
 let stopOemObserved: (() => void) | null = null;
 let stopChannelPower: (() => void) | null = null;
+let stopChannelVisibility: (() => void) | null = null;
 let channelStatusMounted = false;
 let channelWasInactive = false;
 let channelPower: SharedPowerLifecycleSnapshot | null = null;
@@ -94,7 +95,7 @@ function retireChannelRead(): void {
   old?.controller.abort();
 }
 function repairPhysicalChannelRead(): void {
-  if (!channelStatusMounted || !controllerActive || !channelPowerReady || channelRead || !channelReadFailed || channelRepairSpent) return;
+  if (!channelStatusMounted || !controllerActive || !channelPowerReady || !isUiVisible() || channelRead || !channelReadFailed || channelRepairSpent) return;
   const scope = sharedPowerOperationKey(channelPower);
   if (!scope || scope !== sharedPowerOperationKey(getSharedPowerLifecycle())) return;
   channelRepairSpent = true;
@@ -103,19 +104,24 @@ function repairPhysicalChannelRead(): void {
 // Presentation reads only the existing OEM catalog/source state. No sensor
 // enumeration, remapping, target creation or settings write is added here.
 async function readPhysicalChannelCapabilities(): Promise<void> {
-  if (!channelStatusMounted || !controllerActive || !channelPowerReady) return;
+  if (!channelStatusMounted || !controllerActive || !channelPowerReady || !isUiVisible()) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit && isNativeRuntime) { retireChannelRead(); return; }
   retireChannelRead();
   channelReadFailed = false;
   const owner = channelRead = { controller: new AbortController(), rechecked: false };
   const options = { signal: owner.controller.signal, timeoutMs: 3000 };
-  const current = () => channelRead === owner && channelStatusMounted && controllerActive && channelPowerReady;
+  const current = () => channelRead === owner && channelStatusMounted && controllerActive && channelPowerReady &&
+    isUiVisible() && (permit?.current() ?? !isNativeRuntime);
+  const args = permit?.wire ?? {};
   try {
-    const raw = await invoke<unknown>('oem.keys.status', {}, options);
+    const raw = await invoke<unknown>('oem.keys.status', args, options);
     if (!current()) return;
+    if (raw && typeof raw === 'object' && (raw as { ok?: unknown }).ok === false) throw Error('OEM channel status not admitted');
     const usage = normalizeOemInputUsage(raw);
-    oemUsage.value = usage;
-    const state = usage || normalizeOemKeysSnapshot(await invoke<unknown>('oem.keys.get', {}, options));
+    const state = usage || normalizeOemKeysSnapshot(await invoke<unknown>('oem.keys.get', args, options));
     if (!current()) return;
+    oemUsage.value = usage;
     if (!state.supported) { physicalBackButtons.value = null; physicalBackButtonsCaptured.value = null; return; }
     const keys = state.keys.filter(key => key.backIndex !== null);
     physicalBackButtons.value = keys.length;
@@ -264,7 +270,7 @@ const editingGame = computed(() => inputEditor.value?.gameName || '');
 const gameLocked = computed(() => !inputEditor.value);
 
 const controllerRoot = ref<HTMLElement | null>(null);
-const profileRemoval = ref<{target:GameCustomProfileTarget;gameName:string;revision:string}|null>(null);
+const profileRemoval = ref<{target:GameCustomProfileTarget;gameName:string;revision:string;power:ReturnType<typeof captureSharedPowerPublicationPermit>}|null>(null);
 const profileRemovalBusy = ref(false), profileRemovalError = ref(''), profileRemovalNote = ref('');
 let controllerActive = true, profileRemovalEpoch = 0;
 function restoreControllerFocus(selector = '[data-controller-profile-exit]'): void {
@@ -278,15 +284,17 @@ function restoreControllerFocus(selector = '[data-controller-profile-exit]'): vo
 async function requestProfileRemoval(): Promise<void> {
   const editor = inputEditor.value;
   if (!controllerActive || !editor?.profile || targetBusy.value || externalPriorityBusy.value || frontendIsolationBusy.value || profileRemovalBusy.value) return;
+  const power = isNativeRuntime ? captureSharedPowerPublicationPermit() : null;
+  if (isNativeRuntime && !power) return;
   const target = {...editor.target}, gameName = editingGame.value, requestEpoch = ++profileRemovalEpoch;
   profileRemovalBusy.value = true; profileRemovalNote.value = '';
   try {
-    const config = await loadGameCustomConfig(), current = inputEditor.value, entry = config.entries[target.exe];
-    if (!controllerActive || requestEpoch !== profileRemovalEpoch) return;
+    const config = await loadGameCustomConfig('read-only'), current = inputEditor.value, entry = config.entries[target.exe];
+    if (!controllerActive || requestEpoch !== profileRemovalEpoch || power?.current() === false) return;
     if (!current?.profile || current.ownerEpoch !== editor.ownerEpoch || current.target.exe !== target.exe || current.target.pid !== target.pid || current.target.processCreated !== target.processCreated || current.target.generation !== target.generation || !entry)
       throw new Error('当前游戏已变化，请重新确认退出专属');
     profileRemovalError.value = '';
-    profileRemoval.value = {target,gameName,revision:JSON.stringify([entry,config.rtss[target.exe]])};
+    profileRemoval.value = {target,gameName,power,revision:JSON.stringify([entry,config.rtss[target.exe]])};
   } catch (error) {
     if (controllerActive && requestEpoch === profileRemovalEpoch) profileRemovalNote.value = `退出专属失败：${(error as Error).message}`;
   } finally { profileRemovalBusy.value = false; }
@@ -298,13 +306,16 @@ function cancelProfileRemoval(): void {
 async function confirmProfileRemoval(): Promise<void> {
   const request = profileRemoval.value;
   if (!request || profileRemovalBusy.value || frontendIsolationBusy.value) return;
+  if (isNativeRuntime && !request.power?.current()) { cancelProfileRemoval(); return; }
   const release = tryAcquireQuickAction('controller-profile-remove');
   if (!release) { profileRemovalError.value = '已有其它快捷操作正在执行，请稍候'; return; }
   profileRemovalBusy.value = true; profileRemovalError.value = ''; let deleted = false;
   try {
-    await removeGameCustomProfile(request.target,request.revision);
+    await removeGameCustomProfile(request.target, request.revision, request.power);
     deleted = true; profileRemoval.value = null;
-    await restorePerformanceScheduleIfConfigured();
+    if (request.power?.current() === false) throw new Error('电源状态已变化，等待唤醒调度');
+    await restorePerformanceScheduleIfConfigured(undefined, {ownsPowerRequest: request.power?.current});
+    if (request.power?.current() === false) throw new Error('电源状态已变化，等待唤醒调度');
   } catch (error) {
     if (deleted) profileRemovalNote.value = `专属已删除，恢复公用调度未完成：${(error as Error).message}`;
     else profileRemovalError.value = (error as Error).message;
@@ -609,7 +620,10 @@ onMounted(() => {
       (previous.generation !== state.generation || previous.suspendSerial !== state.suspendSerial ||
         (previous.admissionRevision ?? 0) !== (state.admissionRevision ?? 0));
     const newObservation = previous?.observedNotificationSequence !== state.observedNotificationSequence;
-    if (!channelPowerReady || newPeriod) {
+    const newPublication = previous?.publicationRevision !== state.publicationRevision;
+    const admitted = !!sharedPowerWriteScope(state), wasAdmitted = !!sharedPowerWriteScope(previous);
+    const newAdmission = admitted && !wasAdmitted;
+    if (!channelPowerReady || newPeriod || isNativeRuntime && wasAdmitted && !admitted) {
       retireChannelRead();
       channelReadFailed = channelRepairSpent = false;
       oemUsage.value = null;
@@ -617,9 +631,9 @@ onMounted(() => {
       physicalGyroSupported.value = physicalBackButtons.value = physicalBackButtonsCaptured.value = null;
     }
     // Use a newer public observation to repair a lost reply once per Ready period.
-    const repairChannel = controllerActive && newObservation && channelReadFailed && !channelRepairSpent;
-    if (channelPowerReady && (!wasReady || newPeriod ||
-        channelRead && newObservation || repairChannel)) {
+    const repairChannel = controllerActive && isUiVisible() && (newObservation || newPublication) && channelReadFailed && !channelRepairSpent;
+    if (channelPowerReady && (!wasReady || newPeriod || newAdmission ||
+        channelRead && (newObservation || newPublication) || repairChannel)) {
       if (repairChannel) channelRepairSpent = true;
       void readPhysicalChannelCapabilities();
     }
@@ -632,8 +646,13 @@ onMounted(() => {
     if (channelRead) channelRead.rechecked = true;
     else repairPhysicalChannelRead();
   } });
+  stopChannelVisibility = onUiVisibilityChange(({ visible }, source) => {
+    if (!visible) retireChannelRead();
+    else if (source !== 'initial' && !channelRead) void readPhysicalChannelCapabilities();
+  });
   stopPhysicalGyro = on<{ sensorPresent?: boolean; gamepadMotionPlane?: unknown }>('gyro.telemetry', state => {
     if (!controllerActive || !channelPowerReady || !displayTargetEnabled.value) return;
+    if (isNativeRuntime && !gyroTelemetryReceiptCurrent(state, getSharedPowerLifecycle())) return;
     // Existing virtual telemetry only; native mode never starts a gyro query.
     if (state?.sensorPresent === true || normalizeGyroTelemetry(state)?.gamepadMotionPlane)
       physicalGyroSupported.value = true;
@@ -685,6 +704,7 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   channelStatusMounted = false; retireChannelRead(); releaseShortcutRuntime(); stopChannelPower?.(); stopChannelPower = null;
+  stopChannelVisibility?.(); stopChannelVisibility = null;
   pendingControllerRuntime = null;
   lastReadyControllerScope = null;
   stopPhysicalGyro?.();

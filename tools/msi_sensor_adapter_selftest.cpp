@@ -187,6 +187,25 @@ int main() {
     auto check=[&](const char* name,bool ok){++cases;if(!ok)++failed;std::cout<<(ok?"PASS ":"FAIL ")<<name<<"\n";};
     {
         auto state=std::make_shared<Shared>();Provider provider;
+        auto opt=options(state);opt.admitted=[]{return false;};
+        check("revoked original admission never enters SDK discovery",provider.start(std::move(opt))&&
+            await([&]{return !provider.running();})&&provider.stop(1500)&&state->createdThread==0);
+    }
+    {
+        auto state=std::make_shared<Shared>();std::atomic<bool> admitted{true};Provider provider;
+        auto opt=options(state);opt.admitted=[&]{return admitted.load(std::memory_order_acquire);};
+        auto factory=std::move(opt.managerFactory);
+        opt.managerFactory=[&admitted,factory=std::move(factory)](ISensorManager** manager){
+            const HRESULT hr=factory(manager);
+            admitted.store(false,std::memory_order_release);
+            return hr;
+        };
+        check("revocation during manager creation stops before category enumeration",provider.start(std::move(opt))&&
+            await([&]{return !provider.running();})&&provider.stop(1500)&&state->createdThread!=0&&
+            state->categoryCalls==0&&state->samples==0&&state->managers==0);
+    }
+    {
+        auto state=std::make_shared<Shared>();Provider provider;
         check("real provider starts SDK mock transport",provider.start(options(state,21)));
         check("both configured gyro and accel deliver real report triples",await([&]{return state->samples>=2;}));
         check("normal stop drains and settles worker",provider.stop(1500)&&!provider.running());

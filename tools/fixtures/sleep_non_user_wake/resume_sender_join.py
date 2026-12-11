@@ -62,7 +62,7 @@ def run(c, prepared):
     args, source, function = c['args'], c['source'], c['function']
     selected = args.resume_sender_case
     choices = re.findall(r'^\s*run\("([a-z0-9-]+)",', Path(__file__).with_suffix('.inc').read_text(encoding='utf-8'), re.M)
-    if len(choices)!=166 or len(set(choices))!=166:raise RuntimeError('joined case catalog changed')
+    if len(choices)!=167 or len(set(choices))!=167:raise RuntimeError('joined case catalog changed')
     archives=[('archived-amd-usb4-order','amd_usb4_failure.json',50,2,'joinArchivedAmdOrder'),
               ('archived-amd-button-order','amd_power_button_wake.json',24,0,'joinArchivedButtonOrder'),
               ('archived-g3e-delayed-entry','g3e_usb4_delayed_entry.json',7,1,'joinArchivedG3E'),
@@ -87,7 +87,7 @@ def run(c, prepared):
         if len(declaration) != 1:
             raise RuntimeError('joined redelivery timer state declaration not unique')
         p += '\n' + declaration[0] + '\n'
-    p = replace_once(p, '#include "sleep_request_fallback.h"', '#include "sleep_request_fallback.h"\n#include <powrprof.h>\n#include "sleep_power_observation.h"\n#include "input_host_shared_power.h"')
+    p = replace_once(p, '#include "sleep_request_fallback.h"', '#include "sleep_request_fallback.h"\n#include <powrprof.h>\n#include "sleep_power_observation.h"\n#include "input_host_shared_power.h"\n#include "sleep_static_wake_schedule.h"')
     a = p.index('struct SgSystemSleepRequestResult {')
     end = p.index('\n};', a)+3
     raw_start = source.index('struct SgSystemSleepRequestResult {')
@@ -231,19 +231,23 @@ void publishSharedPowerLifecycle(const char* source){
     boundary_guard=r'''const auto wakeSleepSequence = g_sleepPowerDispatch\.observedSleepBoundarySequence\(\);\s*
     const auto wakeSuspendSerial = g_sharedPowerSuspendSerial\.load\(std::memory_order_acquire\);\s*
     const std::pair<uint64_t,uint64_t> wakeBoundary\{wakeSleepSequence,wakeSuspendSerial\};\s*
-    if\(delivery&&!delivery->wakeBoundaryMatches\(wakeSleepSequence,wakeSuspendSerial\)\)return false;\s*
+    const auto queuedAt=delivery\?delivery->wakeGameQueuedFileTime:0ULL;\s*
+    const auto kernelCurrent=\[&\]\{return !queuedAt\|\|sgLatestKernelControlSuspendEntryFileTime\(\)<=queuedAt;\};\s*
+    if\(\(delivery&&!delivery->wakeBoundaryMatches\(wakeSleepSequence,wakeSuspendSerial\)\)\|\|!kernelCurrent\(\)\)return false;\s*
     const auto stillAdmitted = \[&\] \{\s*
     const auto phase = g_powerLifecycle\.load\(std::memory_order_acquire\);\s*
     return generation == currentPowerGeneration\(\) && !g_exitRequested\.load\(\) &&\s*
     phase != PowerLifecycle::Suspending && phase != PowerLifecycle::Suspended &&\s*
     !sgSleepRetryActive\(\) && !g_sleepPowerDispatch\.pendingSuspend\(\) &&\s*
     wakeSleepSequence == g_sleepPowerDispatch\.observedSleepBoundarySequence\(\) &&\s*
-    wakeSuspendSerial == g_sharedPowerSuspendSerial\.load\(std::memory_order_acquire\);\s*\};\s*
+    wakeSuspendSerial == g_sharedPowerSuspendSerial\.load\(std::memory_order_acquire\) && kernelCurrent\(\);\s*\};\s*
     '''+focus_reader+r'''\s*
-    const bool crossedSleepBoundary = g_sgWakeRecovery\.crossedSleepBoundary\(wakeSleepSequence, wakeSuspendSerial\);\s*
+    const bool crossedKernelBoundary=!g_sgWakeRecovery\.gameWakeKernelCurrent\(sgLatestKernelControlSuspendEntryFileTime\(\)\);\s*
+    const bool crossedSleepBoundary = crossedKernelBoundary \|\|\s*
+    g_sgWakeRecovery\.crossedSleepBoundary\(wakeSleepSequence, wakeSuspendSerial\);\s*
     const bool duplicateGeneration = g_sgLastGameWakeGeneration == generation;\s*
     const bool rebuild = duplicateGeneration && g_sgZeroDispatchWakeBoundary &&\s*
-        \*g_sgZeroDispatchWakeBoundary != wakeBoundary &&\s*
+        \(\*g_sgZeroDispatchWakeBoundary != wakeBoundary\|\|crossedKernelBoundary\) &&\s*
         \(!sgWakeGameRecoveryCanWaitForNextWakeUnlocked\(\) \|\|\s*
          std::none_of\(g_sgWakeRecovery\.entries\.begin\(\), g_sgWakeRecovery\.entries\.end\(\),\s*
             \[\]\(const auto& e\) \{ return !e\.done; \}\)\);\s*'''
@@ -538,7 +542,9 @@ static BOOL WINAPI joinKernelPost(HWND window,UINT message,WPARAM,LPARAM value){
                 by_name={label:(label,count,expected) for label,_,count,expected,_ in archives}
                 if ([tuple(row[key] for key in receipt_keys) for row in rows] !=
                     [by_name[label] for label in result['native']['selectors']] or
-                    any(row['requests']!=row['historicalExpected'] or row['realSleep'] is not False for row in rows)):
+                    any(row['requests']!=(0 if row['selector']=='archived-g3e-delayed-entry' and
+                        row.get('suspendTimeBasis')=='archived-ui-observation-only' else row['historicalExpected'])
+                        or row['realSleep'] is not False for row in rows)):
                     raise RuntimeError('joined archive receipt disagrees with original fixture and selector')
             if reuse is None:
                 retire_joined_build(out, args.retain_joined_build, result)

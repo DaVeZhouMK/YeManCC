@@ -48,6 +48,20 @@ class LightingReceiptTests(unittest.TestCase):
         self.assertNotIn('physicalEffectVerified',fields)
         self.assertEqual(classify(row(ok=False,reason='power-transition',helperReceipt={}))[0],'backend-not-ok')
 
+    def test_legion_rainbow_off_same_rainbow_remains_backend_evidence(self):
+        on = row(brightness=63)
+        off = row(enabled=False, brightness=0, helperReceipt=dict(
+            on['helperReceipt'], capabilityOperation='lighting.off'))
+        result = summarize([('native-lifecycle.log', enumerate((on, off, on), 1), {})],
+                           (str(WRITER[0]), WRITER[1]))
+        self.assertEqual(result['exportWriterReceiptStates'], {'backend-ok': 3})
+        receipts = [item['reported'] for item in reversed(result['examples'])]
+        self.assertEqual([(r['enabled'], r['requestedBrightnessPercent'], r['helperOperation'])
+                          for r in receipts], [(True, 63, 'lighting.color.rainbow'),
+                          (False, 0, 'lighting.off'), (True, 63, 'lighting.color.rainbow')])
+        self.assertTrue(all(r['queueEvidence'] == 'managed-queue-not-observed' for r in receipts))
+        self.assertFalse(result['physicalEffectProven'] or result['oemOwnershipProven'])
+
     def test_proof_scope_and_identity_conflicts_are_not_success(self):
         for mutation in (dict(proofScope='physical'),dict(physicalEffectVerified=True),dict(ownershipReadbackAvailable=True),dict(ok=1)):
             self.assertEqual(classify(row(**mutation))[0],'receipt-proof-scope-unqualified')

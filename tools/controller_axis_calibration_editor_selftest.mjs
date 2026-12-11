@@ -74,7 +74,7 @@ async function bridgeFixture(run){
     if(command==='power.lifecycle')return copy(native);
     if(command==='controller.axisCalibration.get')return copy(snapshot);
     if(command==='controller.axisCalibration.apply')return {ok:true,saved:true,requestId:body.requestId,snapshot};
-    if(command==='controller.axisCalibration.observe')return {watchId:body.watchId};
+    if(command==='controller.axisCalibration.observe')return body.active?{watchId:body.watchId,observerInstance:'1'}:{ok:true};
     if(command==='controller.axisCalibration.center.start')return {sessionId:body.sessionId};
     if(command==='controller.axisCalibration.center.cancel')return {ok:true};
     throw Error(command);
@@ -86,7 +86,7 @@ async function bridgeFixture(run){
     const request={protocol:AXIS_CALIBRATION_PROTOCOL,source:source(),expectedInputRevision:10,config:snapshot.config,requestId:'scoped-apply'};
     const start=()=>port.startCenter({...request,side:'left',sessionId:'early-center'});
     const center=()=>emit('controller.axisCalibration.changed',{ok:true,sessionId:'early-center',source:source(),expectedInputRevision:10,side:'left',sampleCount:32,centerX:0,centerY:0,noiseP99:0});
-    await run({port,request,start,center,received,args,ready,unsubscribe,setNative:value=>{native=value;},intercept:fn=>{intercept=fn;}});
+    await run({port,request,start,center,received,args,ready,snapshot,unsubscribe,setNative:value=>{native=value;},intercept:fn=>{intercept=fn;}});
   }finally{unsubscribe();release();await turn();}
 }
 await check('Production calibration read sends the original power publication',()=>bridgeFixture(async f=>{
@@ -154,4 +154,62 @@ await check('Cancel or unsubscribe retires the Center while confirmation is pend
     reply();await turn();assert.equal(f.received.length,0);
   });
 });
+const observeCommand='controller.axisCalibration.observe',changedEvent='controller.axisCalibration.changed';
+const starts=f=>f.args.filter(([cmd,body])=>cmd===observeCommand&&body.active).map(([,body])=>body);
+function publishPower(f,state){f.setNative(state);emit('power.lifecycleChanged',state);}
+await check('Observation sends original power and matches early frame with Native instance on ACK',()=>bridgeFixture(async f=>{
+  f.unsubscribe();let ack;
+  f.intercept((cmd,body)=>cmd===observeCommand&&body.active?new Promise(resolve=>{ack=()=>resolve({watchId:body.watchId,observerInstance:'2'});}):undefined);
+  const stop=f.port.subscribe(v=>f.received.push(v));
+  try{
+    const body=starts(f).at(-1);assert.deepEqual(copy(body.powerScope),[9,2,5]);assert.equal(body.powerPublicationRevision,7);
+    const frame={...f.snapshot,observerId:body.watchId,observerInstance:'2'};
+    emit(changedEvent,frame);emit(changedEvent,{...frame,observerId:'foreign'});assert.equal(f.received.length,0);
+    publishPower(f,{...f.ready,publicationRevision:8});ack();await turn();assert.equal(f.received.length,1);
+    emit(changedEvent,{...frame,observerInstance:'1'});assert.equal(f.received.length,1);
+    emit(changedEvent,frame);assert.equal(f.received.length,2);
+  }finally{stop();}
+}));
+await check('Notification ingress retires early frame and late ACK, and stop still uses original token',()=>bridgeFixture(async f=>{
+  f.unsubscribe();let ack;
+  f.intercept((cmd,body)=>cmd===observeCommand&&body.active?new Promise(resolve=>{ack=()=>resolve({watchId:body.watchId,observerInstance:'2'});}):undefined);
+  const stop=f.port.subscribe(v=>f.received.push(v));
+  try{
+    const {watchId}=starts(f).at(-1),frame={...f.snapshot,observerId:watchId,observerInstance:'2'};
+    emit(changedEvent,frame);
+    publishPower(f,{...f.ready,observedNotificationSequence:6,publicationRevision:8,hardwareWritesAllowed:false});
+    ack();await turn();emit(changedEvent,frame);
+    assert.equal(f.received.length,1);assert.equal(f.received[0].observationUnavailable,true);
+    const cancel=f.args.filter(([cmd,body])=>cmd===observeCommand&&!body.active&&body.watchId===watchId);
+    assert.equal(cancel.length,1);assert.equal('powerScope' in cancel[0][1],false);
+  }finally{stop();}
+}));
+await check('No Ready permit reports asynchronously and never starts Native observation',()=>bridgeFixture(async f=>{
+  f.unsubscribe();publishPower(f,{...f.ready,publicationRevision:8,hardwareWritesAllowed:false});
+  const count=starts(f).length;
+  const retired=f.port.subscribe(()=>assert.fail('Disposed unavailable callback'));
+  retired();const stop=f.port.subscribe(v=>f.received.push(v));
+  try{assert.equal(f.received.length,0);await turn();assert.equal(f.received[0].observationUnavailable,true);assert.equal(starts(f).length,count);}
+  finally{stop();}
+}));
+await check('Editor retires old observation on power change, preserves draft and resumes only a visible page',()=>bridgeFixture(async f=>{
+  f.unsubscribe();const editor=new CalibrationEditor(f.port,()=>{});
+  const startCount=starts(f).length;
+  editor.setObservationPower('initial');await editor.mount();
+  try{
+    const old=starts(f).at(-1);assert.equal(starts(f).length,startCount+1);
+    editor.update(c=>{c.sticks.left.innerDeadzonePct=13;});assert.equal(editor.value.dirty,true);
+    publishPower(f,{...f.ready,observedNotificationSequence:6,publicationRevision:8,hardwareWritesAllowed:false});
+    editor.setObservationPower(undefined);assert.equal(editor.value.available,false);
+    editor.setObservationVisible(false);
+    publishPower(f,{...f.ready,observedNotificationSequence:6,publicationRevision:9});
+    editor.setObservationPower('current');assert.equal(starts(f).length,startCount+1);
+    editor.setObservationVisible(true);await turn();
+    const current=starts(f).at(-1);assert.equal(starts(f).length,startCount+2);assert.notEqual(old.watchId,current.watchId);
+    assert.deepEqual(copy(current.powerScope),[9,2,6]);
+    emit(changedEvent,{...f.snapshot,observerId:old.watchId,observerInstance:'1',inputRevision:99});
+    assert.equal(editor.value.snapshot.inputRevision,10);assert.equal(editor.value.dirty,true);
+    assert.equal(editor.value.draft.sticks.left.innerDeadzonePct,13);
+  }finally{editor.dispose();}
+}));
 fs.writeFileSync(path.join(out,'editor-data-checks.json'),JSON.stringify({pass:true,checks:results,actualEditor:true,actualContract:true,actualProductionPort:true,actualFrontendPowerSource:true,actualIpc:false,actualHardware:false,traces:traces.length},null,2));

@@ -853,10 +853,12 @@ if(summonOnly){
  actual.push('static LRESULT dispatchSummon(LPARAM l) { switch (WM_GAMEPAD_SUMMON_REGISTER) {\n'+source.slice(start,end)+'} return 0; }');
  const replace=(text,from,to)=>{if(text.split(from).length!==2)throw Error('Non-unique summon fixture anchor: '+from);return text.replace(from,()=>to);};
  cpp=replace(cpp,'#include <windows.h>','#include <windows.h>\n#include "sleep_power_revocation.h"\n#include <psapi.h>');
- cpp=replace(cpp,'static void ipc_emit(const char*,const json&){++ruleEvents;}','static std::vector<std::pair<std::string,json>> summonEvents;\nstatic void ipc_emit(const char* name,const json& value){++ruleEvents;summonEvents.emplace_back(name,value);}');
+ cpp=replace(cpp,'static void ipc_emit(const char*,const json&){++ruleEvents;}','static std::vector<std::pair<std::string,json>> summonEvents;\nstatic void fixtureSummonLegacyEmit(const json& value);\nstatic void ipc_emit(const char* name,const json& value){++ruleEvents;if(std::string_view(name)=="gamepad.summon.result")fixtureSummonLegacyEmit(value);else summonEvents.emplace_back(name,value);}');
  const ownerStart=cpp.indexOf('int main(int argc,char** argv)');
  if(ownerStart<0)throw Error('Missing game-rule fixture entry');
- cpp=cpp.slice(0,ownerStart)+replace(testSource,'// ACTUAL_SUMMON_REGISTRATION',actual.join('\n'));
+ const post=fn('ipc_post_json');
+ cpp=cpp.slice(0,ownerStart)+replace(replace(testSource,'// ACTUAL_SUMMON_IPC_POST',post),'// ACTUAL_SUMMON_REGISTRATION',actual.join('\n'));
+ actual.push(post);
  writeArtifact('summon-closure.json',JSON.stringify({production:actual.map(code=>digest(code)),fixture:digest(testSource),revocation:pin(path.join(root,'native/sleep_power_revocation.h'))},null,2));
 }
 const file=path.join(out,'native-settings-current.cpp');writeArtifact('native-settings-current.cpp',cpp);

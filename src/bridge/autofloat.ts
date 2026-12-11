@@ -105,21 +105,27 @@ async function readConfig(): Promise<{ target: FpsTarget; profile: FloatProfile;
 
 // 写入当前 帧数目标 + 调度档位 + TDP 策略：同一路径串行原子保存，后提交值不会被旧请求反向覆盖。
 let configWriteQueue: Promise<void> = Promise.resolve();
+let configWriteRevision = 0;
 function writeConfig(): Promise<void> {
   const generation = getSettingsGeneration();
+  const revision = ++configWriteRevision;
   const snapshot = { float: { target: curTarget, profile: curProfile, tdpStrategy: curTdpStrategy } };
+  const ownsSelection = () => revision === configWriteRevision && getSettingsGeneration() === generation &&
+    curTarget === snapshot.float.target && curProfile === snapshot.float.profile && curTdpStrategy === snapshot.float.tdpStrategy;
   const next = configWriteQueue.then(async () => {
     try { await saveSettingsSection('tdp', snapshot, generation); }
     catch (error) {
       // Restore selection from durable settings only if no newer submission
       // owns it. No rollback is allowed to clobber a later user's selection.
-      if (getSettingsGeneration() === generation && curTarget === snapshot.float.target && curProfile === snapshot.float.profile && curTdpStrategy === snapshot.float.tdpStrategy) {
+      if (ownsSelection()) {
         try {
           const durable = await readConfig();
-          curTarget = durable.target;
-          curProfile = durable.profile;
-          curTdpStrategy = durable.tdpStrategy;
-          notify();
+          if (ownsSelection()) {
+            curTarget = durable.target;
+            curProfile = durable.profile;
+            curTdpStrategy = durable.tdpStrategy;
+            notify();
+          }
         } catch { /* A read failure must not manufacture persisted defaults. */ }
       }
       throw error;
@@ -740,13 +746,18 @@ export async function enableContinuousFloat(bank: ContinuousSideControls, side: 
   current: () => Promise<boolean>, applyCore: (watts: number, power: FloatWritePower) => Promise<void>,
   initialTdp?: { requested: number; accepted: number }, onTdpAccepted?: ContinuousFloatOwner['onTdpAccepted'],
   power = captureFloatWritePower()): Promise<void> {
+  const generation = getSettingsGeneration();
   if (!bank || bank.cpuValid === false || bank.tdpValid === false || !Number.isFinite(bank.tdp) || bank.tdp < floatTdpMinimum() || bank.tdp > getTdpHardwareMaximum()) {
     if (continuousOwner) { continuousOwner.tdpSafetyReason = '启动目标无效，保留原TDP并等待有效数据'; notify(); }
     return;
   }
   if (!power?.current()) return;
-  await disableFloat();
-  if (!await current() || !power.current()) return;
+  const retirement = disableFloat();
+  // Closing advances the run ID synchronously, before draining old work.
+  const retiredRun = floatRunId;
+  const startupCurrent = () => floatRunId === retiredRun && getSettingsGeneration() === generation && power.current();
+  await retirement;
+  if (!startupCurrent() || !await current() || !startupCurrent()) return;
   const cpu = automaticCpuControls(bank);
 
   const receipt = initialTdp && Number.isFinite(initialTdp.requested) && Number.isFinite(initialTdp.accepted) &&
@@ -955,7 +966,8 @@ function beginRtssSync(power = captureFloatWritePower()): FloatRtssWrite | null 
   cancelPendingRtssSync();
   const intent = rtssIntent;
   if (!floatRtssLinked || !power?.current()) return null;
-  return { power, current: () => intent === rtssIntent && floatRtssLinked && power.current() };
+  const generation = getSettingsGeneration();
+  return { power, current: () => intent === rtssIntent && floatRtssLinked && getSettingsGeneration() === generation && power.current() };
 }
 async function syncRtssLimit(target: number, request: FloatRtssWrite | null): Promise<void> {
   if (!request?.current()) return;
@@ -1027,10 +1039,11 @@ async function initializeFloatPeripherals(runId: number, target: FpsTarget, powe
     if (runId !== floatRunId) return;
 
     // Only initialize the limit after confirming the profile can be read.
-    const original = rtss?.current() ? await readRtssLimit().catch(() => null) : null;
+    const original = rtss?.current() ? await readRtssLimit(rtss.current).catch(() => null) : null;
     if (runId !== floatRunId) return;
-    if (original !== null) await syncRtssLimit(target, rtss);
+    if (original !== null && Number.isInteger(original) && original >= 0) await syncRtssLimit(target, rtss);
 
+    if (runId !== floatRunId) return;
     await startMonitor().catch(() => {});
     if (runId !== floatRunId) {
       // 取消浮动不清理外围资源；监控保持运行，由后续逻辑接管。
@@ -1056,7 +1069,11 @@ async function startFloatRuntime(target: FpsTarget, owner: ContinuousFloatOwner,
   curTarget = target;
   curProfile = 'none';
   curTdpStrategy = tdpStrategy;
-  if (persistLegacy) await writeConfig();
+  if (persistLegacy) {
+    const run = floatRunId, generation = getSettingsGeneration();
+    await writeConfig();
+    if (floatRunId !== run || getSettingsGeneration() !== generation || continuousOwner !== owner) return;
+  }
   if (target <= 0) {
     if (timer !== null || starting) await disableFloatRuntime(rtss);
     else { await syncRtssLimit(0, rtss); notify(); }
@@ -1131,9 +1148,14 @@ function legacyContinuousBank(profile: FloatProfile, strategy: TdpFloatStrategy,
 }
 
 export async function enableFloat(target: FpsTarget, profile: FloatProfile, tdpStrategy: TdpFloatStrategy = curTdpStrategy, owner: ContinuousFloatOwner | null = null): Promise<void> {
+  const generation = getSettingsGeneration();
+  const run = floatRunId;
+  const startupCurrent = () => floatRunId === run && getSettingsGeneration() === generation;
   const power = captureFloatWritePower();
   const side = owner?.side ?? await detectPowerModeReliable() ?? 'ac';
+  if (!startupCurrent()) return;
   const tdp = owner?.bank.tdp ?? await readTdp(side).catch(() => NaN);
+  if (!startupCurrent()) return;
   if (target > 0 && (!Number.isFinite(tdp) || tdp < floatTdpMinimum() || tdp > getTdpHardwareMaximum())) {
     if (continuousOwner) { continuousOwner.tdpSafetyReason = '启动目标无效，保留原TDP并等待有效数据'; notify(); }
     return;
@@ -1157,7 +1179,7 @@ export async function disableFloat(options: { unlockRtss?: boolean } = {}): Prom
 
 async function disableFloatRuntime(unlockRtss: FloatRtssWrite | null): Promise<void> {
   continuousOwner = null;
-  ++floatRunId; // Invalidate initialization and in-flight observations before any await.
+  const closingRun = ++floatRunId; // Invalidate initialization and in-flight observations before any await.
   stopControlSnapshots?.(); stopControlSnapshots = null;
   pendingControlSnapshot = null; lastControlPushAt = 0; lastControlObservedAt = 0;
   // enableFloat 正在初始化（starting=true、timer 尚未创建）：标记 stopping，
@@ -1184,6 +1206,7 @@ async function disableFloatRuntime(unlockRtss: FloatRtssWrite | null): Promise<v
   // 结束所有浮动控制：取消尚未执行的 RTSS 尾随更新并移除活动标志。
   // 不恢复 RTSS/TDP/CPU 快照，不重制任何当前参数；TDP daemon 保持常驻。
   await syncRtssLimit(0, unlockRtss);
+  if (closingRun !== floatRunId) return; // An RTSS reply can arrive after the next float run starts.
   // 注意：curTarget / curProfile 保持不变，不再写 config（选择未变，也不能洗掉记忆）
   lastAction = 'idle';
   lastStatus = null;

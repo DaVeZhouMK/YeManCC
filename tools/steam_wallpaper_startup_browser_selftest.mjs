@@ -49,7 +49,7 @@ const wakeScenario='win5-wake-no-dom-focus';
 if(onlyScenario&&!scenarios.includes(onlyScenario)&&onlyScenario!==wakeScenario)throw Error('Unknown wallpaper scenario: '+onlyScenario);
 const wakeFlags=selectedArgs.filter(arg=>arg==='--wake-variant'||arg.startsWith('--wake-variant='));
 const wakeVariant=wakeFlags[0]?.slice('--wake-variant='.length);
-if(wakeFlags.length&&(wakeFlags.length!==1||onlyScenario!==wakeScenario||!['slow-focus','late-blur','late-trusted-focus','hidden-notice','hint-before-freeze','hint-before-freeze-host-off','hint-before-persisted-pagehide','parked-frozen-blur','parked-hidden-blur','trace-budget','context-reissued','composition-reissued','route-left','selection-replaced','fallback-receipt','fallback-range-stall','renewed-hint','isolated-context-timeout','context-timeout-older-probe','context-timeout-withdrawn','context-timeout-superseded','shortcut-empty'].includes(wakeVariant)))throw Error('WALLPAPER_WAKE_VARIANT_UNKNOWN_OR_OUT_OF_SCOPE');
+if(wakeFlags.length&&(wakeFlags.length!==1||onlyScenario!==wakeScenario||!['slow-focus','late-blur','late-trusted-focus','late-menu-open','hidden-notice','hint-before-freeze','hint-before-freeze-host-off','hint-before-persisted-pagehide','parked-frozen-blur','parked-hidden-blur','trace-budget','context-reissued','composition-reissued','route-left','selection-replaced','fallback-receipt','fallback-range-stall','renewed-hint','isolated-context-timeout','context-timeout-older-probe','context-timeout-withdrawn','context-timeout-superseded','shortcut-empty'].includes(wakeVariant)))throw Error('WALLPAPER_WAKE_VARIANT_UNKNOWN_OR_OUT_OF_SCOPE');
 if(wakeVariant==='fallback-range-stall'&&!selectedArgs.includes('--single-viewport'))throw Error('WALLPAPER_RANGE_STALL_VIEWPORT_SCOPE');
 const wakeFixture=onlyScenario===wakeScenario?fs.readFileSync(path.join(out,'wake-fixture.mp4')):null;
 fs.mkdirSync(out,{recursive:true});
@@ -241,6 +241,7 @@ try{
      sameSurface:!!startup.firstImage&&startup.firstImage===document.querySelector(selector),
      contexts:startup.socket.sent.filter(m=>m.command==='wallpaper.context').map(({appId,visible})=>({appId,visible})),
      losses:startup.logs.filter(line=>line.includes('"stage":"background"')).map(line=>JSON.parse(line.slice(line.indexOf('{')))),
+     focusChecks:startup.logs.filter(line=>line.includes('foreground-recovery-recheck')).map(line=>JSON.parse(line.slice(line.indexOf('{')))),
      timers:startup.timers.size,
     }),image);
     await ready();
@@ -267,7 +268,28 @@ try{
     await page.waitForFunction(selector=>!document.querySelector(selector),image,{timeout:3000});
     const hidden=await sample();
     check(hidden.contexts.length===restored.contexts.length+1&&hidden.contexts.at(-1)?.visible===false&&hidden.losses.length===2&&hidden.losses.at(-1)?.veto==='document-hidden'&&hidden.timers===0,'document hide independently withdraws the restored wallpaper');
-    results.push({viewport,scenario,before,open,blurred,restored,hidden});
+    await page.evaluate(()=>{
+     Object.defineProperty(document,'visibilityState',{value:'visible',configurable:true});
+     document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await ready();
+    const beforeSilentLoss=await sample();
+    await page.evaluate(()=>{
+     Object.defineProperty(document,'hasFocus',{value:()=>false,configurable:true});
+     startup.socket.emit('message',{data:JSON.stringify({type:'wallpaper-foreground-hint',runId:'startup-proof',hintRevision:5410})});
+    });
+    const silentLoss=await sample();
+    check(silentLoss.contexts.length===beforeSilentLoss.contexts.length+1&&silentLoss.contexts.at(-1)?.visible===false&&silentLoss.losses.at(-1)?.veto==='document-unfocused','a native hint must withdraw cached wallpaper when CEF silently loses focus');
+    await page.evaluate(()=>window.dispatchEvent(new Event('blur')));
+    const delayedBlur=await sample();
+    check(delayedBlur.contexts.length===silentLoss.contexts.length,'a delayed blur confirming the known loss sends no duplicate context');
+    await page.evaluate(()=>Object.defineProperty(document,'hasFocus',{value:()=>true,configurable:true}));
+    await ready();
+    const silentReturn=await sample();
+    check(silentReturn.contexts.length===silentLoss.contexts.length+1&&silentReturn.contexts.at(-1)?.visible===true&&
+     silentReturn.focusChecks.filter(row=>row.hintRevision===5410&&row.veto===null&&row.settled===true).length===1,
+     'existing hint settlement survives a delayed blur and restores once without a Window focus event');
+    results.push({viewport,scenario,before,open,blurred,restored,hidden,beforeSilentLoss,silentLoss,delayedBlur,silentReturn});
     await page.evaluate(()=>{startup.unmount();startup.dispose();startup.disposeGlobals();startup.client.dispose()});await page.close();continue;
    }
    if(scenario==='screensaver-keeps-main-focus'){

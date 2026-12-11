@@ -38,6 +38,7 @@ namespace steamdeck {
 inline constexpr int width=360, height=120;
 inline constexpr double travelX=4.7863, travelY=4.7863;
 inline constexpr int extra[]{-1,23,-1,-1};
+inline constexpr int touch[][5]{{24,33,61,40,28},{25,288,61,40,28}};
 inline constexpr Sprite sprites[]{
     {0,122,15,12,331,40},
     {16,122,15,12,342,33},
@@ -62,13 +63,16 @@ inline constexpr Sprite sprites[]{
     {80,147,28,21,258,64},
     {109,147,29,22,74,83},
     {139,147,28,22,258,83},
-    {168,147,25,11,285,92}
+    {168,147,25,11,285,92},
+    {194,147,45,33,30,59},
+    {240,147,45,33,285,59}
 };
 }
 namespace ps5 {
 inline constexpr int width=360, height=245;
 inline constexpr double travelX=7.2000, travelY=7.9095;
 inline constexpr int extra[]{-1,-1,23,24};
+inline constexpr int touch[][5]{{23,108,2,144,75}};
 inline constexpr Sprite sprites[]{
     {0,247,28,27,280,76},
     {29,247,28,28,304,51},

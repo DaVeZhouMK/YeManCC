@@ -3,6 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import ControllerEditorGlobalActions from '@/components/ControllerEditorGlobalActions.vue';
 import ControllerShortcutEditorView from '@/views/ControllerShortcutEditorView.vue';
 import RadialWheel from '@/components/RadialWheel.vue';
+import RadialLevelPreview from '@/components/RadialLevelPreview.vue';
+import { isRadialLevelAction, RADIAL_LEVELS } from '@/radial/levels';
 import Dropdown from '@/components/Dropdown.vue';
 import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
@@ -80,7 +82,10 @@ function guardLabelInput(event:Event){
   target.value=current.value?.label??'';
   event.stopImmediatePropagation();
 }
-function changeAction(value:string|number){const entry=current.value;if(!canEdit()||!ownsModal()||!entry)return;entry.action=value as RadialAction;
+function changeAction(value:string|number){const entry=current.value;if(!canEdit()||!ownsModal()||!entry)return;
+  const previous=entry.action;entry.action=value as RadialAction;
+  if(isRadialLevelAction(value))entry.label=RADIAL_LEVELS[value].label;
+  else if(isRadialLevelAction(previous)&&entry.label===RADIAL_LEVELS[previous].label)entry.label=ACTIONS.find(action=>action.value===value)?.label??entry.label;
   if(value==='submenu'&&!entry.children?.length)entry.children=[{id:`leaf-${Date.now()}`,label:'我的电脑',action:'windows.thisPc',enabled:true}];}
 function parentOf(id:string){return items.value.find(i=>i.children?.some(c=>c.id===id));}
 const actionOptions=computed(()=>parentOf(selected.value)?ACTIONS.filter(a=>a.value!=='submenu'&&a.value!=='performance'&&a.value!=='fan'&&a.value!=='input.pad'&&a.value!=='input.gyro'&&a.value!=='monitor.templates'&&a.value!=='steam.controls'):ACTIONS);
@@ -147,6 +152,7 @@ onBeforeUnmount(()=>{alive=false;feedback.close(false);window.removeEventListene
     <section class="radial-editor-list" aria-label="菜单动作"><h3>常用菜单 <span>8 个扇区</span></h3><button v-for="(entry,index) in items" :data-radial-select="entry.id" :key="entry.id" :class="{selected:entry.id===selected}" :aria-pressed="entry.id===selected" data-key-feedback-own-cue @click="selectItem(entry.id,$event)"><b>{{index+1}}</b><span>{{entry.label}}<small>{{ACTIONS.find(a=>a.value===entry.action)?.label}}</small></span><em v-if="entry.action==='submenu'">{{entry.children?.length??0}} 项</em></button><button class="record-entry" data-radial-record data-key-feedback-own-cue @click="recording">录制呼出按键</button></section>
     <section class="radial-editor-workbench" aria-label="菜单预览"><div class="workbench-label">{{draft.pages[page]?.name}}<span>选择扇区编辑</span></div><div class="wheel-stage"><RadialWheel :items="items" edit :selected-id="selected" @select="selectItem"/></div><div class="workbench-footer">手柄从列表选择 · 触摸轮盘可直接编辑</div></section>
     <section class="radial-editor-properties" aria-label="动作设置" v-if="current"><h3>{{parentOf(current.id)?'二级动作':'扇区设置'}}</h3><label>显示名称<input v-model="current.label" maxlength="20" aria-label="显示名称" @input.capture="guardLabelInput" /></label><label>功能<Dropdown :model-value="current.action" :options="actionOptions" aria-label="扇区功能" @update:model-value="changeAction"/></label><button :aria-pressed="current.enabled" data-key-feedback-own-cue @click="toggleItem">{{current.enabled?'已启用':'已停用'}}</button>
+      <RadialLevelPreview v-if="isRadialLevelAction(current.action)" :key="current.id" :action="current.action" />
       <div v-if="current.action==='submenu'" class="child-list"><h4>二级滑动菜单 <span>{{current.children?.length??0}} / 3</span></h4><button v-for="child in current.children" :data-radial-select="child.id" :key="child.id" data-key-feedback-own-cue @click="selectItem(child.id,$event)">{{child.label}}<span>编辑 ›</span></button><button :disabled="(current.children?.length??0)>=3" data-key-feedback-own-cue @click="addChild">＋ 添加二级动作</button></div>
       <template v-if="!parentOf(current.id)"><div class="order-buttons"><button :disabled="items[0]?.id===current.id" data-key-feedback-own-cue @click="swap(-1,$event)">向前移动</button><button :disabled="items[7]?.id===current.id" data-key-feedback-own-cue @click="swap(1,$event)">向后移动</button></div></template><button v-else class="remove-child" data-key-feedback-own-cue @click="removeChild">移除二级动作</button>
       <p class="property-hint">{{current.action==='monitor.templates'?'切换原监控 A/B 外观，保留两套模板和当前监控开关。':current.action==='steam.controls'?'使用现有 Steam 启动与同实例切换、普通退出流程，按实际状态确认。':current.action==='input.pad'||current.action==='input.gyro'?'统一调整全局手柄与陀螺仪设置；沿用原输入流程，不随游戏单独切换。':current.action==='fan'?'从主环向外展开关闭、轻柔、均衡和强劲档位；沿用已保存曲线，等待 YMCC 原风扇控制确认。':current.action==='performance'?'按当前供电与游戏策略显示自动、手动模式及滑块；外延转盘确认后提交，返回丢弃草稿。':current.action==='tdp'?'TDP 在当前电源与游戏策略的限值内调节；确认后应用。':current.action==='submenu'?'从一级扇区向外滑动选择二级动作，向内退回。':'可通过手柄确认或触摸滑动选择。'}}</p>

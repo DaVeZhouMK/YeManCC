@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { lockBundledNodeTools, verifyBundledToolScope } from './ymcc_sim/global/bundled-node-tool-authority.mjs';
 import { createRequire } from 'node:module';
@@ -243,6 +244,9 @@ const fixture = String.raw`
 #include <cassert>
 #include <mutex>
 #include <iostream>
+#include <functional>
+#include <optional>
+#include <utility>
 #include "json.hpp"
 #include "sleep_power_revocation.h"
 using json = nlohmann::json;
@@ -267,12 +271,34 @@ static ULONGLONG fixtureTick(){return monotonicNow;}
 #define GetTickCount64 fixtureTick
 static json cached,lastDelivery;
 static bool revokeDuringRead=false;
-static json monitorSnapshotServeFn(){if(revokeDuringRead){++active.publicationRevision;mirrors.revoke();}return cached;}
-static bool ipc_post_json(int id,const json& msg){assert(id==0);++deliveries;lastDelivery=msg;return acceptBrowser;}
+static std::function<void()> onRead,onConvert,onPost;
+static json monitorSnapshotServeFn(){if(auto hook=std::exchange(onRead,{}))hook();if(revokeDuringRead){++active.publicationRevision;mirrors.revoke();}return cached;}
+
+static unsigned failureLogs=0;
+static void appendNativeLifecycleLog(const char*,const json&){++failureLogs;}
+static int gamepadUiSessionKey(){return 0;}
+static void logGamepadMainTargetUnavailable(const json&){}
+namespace ymcc::logging { static void addGamepadIpcFailureAction(json&,const json&,int){} }
+static std::wstring U2W(const std::string& utf8){
+    if(auto hook=std::exchange(onConvert,{}))hook();
+    return {utf8.begin(),utf8.end()};
+}
+struct Browser {
+    HRESULT PostWebMessageAsJson(const wchar_t* wire){
+        ++deliveries;
+        std::wstring text(wire);
+        lastDelivery=json::parse(std::string(text.begin(),text.end()));
+        if(auto hook=std::exchange(onPost,{}))hook();
+        return acceptBrowser ? S_OK : E_FAIL;
+    }
+};
+static Browser browser;
+static Browser* ipc_view_for_child(int id){assert(id==0);return g_view?&browser:nullptr;}
 namespace ymcc::desktophud { static bool tokenValid(const std::string& s){return s.size()>=16;} }
 ` + extract('struct PowerWriteAdmissionRejected :', 'struct HardwareWriteLease {') +
   extract('class PowerPolicyWriteScope {', 'static bool isPowerRegistryPath(') +
   extract('struct MonitorControlWitness {', 'static std::string nativeMonitorTopPayloadText(') +
+  extract('static bool ipc_post_json(int childId,', 'static void advanceKeyFeedbackOrdinaryWindowEpoch(') +
   extract('struct MonitorControlLease {', 'static std::string g_monitorHudPulseNonce;') + String.raw`
 int main(){
   const std::string old="1234567890123456", next="2345678901234567";
@@ -326,7 +352,46 @@ int main(){
   assert(arm(next));collect(23);revokeDuringRead=true;monitorControlDeliver();revokeDuringRead=false;
   assert(deliveries==10&&!g_monitorControlLease.pending);
   assert(!ack(next,23)&&!g_monitorControlWanted.load());
-  std::cout<<"Control feed native: PASS\n";
+  unsigned lateFailures=0;
+  auto check=[&](bool ok,const char* label){if(!ok){++lateFailures;std::cerr<<"FAIL: "<<label<<'\n';}};
+  auto fresh=[&]{monitorControlClose();assert(arm(next));collect(23);};
+  const auto logBase=failureLogs;
+  auto revoke=[&]{++active.publicationRevision;mirrors.revoke();};
+  fresh();auto before=deliveries;onConvert=revoke;monitorControlDeliver();
+  check(deliveries==before&&!g_monitorControlLease.pending,"sample revoked during wire conversion must not post or keep pending");
+  fresh();monitorControlDeliver();before=deliveries;monotonicNow+=6000;
+  onConvert=revoke;monitorControlDeliver();
+  check(deliveries==before,"ACK prompt revoked during wire conversion must not post");
+  check(failureLogs==logBase,"power revocation is not a transport failure");
+  fresh();before=deliveries;acceptBrowser=false;
+  onConvert=[&]{monitorControlClose();assert(arm(next));collect(23);acceptBrowser=true;
+    monitorControlDeliver();acceptBrowser=false;};
+  monitorControlDeliver();acceptBrowser=true;
+  check(deliveries==before+1&&g_monitorControlLease.pending==23000,
+    "retired delivery cannot post or roll back same-nonce successor's pending sample");
+  fresh();before=deliveries;onConvert=[&]{++g_webviewNavigationId;};monitorControlDeliver();
+  check(deliveries==before&&!g_monitorControlLease.pending,"old document cannot receive a sample after navigation");
+  fresh();before=deliveries;onConvert=[&]{++active.publicationRevision;};monitorControlDeliver();
+  check(deliveries==before+1&&g_monitorControlLease.pending==23000,"diagnostic-only revision must not suppress sample");
+  fresh();before=deliveries;acceptBrowser=false;
+  onPost=[&]{assert(ack(next,23));};monitorControlDeliver();acceptBrowser=true;
+  check(deliveries==before+1&&!g_monitorControlLease.pending&&g_monitorControlLease.acknowledged==23000,
+    "COM failure cannot roll back a synchronous ACK");
+  fresh();monitorControlDeliver();before=deliveries;monotonicNow+=6000;
+  onConvert=[&]{assert(ack(next,23));};monitorControlDeliver();
+  check(deliveries==before&&!g_monitorControlLease.pending,"prompt suppressed when the original ACK is processed during conversion");
+  fresh();before=deliveries;onRead=[&]{monitorControlClose();assert(arm(next));};monitorControlDeliver();
+  check(deliveries==before&&!g_monitorControlLease.pending,"sample read under the previous same-nonce lease cannot enqueue on successor");
+  fresh();collect(20);monitorControlDeliver();monotonicNow+=6000;monitorControlDeliver();
+  monotonicNow+=6000;collect(23);before=deliveries;acceptBrowser=false;const auto failedBefore=failureLogs;
+  monitorControlDeliver();acceptBrowser=true;
+  check(deliveries==before+1&&failureLogs==failedBefore+1&&g_monitorControlLease.pending==20000&&
+    g_monitorControlLease.ackPrompted&&!g_monitorControlLease.replacedUnacknowledged,
+    "failed COM replacement logs and restores the older pending slot and consumed prompt");
+  before=deliveries;check(ipc_post_json(0,{{"event","ordinary.unguarded"}})&&deliveries==before+1,
+    "ordinary event still uses the default unguarded path");
+  assert(lateFailures==0);
+  std::cout<<"Control feed native: PASS (11 focused checks)\n";
 }
 `;
 const work = fs.mkdtempSync(path.join(scratchParent, 'control-feed-'));
@@ -367,4 +432,10 @@ if (requested) {
   plain(requested,true);
   fs.writeFileSync(path.join(requested,'BUILD.log'),buildLog,{flag:'wx'});
   fs.writeFileSync(path.join(requested,'NATIVE.log'),nativeLog,{flag:'wx'});
+  const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+  fs.writeFileSync(path.join(requested,'SOURCE-PINS.json'),JSON.stringify({
+    mainReadSha256:sha256(source), fixtureSha256:sha256(fixture),
+    ipcPostJsonSha256:sha256(extract('static bool ipc_post_json(int childId,','static void advanceKeyFeedbackOrdinaryWindowEpoch(')),
+    monitorLeaseSha256:sha256(extract('struct MonitorControlLease {','static std::string g_monitorHudPulseNonce;')),
+  },null,2)+'\n',{flag:'wx'});
 }

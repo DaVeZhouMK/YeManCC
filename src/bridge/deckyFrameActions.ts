@@ -24,7 +24,7 @@ export function createFrameMirrorActions(deps:{
   allowed:()=>boolean;game:()=>DetectedGame|null;side:()=> 'ac'|'dc'|null;power:(context:RelayMutationContext)=>Promise<PowerLifecycleState>;
   acquire:(owner:string)=>(()=>void)|null;read:()=>Promise<FrameMirrorRead>;key:(game:DetectedGame)=>string;
   label:(game:DetectedGame)=>string;gyro:()=>Promise<GameMirrorGyroDefaults>;
-  save:(config:GameCustomConfig,verify?:()=>void)=>Promise<void>;saveGlobal:(side:'ac'|'dc',value:FrameRateSetting)=>Promise<unknown>;
+  save:(config:GameCustomConfig,verify:()=>void,verifySource:(current:GameCustomConfig)=>void)=>Promise<void>;saveGlobal:(side:'ac'|'dc',value:FrameRateSetting,verify:()=>void,expected:FrameRateSetting)=>Promise<unknown>;
   apply:(current:()=>boolean,reloadAfterWake:false,edit:ExplicitFrameRateEdit)=>Promise<boolean>;
 }) { return { async execute(args:Record<string,unknown>,context:RelayMutationContext) {
   if(Object.keys(args).length!==2 || typeof args.field!=='string' || !/^(ac|dc)(Fps|Ceiling)$/.test(args.field) || typeof args.value!=='string')throw Error('FRAME_MIRROR_INVALID_REQUEST');
@@ -37,7 +37,7 @@ export function createFrameMirrorActions(deps:{
   try {
     await requirePower();const read=await deps.read();checkpoint();
     if(read.source!==source)throw Error('FRAME_MIRROR_SOURCE_CHANGED');
-    const pair=frameRatePair(read.pair),next=editMirrorFrameSetting(pair[side],kind,args.value);
+    const pair=frameRatePair(read.pair),previous=pair[side],next=editMirrorFrameSetting(previous,kind,args.value);
     const key=read.game?deps.key(read.game):'',entry=key?read.config.entries[key]:undefined;
     // Recognizing a game is not consent to create its dedicated profile.
     const dedicated=!!read.game && !!entry && entry.enabled!==false;
@@ -56,7 +56,13 @@ export function createFrameMirrorActions(deps:{
     const final=await deps.read();checkpoint();if(final.source!==source)throw Error('FRAME_MIRROR_SOURCE_CHANGED');
     if(saveRequired){
       await requirePower();
-      if(nextConfig)await deps.save(nextConfig,checkpoint);else await deps.saveGlobal(side,next);
+      if(nextConfig){
+        // This save submits the whole document. Validate its source again inside the store's write queue.
+        const expectedConfig=JSON.stringify(final.config);
+        await deps.save(nextConfig,checkpoint,current=>{
+          if(JSON.stringify(current)!==expectedConfig)throw Error('FRAME_MIRROR_SOURCE_CHANGED');
+        });
+      } else await deps.saveGlobal(side,next,checkpoint,previous);
     }
     const current=()=>{try{checkpoint();return true;}catch{return false;}};
     let applied=false;

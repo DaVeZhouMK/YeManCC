@@ -9,7 +9,18 @@ const workspace=path.resolve('G:/YeManCC-Work');
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 
 function fixtureEvidenceRoot(){
- if(process.env.GITHUB_ACTIONS!=='true')return workspace;
+ if(process.env.GITHUB_ACTIONS!=='true'){
+  const local=process.env.YMCC_LOCAL_RELEASE_FIXTURE_ROOT;
+  if(!local)return workspace;
+  const buildRoot=process.env.YEMAN_WORKSPACE_ROOT??'';
+  if(!path.isAbsolute(local)||!path.isAbsolute(buildRoot)||
+     path.relative(path.join(buildRoot,'ReleaseFixtureTemp'),local)||
+     path.relative(path.join(buildRoot,'Mainline/YeManCC-source/YeManCC'),root))
+   throw Error('Expected a dedicated local release rehearsal directory');
+  const directory=path.resolve(local);
+  checkDirectory(directory);
+  return directory;
+ }
  const runnerTemp=process.env.RUNNER_TEMP??'';
  if(!path.isAbsolute(runnerTemp)||path.resolve(runnerTemp)===path.parse(runnerTemp).root)
   throw Error('Expected a dedicated GitHub Actions temporary directory');
@@ -67,7 +78,8 @@ export function checkedFanFixtureOutput(raw){
 }
 
 export function bindFanFixtureTemp(){
- const temp=process.env.GITHUB_ACTIONS==='true'?fixtureEvidenceRoot():path.join(workspace,'Temp');
+ const temp=process.env.GITHUB_ACTIONS==='true'||process.env.YMCC_LOCAL_RELEASE_FIXTURE_ROOT
+  ?fixtureEvidenceRoot():path.join(workspace,'Temp');
  checkDirectory(temp);
  for(const key of ['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'])process.env[key]=temp;
 }

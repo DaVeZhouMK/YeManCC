@@ -49,7 +49,7 @@ function verifyHibernateSizeCases(selection, cases) {
 
 const settingsSource = parse(fs.readFileSync(path.join(root, 'src/views/SettingsView.vue'), 'utf8')).descriptor;
 const settingsScript = ts.createSourceFile('settings.ts', settingsSource.scriptSetup.content, ts.ScriptTarget.Latest, true);
-const names = new Set(['onUpdatePredownloadChange', 'onFloatingSummonChange', 'onVideoBatteryPauseChange']);
+const names = new Set(['onUpdatePredownloadChange', 'onFloatingSummonChange', 'changeScopedUiSwitch', 'reconcileScopedUiSwitches', 'onVideoBatteryPauseChange']);
 const handlers = settingsScript.statements.filter(n => ts.isFunctionDeclaration(n) && names.has(n.name?.text));
 assert.equal(handlers.length, names.size);
 function find(node, predicate) {
@@ -97,9 +97,14 @@ const mocks = {
     import { ref } from 'vue';
     import Toggle from '@/components/Toggle.vue';
     import { updatePredownloadState, setUpdatePredownloadEnabled } from '@/bridge/updatePredownload';
+    import { captureSharedPowerPublicationPermit } from '@/bridge/powerLifecycleState';
     const settingsFeedbackEpoch=0; // This slice has no section navigation.
     const updateCacheState={busy:false}, errMsg=ref(''), floatingSummonBusy=ref(false), floatingSummonEnabled=ref(false);
+    const settingsActive=ref(true), settingsSection=ref('appearance'), isUiVisible=()=>window.fixture.visible;
     const videoBatteryPause=ref(false), videoBatteryPauseBusy=ref(false);
+    const scopedUiSwitches={floatingSummonEnabled:{busy:floatingSummonBusy,value:floatingSummonEnabled,needsReadback:false,reading:false,section:'appearance',label:'悬浮呼出'},videoBatteryPause:{busy:videoBatteryPauseBusy,value:videoBatteryPause,needsReadback:false,reading:false,section:'appearance',label:'离电暂停视频'}};
+    async function setUiScopedSwitch(key,next){await setUiSettings({[key]:next});return getUiSetting(key);}
+    async function refreshUiScopedSwitch(key){return getUiSetting(key);}
     const getUiSetting=key=>key==='videoBatteryPause'?window.fixture.settings.videoBatteryPause===true:window.fixture.floating;
     async function setUiSettings(patch){const f=window.fixture;if('videoBatteryPause' in patch){await f.effect('video');if(!f.mismatch)Object.assign(f.settings,patch);}else{await f.effect('floating');if(!f.mismatch)f.floating=patch.floatingSummonEnabled;}}
     ${handlers.map(n=>n.getText(settingsScript)).join('\n')}
@@ -162,6 +167,11 @@ const mocks = {
       }
       if(!options?.onFanSuspending)return ()=>{};
       window.fixture.publishFanPower=callback;return ()=>{delete window.fixture.publishFanPower;};
+    }
+    export function captureSharedPowerPublicationPermit(){
+      const p=getSharedPowerLifecycle();if(!p.ready)return null;
+      return {wire:{powerScope:sharedPowerWriteScope(p),powerPublicationRevision:p.publicationRevision},current:()=>{
+        const live=getSharedPowerLifecycle();return sharedPowerOperationKey(live)===sharedPowerOperationKey(p)&&live.publicationRevision===p.publicationRevision;}};
     }
     export const isSharedFanSuspendSuperseded=()=>false,isUiPowerReady=p=>p?.ready===true,
     sharedPowerWriteScope=p=>p?.ready?[p.gen,p.serial,p.sequence]:null,
@@ -341,11 +351,12 @@ const mocks = {
     export async function deleteAllYemanTasks(){await f().effect('delete-startup-tasks');return f().deletedTasks??2;}
     export async function restoreAllYemanTasks(){await f().effect('restore-startup-tasks');return f().restoredTasks??{imported:2,failed:[]};}
     export const rtssRunning=async()=>f().rtss,monitorOn=async()=>f().monitor,readOverlayLayout=async()=>'YeManOBS-W-1.ovl';
+    export const readRtssMonitorState=async()=>({layout:await readOverlayLayout(),visible:await monitorOn()});
     export async function toggleRtss(on,current){if(current&&!await current())throw Error('stale fixture RTSS request');await f().effect('rtss');if(!on&&f().rtssPartialStop)throw Error('已停止 1，待确认 1');f().rtss=on;}
     export async function setOverlayLayout(v,zoom,current){if(current&&!await current())throw Error('stale fixture monitor request');await f().effect('monitor');f().monitor=v!=='off';return {mode:'live'};}
     export async function setRtssLimit(){await f().effect('rtss-limit');return !f().limitMismatch;}
     export async function saveFps(side){await f().effect('rtss-'+side);}
-    export const setRtssZoom=async()=>{},readRtssZoom=async()=>5;`,
+    export const setRtssZoom=async()=>({mode:f().rtss?'live':'saved'}),readRtssZoom=async()=>5;`,
 };
 const entry = `
 import {createApp,h,ref,nextTick,KeepAlive} from 'vue';

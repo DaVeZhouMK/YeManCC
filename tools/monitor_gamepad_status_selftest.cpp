@@ -383,6 +383,7 @@ static void runPointerDrag(){
 #include "json.hpp"
 #include "sleep_power_revocation.h"
 #include <optional>
+#include <functional>
 using json=nlohmann::json;
 using ymcc::sleeppower::SharedPowerV1;
 static SharedPowerV1 livePower;
@@ -403,11 +404,38 @@ static int mainViewToken,childViewToken;
 static struct {void* Get()const{return &mainViewToken;}} g_view;
 static json reply;
 static unsigned handlerCalls=0;
-static void ipc_post_json(int target,const json& data){check(target==7,"wrong foreign reply route");reply=data;}
+[[maybe_unused]] static std::atomic<unsigned long long> g_webviewGeneration{1};
+static unsigned long long g_webviewNavigationId=1;
 static json placementWire;
-static void ipc_emit(const char* name,const json& data){
-    check(std::string_view(name)=="monitor.gamepadStatus.placement","unexpected event route");placementWire=data;
-} 
+static std::function<void()> onPlacementConvert;
+static bool rejectPlacement=false;
+static unsigned placementPosts=0,deliveryFailures=0;
+static void appendNativeLifecycleLog(const char*,const json&){++deliveryFailures;}
+static int gamepadUiSessionKey(){return 0;}
+static void logGamepadMainTargetUnavailable(const json&){}
+namespace ymcc::logging { static void addGamepadIpcFailureAction(json&,const json&,int){} }
+static std::wstring U2W(const std::string& utf8){
+    if(auto hook=std::exchange(onPlacementConvert,{}))hook();
+    return {utf8.begin(),utf8.end()};
+}
+struct FixtureBrowser {
+    bool main;
+    HRESULT PostWebMessageAsJson(const wchar_t* wire){
+        const std::wstring text(wire);
+        std::string bytes;
+        for(const auto ch:text)bytes.push_back(static_cast<char>(ch));
+        const auto msg=json::parse(bytes);
+        if(!main){reply=msg;return S_OK;}
+        check(msg.at("event")=="monitor.gamepadStatus.placement","unexpected event route");
+        ++placementPosts;
+        if(rejectPlacement)return E_FAIL;
+        placementWire=msg.at("data");return S_OK;
+    }
+};
+static FixtureBrowser rootBrowser{true},childBrowser{false};
+static FixtureBrowser* ipc_view_for_child(int id){
+    check(id==0||id==7,"unexpected status fixture route");return id==0?&rootBrowser:&childBrowser;
+}
 #include "gamepad_status_ipc_projection.h"
 static void runIpc(){
     const auto initialPosts=posts,initialPaints=paints;
@@ -540,6 +568,40 @@ static void runIpc(){
     check(placementWire!=wire&&placementWire.at("powerScope")==json::array({4,5,8})&&
         placementWire.at("powerPublicationRevision")==livePower.publicationRevision,"a fresh gesture did not commit under the new publication");
     dispatchStatus(g_view.Get(),disable);
+    sameScope["powerPublicationRevision"]=livePower.publicationRevision;
+    auto prepareDrag=[&]{
+        check(dispatchStatus(g_view.Get(),sameScope)==true,"late delivery setup failed");
+        g_gamepadStatusOverlay.present(g_hwnd,names);
+        mouseMessage(WM_LBUTTONDOWN,short(initial.x+10),short(initial.y+10));
+        mouseMessage(WM_MOUSEMOVE,short(initial.x+110),short(initial.y+110));
+        check(g_gamepadStatusOverlay.hasPointerContact()&&displayPosition.x!=initial.x,"late delivery preview did not start");
+    };
+    const auto priorWire=placementWire;
+    auto finish=[&]{mouseMessage(WM_LBUTTONUP,short(initial.x+110),short(initial.y+110));};
+    auto restored=[&]{return !g_gamepadStatusOverlay.hasPointerContact()&&displayPosition.x==initial.x&&
+        displayPosition.y==initial.y&&placementWire==priorWire;};
+    prepareDrag();auto beforeLate=placementPosts;const auto beforeLogs=deliveryFailures;
+    onPlacementConvert=[] { revocations.revoke(); };
+    finish();
+    const bool sleptCleanly=placementPosts==beforeLate&&restored()&&deliveryFailures==beforeLogs;
+    if(!sleptCleanly)dispatchStatus(g_view.Get(),disable);
+    check(sleptCleanly,"conversion-time sleep revocation posted placement or retained drag preview");
+    prepareDrag();beforeLate=placementPosts;
+    onPlacementConvert=[] { ++livePower.publicationRevision; };
+    finish();check(placementPosts==beforeLate&&restored(),"conversion-time republish posted stale placement");
+    sameScope["powerPublicationRevision"]=livePower.publicationRevision;
+    prepareDrag();beforeLate=placementPosts;
+    onPlacementConvert=[] { ++g_webviewNavigationId; };
+    finish();check(placementPosts==beforeLate&&restored(),"navigated main document received an old drag");
+    prepareDrag();beforeLate=placementPosts;rejectPlacement=true;
+    finish();rejectPlacement=false;
+    check(placementPosts==beforeLate+1&&restored()&&deliveryFailures==beforeLogs+1,
+        "failed COM placement did not log and restore the prior placement");
+    prepareDrag();beforeLate=placementPosts;finish();
+    check(placementPosts==beforeLate+1&&placementWire.at("priorRevision")==19&&
+        placementWire.at("powerPublicationRevision")==livePower.publicationRevision,
+        "fresh placement did not recover using the confirmed revision");
+    dispatchStatus(g_view.Get(),disable);
 }
 #endif
 static void runAppearance(){
@@ -591,6 +653,80 @@ static void runAppearance(){
     check(posts==staticPosts&&paints==staticPaints,"fixed input on PS5 churned the overlay");
     admittedScope={8,10,13};paint(Appearance::Xbox,art::height);
     check(paints==staticPaints&&!visible&&!inputLive,"late appearance update bypassed retirement");
+}
+static void runAccessories(){
+    const auto low=padMark(true,false,-32768,32767),high=padMark(true,true,32767,-32768);
+    check(low==PadMark{0,0,true,false}&&high==PadMark{63,63,true,true}&&
+        padMark(false,false,32767,-32768)==PadMark{},"normalize accessory coordinates and ignore stale inactive axes");
+    AccessorySample sample;
+    const AccessorySource source{{17,2,3},5,10,20};
+    const Accessories pressed{{high,low},3};
+    sample.update(source,pressed,1);
+    sample.update(source,{},9);
+    const auto caught=sample.take(source,50);
+    check(caught.pads[0].click&&!caught.pads[0].down&&!caught.pads[1].down&&caught.keys==3,
+        "admitted short click and key edges survive one tick without leaving touch dots");
+    check(sample.take(source,100)==Accessories{},"an already delivered edge cannot repeat");
+    sample.update(source,pressed,110);
+    check(sample.take(source,150)==pressed&&sample.take(source,200)==pressed,"held state remains steady across ticks");
+    sample.update(source,{},210);
+    check(sample.take(source,250)==Accessories{},"release of a displayed press does not replay it");
+    sample.update(source,pressed,260);
+    check(sample.take(source,500)==Accessories{},"stalled producer cannot hold a stale contact");
+    for(const auto rejected:{AccessorySource{{18,2,3},5,10,20},AccessorySource{{17,2,4},5,10,20},
+          AccessorySource{{17,2,3},9,10,20},AccessorySource{{17,2,3},5,11,20},AccessorySource{{17,2,3},5,10,21}}){
+        sample.update(source,pressed,600);
+        check(sample.take(rejected,601)==Accessories{}&&sample.take(source,602)==Accessories{},
+            "sleep, display, intent or Host changes discard pending input");
+    }
+    sample.update(source,pressed,610);
+    sample.update({}, {}, 620);
+    check(sample.take(source,650)==Accessories{},"a rejected or forced-neutral frame cancels pending input");
+    sample.update(source,pressed,700);
+    sample.update(source,{},705);
+    check(sample.take(source,810)==Accessories{},"a delayed refresh cannot replay an old tap");
+    for(const auto selected:{Appearance::SteamDeck,Appearance::Ps5}){
+        Overlay overlay;
+        const bool deck=selected==Appearance::SteamDeck;
+        auto scope=PowerScope{17,2,3};admittedScope=scope;
+        expectedArtHeight=deck?art::steamdeck::height:art::ps5::height;
+        overlay.configure(fixtureOwner,true,{0,0,false,true,0},nullptr,current,0,100,selected);
+        const auto demand=overlay.setAccessoryDemand(deck?1:2);
+        const auto slots=[](auto,Appearance){return std::uint8_t{};};
+        const auto paint=[&](Accessories a,PowerScope source){
+            overlay.offerAccessories(fixtureOwner,a,source,selected);
+            overlay.present(fixtureOwner,slots);
+        };
+        const auto dots=[] {return std::count(lastPixels.begin(),lastPixels.end(),DWORD{0xffe8faff});};
+        overlay.offer(fixtureOwner,{},scope);paint({},scope);
+        const auto neutral=lastPixels;
+        const auto idle=posts;
+        for(int i=0;i<512;++i)paint({},scope);
+        check(posts==idle&&lastPixels==neutral,"idle accessories do not submit or post paint");
+        Accessories accessory;accessory.pads={low,PadMark{63,63,true,false}};
+        paint(accessory,scope);
+        check(dots()>=2,"Deck/PS5 both touch coordinates appear");
+        const auto swipe=lastPixels;
+        accessory.pads[0].x=40;accessory.pads[0].y=31;paint(accessory,scope);
+        check(lastPixels!=swipe&&dots()>=2,"touch motion moves the dot");
+        if(!deck){accessory.pads[1]=accessory.pads[0];paint(accessory,scope);}
+        const auto sprites=deck?art::steamdeck::sprites:art::ps5::sprites;
+        const auto rightBefore=deck?blueCount(art::steamdeck::touch[1][0],0,sprites):0;
+        accessory.pads[0].click=true;accessory.keys=3;paint(accessory,scope);
+        const auto pad=deck?art::steamdeck::touch[0][0]:art::ps5::touch[0][0];
+        const auto special=deck?art::steamdeck::extra[1]:art::ps5::extra[3];
+        check(blueCount(pad,0,sprites)>5&&blueCount(art::guide,0,sprites)>1&&blueCount(special,0,sprites)>1,
+            "pad click, Guide and Quick Access/Mute have independent sprites");
+        if(deck)check(blueCount(art::steamdeck::touch[1][0],0,sprites)==rightBefore,"Deck left click does not light the right pad");
+        paint({},scope);check(lastPixels==neutral,"release (including overlapping contacts) restores exact neutral pixels");
+        paint(accessory,scope);
+        const auto stale=scope;++scope[2];admittedScope=scope;
+        overlay.reconcilePower(fixtureOwner,scope,[](auto){return Frame{};});
+        paint(accessory,stale);check(lastPixels==neutral,"old power scope cannot relight touch or special keys");
+        overlay.setEnabled(false);
+        check((overlay.accessoryDemand()&3u)==0&&overlay.accessoryDemand()!=demand,"opt-out retires the accessory generation");
+    }
+    expectedArtHeight=art::height;
 }
 static void runDeckStickAlpha(){
     Overlay overlay;const PowerScope live{9,10,12};admittedScope=live;
@@ -793,7 +929,7 @@ int main(){
 #ifdef YMCC_GAMEPAD_IPC_PROJECTION
     runIpc();
 #endif
-    runAppearance();runDeckStickAlpha();runLegionGoS();runEquivalentOffers();runNeutralFrameReuse();runSingleStickReuse();
+    runAppearance();runAccessories();runDeckStickAlpha();runLegionGoS();runEquivalentOffers();runNeutralFrameReuse();runSingleStickReuse();
     std::cout<<"PASS "<<checks<<" checks\n";}catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';code=1;}
     Gdiplus::GdiplusShutdown(token);return code;
 }

@@ -5,6 +5,8 @@ import AppIcon from './AppIcon.vue';
 import OverflowGameName from './OverflowGameName.vue';
 import GameProfileRemoveDialog from './GameProfileRemoveDialog.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { isNativeRuntime } from '@/bridge/ipc';
+import { captureSharedPowerPublicationPermit } from '@/bridge/powerLifecycleState';
 import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { captureGameCustomProfileTarget } from '@/bridge/gameCustomProfileTarget';
 import { detectedGameName, type DetectedGame } from '@/bridge/gamedetect';
@@ -26,7 +28,7 @@ const emit = defineEmits<{
 }>();
 const config = ref<GameCustomConfig>({ version: 1, entries: {}, rtss: {}, autoMemory: false });
 const busy = ref(false), removalError = ref('');
-const removal = ref<{ target: GameCustomProfileTarget; gameName: string; revision: string; feedbackOrigin: KeyFeedbackScope | null } | null>(null);
+const removal = ref<{ target: GameCustomProfileTarget; gameName: string; revision: string; feedbackOrigin: KeyFeedbackScope | null; power: ReturnType<typeof captureSharedPowerPublicationPermit> } | null>(null);
 const panel = ref<HTMLElement | null>(null);
 const key = computed(() => props.game ? gamePolicyKey(props.game) : '');
 const entry = computed(() => config.value.entries[key.value]);
@@ -52,10 +54,10 @@ function focusEntry(revision: number) {
     if (element && isControlAvailable(element) && gamepadTargetInCurrentLayer(element)) focusGamepadElement(element);
   });
 }
-async function reload() {
+async function reload(access: 'ensure' | 'read-only' = 'ensure') {
   const revision = ++loadRevision;
   try {
-    const loaded = await loadGameCustomConfig();
+    const loaded = await loadGameCustomConfig(access);
     if (alive && props.open && revision === loadRevision) config.value = loaded;
   } catch (error) { if (revision === loadRevision) announce('', `读取专属配置失败：${(error as Error).message}`); }
 }
@@ -68,6 +70,8 @@ async function addProfile(event: MouseEvent) {
       button.getClientRects().length > 0 && getComputedStyle(button).visibility === 'visible' && (!modal || modal.contains(button));
   };
   if (!visible()) return;
+  const permit = isNativeRuntime ? captureSharedPowerPublicationPermit() : null;
+  if (isNativeRuntime && !permit) return;
   const power = captureKeyFeedbackPopupActivation(event), revision = presentationRevision;
   const hadFocus = document.activeElement === button;
   const release = tryAcquireQuickAction('top-custom-profile-create');
@@ -77,21 +81,23 @@ async function addProfile(event: MouseEvent) {
   busy.value = true;
   let saved = false;
   try {
-    saved = await createGameCustomProfile(target, name);
-    if (saved && power && current() && visible()) sendKeyFeedback('DefaultOk', button, power);
-    const loaded = await loadGameCustomConfig();
+    saved = await createGameCustomProfile(target, name, {power:permit, admit:current});
+    if (saved && power && permit?.current() !== false && current() && visible()) sendKeyFeedback('DefaultOk', button, power);
+    const loaded = await loadGameCustomConfig('read-only');
     if (current()) config.value = loaded;
     if (!saved) {
       if (current()) announce('当前游戏已有专属配置');
       return;
     }
-    const owner = await restorePerformanceScheduleIfConfigured();
+    if (permit?.current() === false) throw new Error('电源状态已变化，等待唤醒调度');
+    const owner = await restorePerformanceScheduleIfConfigured(undefined, {ownsPowerRequest:permit?.current});
+    if (permit?.current() === false) throw new Error('电源状态已变化，等待唤醒调度');
     if (current()) {
       announce(`已添加 ${name} 专属配置${owner === 'none' ? '，等待性能调度应用' : ''}`);
       emit('changed');
     }
   } catch (error) {
-    if (current()) await reload();
+    if (current()) await reload('read-only');
     if (current()) announce('', `${saved ? '专属配置已保存，应用尚未完成' : '添加专属失败'}：${(error as Error).message}`);
   } finally {
     busy.value = false;
@@ -102,27 +108,42 @@ async function addProfile(event: MouseEvent) {
   }
 }
 function toggleAutoMemory(event: MouseEvent) {
-  return feedbackOnSwitch(event, !autoMemory.value, () => autoMemory.value, setAutoMemory);
+  const permit = isNativeRuntime ? captureSharedPowerPublicationPermit() : null;
+  if (isNativeRuntime && !permit) return;
+  return feedbackOnSwitch(event, !autoMemory.value, () => autoMemory.value,
+    (enabled, accepted) => setAutoMemory(enabled, accepted, permit));
 }
-async function setAutoMemory(enabled: boolean, accepted: () => void) {
-  if (busy.value) return;
+async function setAutoMemory(enabled: boolean, accepted: () => void, permit: ReturnType<typeof captureSharedPowerPublicationPermit>) {
+  if (busy.value || permit?.current() === false) return;
   const generation = getSettingsGeneration();
+  const presentation = presentationRevision;
+  const current = () => activePresentation(presentation) && getSettingsGeneration() === generation;
   busy.value = true;
   try {
-    await setGameCustomAutoMemory(enabled, generation);
-    config.value = await loadGameCustomConfig();
-    if (alive && props.open && autoMemory.value === enabled) accepted();
-    announce(enabled ? (autoMemoryNotice.value || '已切换为自动添加，拒绝名单内的游戏除外') : '已切换为手动添加，由你手动添加专属');
-    if (alive) emit('changed');
-  } catch (error) { await reload(); announce('', `保存添加方式失败：${(error as Error).message}`); }
-  finally { busy.value = false; }
+    await setGameCustomAutoMemory(enabled, generation, permit);
+    const loaded = await loadGameCustomConfig('read-only');
+    if (!current()) return;
+    config.value = loaded;
+    // A new read may show persisted state; it cannot confirm the old gesture.
+    if (permit?.current() !== false && autoMemory.value === enabled) {
+      accepted();
+      announce(enabled ? (autoMemoryNotice.value || '已切换为自动添加，拒绝名单内的游戏除外') : '已切换为手动添加，由你手动添加专属');
+    }
+    emit('changed');
+  } catch (error) {
+    if (current()) await reload('read-only');
+    if (current()) announce('', `保存添加方式未确认：${(error as Error).message}`);
+  } finally { busy.value = false; }
 }
 function requestRemoval(event: MouseEvent) {
   const opener = event.currentTarget as HTMLElement;
   if (!alive || !props.open || busy.value || removal.value || !entry.value || !props.game ||
       !isControlAvailable(opener) || !gamepadTargetInCurrentLayer(opener)) return;
+  const power = isNativeRuntime ? captureSharedPowerPublicationPermit() : null;
+  if (isNativeRuntime && !power) return;
   removalError.value = '';
   removal.value = {
+    power,
     target: captureGameCustomProfileTarget(props.game, getSettingsGeneration()), gameName: gameName.value,
     revision: JSON.stringify([entry.value, config.value.rtss[key.value]]),
     feedbackOrigin: captureKeyFeedbackPopupActivation(event),
@@ -133,20 +154,23 @@ async function confirmRemoval(accepted: () => boolean) {
   const request = removal.value;
   const presentation = presentationRevision;
   if (!request || busy.value || !activePresentation(presentation)) return;
+  if (isNativeRuntime && !request.power?.current()) { cancelRemoval(); return; }
   const release = tryAcquireQuickAction('top-custom-profile-remove');
   if (!release) { removalError.value = '已有其它快捷操作正在执行，请稍候'; return; }
   busy.value = true; removalError.value = '';
   let deleted = false, returnFocus = false;
   try {
-    await removeGameCustomProfile(request.target, request.revision);
+    await removeGameCustomProfile(request.target, request.revision, request.power);
     deleted = true;
     if (activePresentation(presentation) && removal.value === request) {
-      returnFocus = accepted();
+      returnFocus = request.power?.current() !== false && accepted();
       removal.value = null;
-      const loaded = await loadGameCustomConfig();
+      const loaded = await loadGameCustomConfig('read-only');
       if (activePresentation(presentation)) config.value = loaded;
     }
-    const owner = await restorePerformanceScheduleIfConfigured();
+    if (request.power?.current() === false) throw new Error('电源状态已变化，等待唤醒调度');
+    const owner = await restorePerformanceScheduleIfConfigured(undefined, {ownsPowerRequest: request.power?.current});
+    if (request.power?.current() === false) throw new Error('电源状态已变化，等待唤醒调度');
     if (activePresentation(presentation)) {
       announce(`已删除 ${request.gameName} 专属配置${owner === 'none' ? '，等待全局性能调度应用' : '，恢复全局性能设置'}`);
       emit('changed');

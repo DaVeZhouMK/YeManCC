@@ -545,15 +545,16 @@ public:
         if(const auto aliases=source->find("aliases");aliases!=source->end())result["aliases"]=*aliases;
         auto& rows=result["entries"];
         // The renderer reconciles revisions and retries here; assets are resolved separately.
-        constexpr const char* fields[]={"key","bindingRevision","wallpaperPlaybackStamp","ready","deleted","executable",
-            "refreshRequested","demandConsumer","status","leaseUntil","leaseAbandoned","retryAt","appId","name",
-            "identityVerified","staticReady","dynamicReady","deletedSlots","manualSlots","staticUnavailableUntil","videoUnavailableUntil"};
+        constexpr std::string_view fields[]={"appId","bindingRevision","deleted","deletedSlots","demandConsumer","dynamicReady","executable","identityVerified","key","leaseAbandoned","leaseUntil","manualSlots","name","ready","refreshRequested","retryAt","staticReady","staticUnavailableUntil","status","videoUnavailableUntil","wallpaperPlaybackStamp"};
+        static_assert(std::is_sorted(std::begin(fields),std::end(fields)));
         for(const auto& [key,entry]:source->at("entries").items()){
             if(check)check();
             Json row=Json::object();
-            for(const auto* field:fields){
-                const auto value=entry.find(field);
-                if(value!=entry.end())row[field]=*value;
+            auto field=std::begin(fields);
+            for(auto value=entry.begin();value!=entry.end()&&field!=std::end(fields);++value){
+                const std::string_view name=value.key();
+                while(field!=std::end(fields)&&*field<name)++field;
+                if(field!=std::end(fields)&&*field==name){row.emplace(value.key(),value.value());++field;}
             }
             projectSnapshotState(entry,row,true);
             rows.emplace(key,std::move(row));

@@ -54,15 +54,23 @@ export async function runPerformanceResidentOwners({out,buildFixture,savedPerfor
    './settingsRepository':repository,'./frameRateModel':frameModel,'./gamedetect':gamePort,'./gamePolicyTarget':targetPort,'./performanceSchedule':service,
    './api':apiPort,'./powerLifecycleState':powerPort,'./powerSource':{powerSourceMode:source},
    './autofloat':{setFloatRtssLinked(){},getFloatInfo:()=>({enabled:false}),isContinuousFloat:()=>false},
-   './yeman':{...yeman,readRtssLimit:async()=>{if(++frameReads===1&&heldFrameRead){enterFrameRead();await frameHeld;return 75;}return actualFps;},setRtssLimit:async(fps,current,_retired,scope,reuseMatchingLimit)=>{assert(current());assert.deepEqual(Array.from(scope),Array.from(powerModule.sharedPowerWriteScope(nativePower)));if(!reuseMatchingLimit||actualFps!==fps)frameWrites.push(fps);if(reuseMatchingLimit)frameReloads.push(nativePower.suspendSerial);actualFps=fps;return true;}},
+   './yeman':{...yeman,async reconcileRtssFrameLimit(fps,current,retired,scope,_publication,force){
+     const stored=await Promise.race([(async()=>{if(++frameReads===1&&heldFrameRead){enterFrameRead();await frameHeld;return 75;}return actualFps;})(),retired]);
+     if(stored===undefined||!current())return 'unconfirmed';
+     assert.deepEqual(Array.from(scope),Array.from(powerModule.sharedPowerWriteScope(nativePower)));
+     if(stored!==fps)frameWrites.push(fps);
+     if(force)frameReloads.push(nativePower.suspendSerial);
+     actualFps=fps;return 'confirmed';
+   }},
   },{AbortController}):null;
   const runtime=evaluate(runtimeSource,{
    vue:{watch:(_source,listener)=>{sourceListeners.add(listener);return()=>sourceListeners.delete(listener);}},'./performanceControls':models,
-   './gamedetect':gamePort,'./gamePolicyTarget':targetPort,'./powerSource':{powerSourceMode:source},'./yeman':yeman,
+   './gamedetect':gamePort,'./gamePolicyTarget':targetPort,'./powerSource':{powerSourceMode:source},'./yeman':Object.create(yeman,{onRtssHostReady:{value:()=>()=>{}}}),
    './frameRateLimits':actualFrames??{...frameModel,loadGlobalFrameRates:frameService.ensureGlobalFrameRates,applyIndependentFrameRates:frameService.applyIndependentFrameRates,onFrameRatesChanged:listener=>{frameListeners.add(listener);return()=>frameListeners.delete(listener);}},
    './performanceSchedule':{...service,onPerformanceScheduleChanged:subscribe(service.onPerformanceScheduleChanged),onGameCustomConfigChanged:subscribe(service.onGameCustomConfigChanged),onContinuousPerformanceApplied:subscribe(service.onContinuousPerformanceApplied),restorePerformanceScheduleIfConfigured:async(...args)=>{const options=args[1]&&Object.fromEntries(Object.entries(args[1]).filter(([key,value])=>key!=='signal'&&typeof value!=='function'));const row={options:structuredClone(options)};restoreRows.push(row);try{row.result=await service.restorePerformanceScheduleIfConfigured(...args);return row.result;}catch(error){row.error=String(error);throw error;}}},
    './powerLifecycleState':powerPort,
    './powerResume':evaluate(path.resolve('src/bridge/powerResume.ts')),
+   './settingsRepository':f.repo,
    './monitorData':{subscribeMonitorControlSnapshot:listener=>{monitorListeners.add(listener);return()=>monitorListeners.delete(listener);}},'./monitorSnapshotSignals':monitorSignals,
    './autofloat':{setFloatRtssLinked(){},getFloatInfo:()=>({enabled:false})},'./api':apiPort,'./quickActionLock':{isQuickActionBusy:()=>false},
    './gameCorePolicy':{onForegroundSmtApplied:()=>()=>{},detectGameCorePolicy:async()=>({smtAvailable:true}),clearGameCorePolicy:async()=>{coreDecisions++;return true;},applyGameCorePolicy:async()=>{coreDecisions++;return {ok:true,applied:true};}},

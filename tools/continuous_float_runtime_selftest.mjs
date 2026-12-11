@@ -33,19 +33,20 @@ const controlsIndex=process.argv.indexOf('--controls-source'),controlsSource=con
 assert(controlsIndex<0||typeof controlsSource==='string'&&path.isAbsolute(controlsSource),'Explicit absolute controls candidate');
 const controls=evaluate(controlsSource);
 const frameTime=evaluate('src/bridge/monitorFrameTime.ts');
-const fpsHardware=evaluate('src/bridge/monitorFpsHardware.ts');
+const fpsHardware=evaluate('src/bridge/monitorFpsHardware.ts',{'./monitorFrameTime':frameTime});
 const snapshotSignals=fs.existsSync('src/bridge/monitorSnapshotSignals.ts')
  ? evaluate('src/bridge/monitorSnapshotSignals.ts',{'./monitorFrameTime':frameTime,'./monitorCoreTiles':evaluate('src/bridge/monitorCoreTiles.ts')}) : null;
 const capability={ready:true,selected:true,minPL1:2,maxPL1:150};
 const yeman={PW:{YEMAN:'fixture'},readTdp:async()=>{if(savedTdp==='throw')throw Error('settings unavailable');return savedTdp},detectPowerMode:async()=>side,detectPowerModeReliable:async()=>{sideProbes++;return side},
  getActiveScheme:async()=> 'fixture',setActiveSchemeForPowerScope:async(_scheme,_scope,publication)=>{activationPublications.push(publication)},detectVendor:async()=>{if(deferVendorOnce){deferVendorOnce=false;return new Promise(resolve=>{releaseVendor=resolve})}return 'amd'},getTdpHardwareMinimum:()=>2,getTdpHardwareMaximum:()=>150,
  getTdpExecutionCapability:async()=>capability,resolveTdpTarget:w=>({intentW:w,effectiveW:Math.max(2,Math.min(150,w))}),clampTdp:w=>w,
- readPowerParams:async()=>({}),readRtssLimit:async()=>rtssRead ? rtssRead() : 60,setRtssLimit:async(target,current,_retired,scope,_reuse,publication)=>{
+ readPowerParams:async()=>({}),readRtssLimit:async current=>rtssRead ? rtssRead(current) : 60,setRtssLimit:async(target,current,_retired,scope,_reuse,publication)=>{
   assert.equal(current(),true);rtssWrites.push({target,scope:[...(scope??[])],publication});await rtssHeldWrite?.();return current();
  },ensureTdpDaemon:async()=>{},
  applyFloatPowerParams:async(value,admission)=>{parameterWrites.push(structuredClone(value));if(holdCpu)await holdCpu(admission);return !cpuFailure},
  setTdp:async(s,w,opts)=>{if(holdTdpDispatch)await new Promise(resolve=>{releaseTdpDispatch=resolve});if(opts.isCurrent&&!opts.isCurrent())return false;tdpWrites.push({side:s,requested:w,at:now});if(holdTdp)await new Promise((resolve,reject)=>{releaseTdp=resolve;rejectTdp=reject});if(tdpFailure==='throw'||tdpFailure==='rollback-throw'&&tdpWrites.length>1)throw Error('transport rejected');if(tdpFailure===true||tdpFailure==='rollback-false'&&tdpWrites.length>1)return false;if(tdpFailure==='no-receipt')return true;opts.onAccepted?.(Math.min(w,acceptedCeiling)-acceptedDelta);return true}};
-const gameSource={read:()=>game},repository={getSettingsGeneration:()=>1,assertSettingsGeneration(){},readSettingsSection:async()=>({}),saveSettingsSection:async()=>{}};
+let settingsGeneration=1;
+const gameSource={read:()=>game},repository={getSettingsGeneration:()=>settingsGeneration,assertSettingsGeneration(){},readSettingsSection:async()=>({}),saveSettingsSection:async()=>{}};
 const sourceIndex=process.argv.indexOf('--autofloat-source'),runtimeSource=sourceIndex<0?'src/bridge/autofloat.ts':process.argv[sourceIndex+1];assert(sourceIndex<0||typeof runtimeSource==='string'&&path.isAbsolute(runtimeSource),'Explicit absolute float candidate');
 const controlPower=evaluate('src/bridge/powerLifecycleState.ts',{'./ipc':{invoke:async()=>null,on:()=>()=>{}}});
 let floatPower={phase:'ready',known:true,hardwareWritesAllowed:true,generation:1,suspendSerial:1,observedNotificationSequence:1,publicationRevision:1};
@@ -93,7 +94,7 @@ const controlChannel=controlFeedModule.createMonitorControlFeed({
  invoke:async(command,args)=>{if(command==='monitor.controlFeed.set'){if(args.enabled)controlNonce=args.nonce;else if(args.nonce===controlNonce)controlNonce=null;}return true},
  decode:admitNativePacket,now:()=>now,monotonicNow:()=>now,nonce:()=>String(++controlNonceCounter),
 });
-const monitorControlListeners=new Set();let monitorReads=0;
+const monitorControlListeners=new Set();let monitorReads=0,monitorDemandOwners=0;
 const monitorSample=()=>monitorRead?monitorRead():({topActive:true,fpsActive:true,collectedAt:now,heartbeatAt:now,hwinfoOkAt:now,hwDown:false,top:{tdpW:packagePower,cpuPowerValid:powerValid,hwDown:monitorDown,displayedFramerate:{source:'hwinfo-displayed',fps,fps1:low,pid:packetPid,processCreated:fixtureBirth,game:'fixture.exe',observedAt:frameAt??now,validUntil:(frameAt??now)+5000,pollPeriodMs:1000},cpuUsageValid:cpuValid,cpuUsageTs:now,ts:hardwareAt??now,cpuUsage:cpuBusy,freqMhz:5000,cpuClockValid:true,gpuSelectionPresent:gpu!==null,gpuName:'Selected iGPU',gpuUsagePct:gpu},
  fps:{ts:frameAt??now,fps,fps1:low,gpu:95,game:'fixture.exe',pid:packetPid,processCreated:fixtureBirth,fpsSource:'hwinfo-presented',fpsObservedAt:frameAt??now,fpsValidUntil:now+5000,fpsPollPeriodMs:1000,fps1Source:'hwinfo-presented-1percent-low',fps1ObservedAt:frameAt??now,fps1ValidUntil:now+5000,fps1PollPeriodMs:1000,hardwareObservedAt:hardwareAt??now,hardwareValidUntil:now+5000,hardwarePollPeriodMs:1000}});
 async function publishMonitor(ms=1000,drain=true){now+=ms;const view=structuredClone(monitorSample());if(view?.top)view.top.ts=now;for(const listener of [...controlPackets])listener({nonce:controlNonce,observedAt:view?.fps?.hardwareObservedAt??view?.top?.ts,snapshot:structuredClone(view)});if(drain)await runtime.__test.drain();}
@@ -104,7 +105,7 @@ const runtime=evaluate(runtimeSource,{
  './api':{fs:{writeTextFile:async(file)=>{fileWrites.push(file)},remove:async(file)=>{fileRemoves.push(file)}}},'./ipc':{invoke:async()=>true},'./yeman':yeman,
  './settingsRepository':repository,
  './powerLifecycleState':{...controlPower,getSharedPowerLifecycle:()=>floatPower},
- './monitorData':{acquireMonitorDemand:()=>()=>{},monitorDemandConfirmed:()=>({fps:true}),monitorSnapshotEpoch:()=>1,setMonitorDataPowerControlDir(){},
+ './monitorData':{acquireMonitorDemand:()=>{monitorDemandOwners++;return()=>{monitorDemandOwners--}},monitorDemandConfirmed:()=>({fps:true}),monitorSnapshotEpoch:()=>1,setMonitorDataPowerControlDir(){},
  readMonitorSnapshot:async()=>{monitorReads++;return monitorSample()},subscribeMonitorControlSnapshot:listener=>{monitorControlListeners.add(listener);const stop=controlChannel.subscribe(listener);return()=>{monitorControlListeners.delete(listener);stop()}}},
 },'export const __test={tick,drain:async()=>{if(tickWork)await tickWork},applyCtl,applyTdpLimit,rtssSettled:()=>rtssSyncQueue,corruptBank:value=>{if(continuousOwner)continuousOwner.bank.tdp=value},settled:async()=>{await peripheralInit},bank:()=>continuousOwner?.bank,state:()=>continuousOwner?.state,vendor:()=>tdpVendor,force:state=>{if(continuousOwner){Object.assign(continuousOwner.state,state);if(state.watts!==undefined)tdpLimit=state.watts}}};');
 const cases=[],notRun=[];let failed=false;
@@ -262,15 +263,36 @@ function retireFloatPublication(){
 }
 await check('Float RTSS: late initialization read cannot write, fresh target carries new version',async()=>{
  await runtime.disableFloat();resetState();runtime.setFloatRtssLinked(true);rtssWrites=[];
- let release;rtssRead=()=>new Promise(resolve=>{release=resolve;});
+ let release,readCurrent;rtssRead=current=>new Promise(resolve=>{readCurrent=current;release=resolve;});
  const bank=controls.defaultContinuousBank('ac');bank.tdp=30;
  await runtime.enableContinuousFloat(bank,'ac',60,async()=>true,async()=>{}, {requested:30,accepted:30});
  try {
   for(let n=0;n<100&&!release;n++)await Promise.resolve();assert.equal(typeof release,'function');
-  retireFloatPublication();release(60);await runtime.__test.settled();runWindowTimers();await runtime.__test.rtssSettled();assert.deepEqual(rtssWrites,[]);
+  assert.equal(readCurrent?.(),true,'initialization must pass its live request to the profile reader');
+  retireFloatPublication();assert.equal(readCurrent(),false);release(60);await runtime.__test.settled();runWindowTimers();await runtime.__test.rtssSettled();assert.deepEqual(rtssWrites,[]);
  } finally {rtssRead=null;release?.(60);}
  await runtime.applyFloatSettings(65,'none','medium');runWindowTimers();await runtime.__test.rtssSettled();
  assert.deepEqual(rtssWrites,[{target:65,scope:[1,1,1],publication:floatPower.publicationRevision}]);
+});
+await check('Float RTSS: startup skips an unknown or failed read and accepts an explicit unlock',async()=>{
+ for(const original of [-1,0,'read-failure']){
+  await runtime.disableFloat();resetState();runtime.setFloatRtssLinked(true);rtssWrites=[];
+  const ensureTdpDaemon=yeman.ensureTdpDaemon;
+  let initializerContinued=false;
+  yeman.ensureTdpDaemon=async()=>{initializerContinued=true;await ensureTdpDaemon()};
+  rtssRead=()=>{
+   if(original==='read-failure')throw Error('RTSS Global attributes unavailable');
+   return original;
+  };
+  try {
+   const bank=controls.defaultContinuousBank('ac');bank.tdp=30;
+   await runtime.enableContinuousFloat(bank,'ac',60,async()=>true,async()=>{}, {requested:30,accepted:30});
+   await runtime.__test.settled();runWindowTimers();await runtime.__test.rtssSettled();
+   assert.deepEqual(rtssWrites.map(row=>row.target),original===0?[60]:[]);
+   assert.equal(initializerContinued,true);
+   assert.equal(runtime.getFloatInfo().enabled,true);
+  } finally {rtssRead=null;yeman.ensureTdpDaemon=ensureTdpDaemon;}
+ }
 });
 await check('Float RTSS: debounce and detach retirement do not replay after Ready or relink',async()=>{
  await start();rtssWrites=[];
@@ -279,6 +301,114 @@ await check('Float RTSS: debounce and detach retirement do not replay after Read
  runWindowTimers();await runtime.__test.rtssSettled();assert.deepEqual(rtssWrites,[]);
  await runtime.applyFloatSettings(75,'none','medium');runWindowTimers();await runtime.__test.rtssSettled();
  assert.deepEqual(rtssWrites,[{target:75,scope:[1,1,1],publication:floatPower.publicationRevision}]);
+});
+await check('Float RTSS: settings reset retires a pending target without a power change',async()=>{
+ await start();rtssWrites=[];
+ try{
+  await runtime.applyFloatSettings(65,'none','medium');
+  settingsGeneration++;
+  runWindowTimers();await runtime.__test.rtssSettled();
+  assert.deepEqual(rtssWrites,[]);
+  await runtime.applyFloatSettings(70,'none','medium');
+  runWindowTimers();await runtime.__test.rtssSettled();
+  assert.deepEqual(rtssWrites,[{target:70,scope:[1,1,1],publication:floatPower.publicationRevision}]);
+ }finally{settingsGeneration=1;}
+});
+for (const successor of [70,65,null]) await check(`Float RTSS: failed config rollback with successor ${successor}`,async()=>{
+ await runtime.disableFloat();resetState();runtime.setFloatRtssLinked(true);rtssWrites=[];
+ const {saveSettingsSection,readSettingsSection}=repository;
+ const failure=Error('injected float settings save failure'), submitted=[];
+ let release;
+ const readPending=new Promise(resolve=>{release=resolve;});
+ let reading=false;
+ repository.readSettingsSection=async()=>{reading=true;return readPending;};
+ repository.saveSettingsSection=async(_section,value)=>{
+  submitted.push(value.float.target);
+  if(submitted.length===1)throw failure;
+ };
+ const pending=assert.rejects(runtime.applyFloatSettings(65,'none','medium'),error=>error===failure);
+ try{
+  for(let n=0;n<100&&!reading;n++)await Promise.resolve();assert.equal(reading,true);
+  const next=successor===null?null:runtime.applyFloatSettings(successor,'none','medium');
+  release({float:{target:55,profile:'none',tdpStrategy:'medium'}});
+  await pending;await next;runWindowTimers();await runtime.__test.rtssSettled();
+  assert.equal(runtime.getFloatInfo().target,successor??55);
+  assert.deepEqual(submitted,successor===null?[65]:[65,successor]);
+  assert.deepEqual(rtssWrites.map(row=>row.target),successor===null?[]:[successor]);
+ }finally{release({});await pending;Object.assign(repository,{saveSettingsSection,readSettingsSection});await runtime.disableFloat();}
+});
+for (const [reason, retire] of [
+ ['settings reset',async()=>{settingsGeneration++;}],
+ ['explicit close',()=>runtime.disableFloat()],
+]) await check(`Float RTSS: legacy startup retires across ${reason}`,async()=>{
+ await runtime.disableFloat();resetState();runtime.setFloatRtssLinked(true);rtssWrites=[];
+ const read=yeman.readTdp;
+ let release;
+ yeman.readTdp=()=>new Promise(resolve=>{release=resolve;});
+ const pending=runtime.enableFloat(65,'none','medium');
+ try{
+  for(let n=0;n<100&&!release;n++)await Promise.resolve();assert.equal(typeof release,'function');
+  await retire();release(30);await pending;await runtime.__test.settled();await runtime.__test.rtssSettled();
+  assert.deepEqual(rtssWrites,[]);assert.deepEqual(parameterWrites,[]);assert.deepEqual(fileWrites,[]);
+  assert.equal(runtime.getFloatInfo().enabled,false);
+  yeman.readTdp=read;
+  await runtime.enableFloat(70,'none','medium');await runtime.__test.settled();await runtime.__test.rtssSettled();
+  assert.deepEqual(rtssWrites.map(row=>row.target),[70]);
+ }finally{release?.(30);await pending;yeman.readTdp=read;await runtime.disableFloat();settingsGeneration=1;}
+});
+await check('Float RTSS: late legacy config save cannot reinitialize closed float',async()=>{
+ await runtime.disableFloat();resetState();runtime.setFloatRtssLinked(true);rtssWrites=[];
+ const save=repository.saveSettingsSection;
+ const submitted=[];
+ let release;
+ repository.saveSettingsSection=async(section,value)=>{
+  submitted.push([section,value.float.target]);
+  if(submitted.length===1)await new Promise(resolve=>{release=resolve;});
+ };
+ const pending=runtime.enableFloat(65,'none','medium');
+ try{
+  for(let n=0;n<100&&!release;n++)await Promise.resolve();assert.equal(typeof release,'function');
+  await runtime.disableFloat();release();await pending;await runtime.__test.settled();
+  assert.equal(runtime.getFloatInfo().enabled,false);
+  assert.equal(runtime.getFloatInfo().lastAction,'idle');assert.equal(runtime.getFloatSnapshot(),null);
+  assert.equal(runtime.getFloatInfo().target,65);
+  assert.deepEqual(parameterWrites,[]);assert.deepEqual(rtssWrites,[]);
+  assert.deepEqual(submitted,[['tdp',65]]);
+  await runtime.enableFloat(70,'none','medium');await runtime.__test.settled();
+  assert.equal(runtime.getFloatInfo().enabled,true);
+  assert.deepEqual(submitted,[['tdp',65],['tdp',70]]);
+  assert.deepEqual(rtssWrites.map(row=>row.target),[70]);
+ }finally{release?.();await pending;repository.saveSettingsSection=save;await runtime.disableFloat();}
+});
+await check('Float RTSS: continuous startup retires while admission is pending across a settings reset',async()=>{
+ await runtime.disableFloat();resetState();runtime.setFloatRtssLinked(true);rtssWrites=[];
+ const bank=controls.defaultContinuousBank('ac');bank.tdp=30;
+ let release,admissions=0;
+ const admit=()=>++admissions===1?new Promise(resolve=>{release=resolve;}):Promise.resolve(true);
+ const pending=runtime.enableContinuousFloat(bank,'ac',65,admit,async()=>{}, {requested:30,accepted:30});
+ try{
+  for(let n=0;n<100&&!release;n++)await Promise.resolve();assert.equal(typeof release,'function');
+  settingsGeneration++;release(true);await pending;await runtime.__test.settled();await runtime.__test.rtssSettled();
+  assert.deepEqual(rtssWrites,[]);assert.deepEqual(parameterWrites,[]);assert.equal(admissions,1);
+  await runtime.enableContinuousFloat(bank,'ac',70,async()=>true,async()=>{}, {requested:30,accepted:30});
+  await runtime.__test.settled();await runtime.__test.rtssSettled();
+  assert.deepEqual(rtssWrites.map(row=>row.target),[70]);
+ }finally{release?.(true);await pending;await runtime.disableFloat();settingsGeneration=1;}
+});
+await check('Float RTSS: explicit stop retires continuous startup pending admission',async()=>{
+ await runtime.disableFloat();resetState();runtime.setFloatRtssLinked(true);rtssWrites=[];
+ const bank=controls.defaultContinuousBank('ac');bank.tdp=30;
+ let release,admissions=0;
+ const admit=()=>++admissions===1?new Promise(resolve=>{release=resolve;}):Promise.resolve(true);
+ const pending=runtime.enableContinuousFloat(bank,'ac',65,admit,async()=>{}, {requested:30,accepted:30});
+ try{
+  for(let n=0;n<100&&!release;n++)await Promise.resolve();assert.equal(typeof release,'function');
+  await runtime.disableFloat();release(true);await pending;await runtime.__test.settled();await runtime.__test.rtssSettled();
+  assert.deepEqual(rtssWrites,[]);assert.deepEqual(parameterWrites,[]);assert.equal(runtime.getFloatInfo().enabled,false);
+  await runtime.enableContinuousFloat(bank,'ac',70,async()=>true,async()=>{}, {requested:30,accepted:30});
+  await runtime.__test.settled();await runtime.__test.rtssSettled();
+  assert.deepEqual(rtssWrites.map(row=>row.target),[70]);assert.equal(runtime.getFloatInfo().enabled,true);
+ }finally{release?.(true);await pending;await runtime.disableFloat();}
 });
 await check('Float RTSS: in-flight write settles, queued old unlock is discarded',async()=>{
  await start();rtssWrites=[];
@@ -294,6 +424,44 @@ await check('Float RTSS: in-flight write settles, queued old unlock is discarded
   await runtime.disableFloat({unlockRtss:true});
   assert.deepEqual(rtssWrites,[{target:65,scope:[1,1,1],publication:original},{target:0,scope:[1,1,1],publication:floatPower.publicationRevision}]);
  } finally {rtssHeldWrite=null;release?.();}
+});
+await check('Float RTSS: late unlock completion preserves restarted float state',async()=>{
+ await start();runtime.setFloatRtssLinked(true);rtssWrites=[];
+ let release;
+ rtssHeldWrite=()=>new Promise(resolve=>{release=resolve;});
+ const closing=runtime.disableFloat({unlockRtss:true});
+ try {
+  for(let n=0;n<100&&!release;n++)await Promise.resolve();assert.equal(typeof release,'function');
+  assert.deepEqual(rtssWrites.map(row=>row.target),[0]);
+  rtssHeldWrite=null;
+  const bank=controls.defaultContinuousBank('ac');bank.tdp=30;
+  await runtime.enableContinuousFloat(bank,'ac',70,async()=>true,async()=>{}, {requested:30,accepted:30});
+  const snapshot=runtime.getFloatSnapshot();assert.ok(snapshot);
+  assert.equal(runtime.getFloatInfo().lastAction,'wait');
+  release();await closing;await runtime.__test.settled();await runtime.__test.rtssSettled();
+  assert.equal(runtime.getFloatInfo().enabled,true);
+  assert.equal(runtime.getFloatInfo().lastAction,'wait');
+  assert.deepEqual(runtime.getFloatSnapshot(),snapshot);
+  assert.deepEqual(rtssWrites.map(row=>row.target),[0,70]);
+ } finally {rtssHeldWrite=null;release?.();await closing;await runtime.disableFloat();}
+});
+await check('Float RTSS: late startup write cannot reacquire monitor demand after close',async()=>{
+ await runtime.disableFloat();resetState();runtime.setFloatRtssLinked(true);rtssWrites=[];
+ const bank=controls.defaultContinuousBank('ac');bank.tdp=30;
+ let release;
+ rtssHeldWrite=()=>new Promise(resolve=>{release=resolve;});
+ try {
+  await runtime.enableContinuousFloat(bank,'ac',65,async()=>true,async()=>{}, {requested:30,accepted:30});
+  for(let n=0;n<100&&!release;n++)await Promise.resolve();assert.equal(typeof release,'function');
+  assert.deepEqual(rtssWrites.map(row=>row.target),[65]);
+  await runtime.disableFloat();assert.equal(monitorDemandOwners,0);
+  rtssHeldWrite=null;release();await runtime.__test.settled();
+  assert.equal(runtime.getFloatInfo().enabled,false);assert.equal(monitorDemandOwners,0);
+  await runtime.enableContinuousFloat(bank,'ac',70,async()=>true,async()=>{}, {requested:30,accepted:30});
+  await runtime.__test.settled();assert.equal(monitorDemandOwners,1);
+  assert.deepEqual(rtssWrites.map(row=>row.target),[65,70]);
+  await runtime.disableFloat();assert.equal(monitorDemandOwners,0);
+ } finally {rtssHeldWrite=null;release?.();await runtime.__test.settled();await runtime.disableFloat();}
 });
 await check('Float RTSS: a rejected in-flight write does not strand the latest queued target',async()=>{
  await start();rtssWrites=[];

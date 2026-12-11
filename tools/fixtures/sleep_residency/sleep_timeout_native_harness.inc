@@ -74,7 +74,9 @@ static std::map<UINT_PTR,ULONGLONG> timers;
 static std::vector<std::array<BOOLEAN,3>> apiArguments;
 static std::vector<std::pair<std::string,json>> facts;
 static std::string throwLogEvent;
-static std::function<void()> afterPowerRead,afterPrivilege;
+static std::function<void()> afterPowerRead,afterPrivilege,afterCapabilityRead;
+// Independent of the already-published S0 capability used by admission.
+static int liveAoAcOverride=-1; // -1: mirror fixture capability, 0: classic, 1: S0, 2: unreadable
 static std::function<void(const char*)> afterLog;
 static json scenarios=json::array();
 static GUID buttonGroup{1,0,0,{}},buttonAction{2,0,0,{}},activeScheme{3,0,0,{}};
@@ -126,7 +128,7 @@ static bool sgSleepTimeoutSupersededByKernelEntry();
 static void sgObserveUnattributedSleepRetryFailure(const char*,int=-1,ULONGLONG=0);
 static void sgScheduleNextSleepRetry(const char*);
 static bool sgSleepRetryActive(){return g_sgRetryInProgress&&g_sgTask.retryKind!=SgRetryKind::None;}
-static bool sgModernStandbyRepairSupported(){return modern;}
+static bool sgModernStandbyRepairSupported(){return capabilitiesKnown&&modern;}
 static std::atomic<ULONGLONG> g_sgLastKernel507EventFileTime{0};
 #ifdef YMCC_SLEEP_LATE_WAKE_ENABLE
 static bool sgNonUserWakeGuardEnabled();
@@ -209,7 +211,14 @@ static DWORD fixtureButtonAccess(POWER_DATA_ACCESSOR side,const GUID* setting){
 }
 static HLOCAL freeScheme(HLOCAL p){check(p==&activeScheme,"action reader frees only inert active scheme");return nullptr;}
 static BOOL powerStatus(SYSTEM_POWER_STATUS* value){value->ACLineStatus=acLine;const auto hook=std::move(afterPowerRead);afterPowerRead=nullptr;if(hook)hook();return statusKnown?TRUE:FALSE;}
-static BOOLEAN powerCapabilities(SYSTEM_POWER_CAPABILITIES* value){++capabilityReads;*value={};value->AoAc=modern?TRUE:FALSE;value->SystemS3=classic?TRUE:FALSE;value->SystemS4=TRUE;value->HiberFilePresent=TRUE;return capabilitiesKnown?TRUE:FALSE;}
+static BOOLEAN powerCapabilities(SYSTEM_POWER_CAPABILITIES* value){
+    ++capabilityReads;*value={};
+    value->AoAc=(liveAoAcOverride<0?modern:liveAoAcOverride==1)?TRUE:FALSE;
+    value->SystemS3=classic?TRUE:FALSE;value->SystemS4=TRUE;value->HiberFilePresent=TRUE;
+    const bool readOk=liveAoAcOverride==2?false:capabilitiesKnown;
+    const auto hook=std::move(afterCapabilityRead);afterCapabilityRead=nullptr;if(hook)hook();
+    return readOk?TRUE:FALSE;
+}
 static void setError(DWORD value){lastError=value;}
 static DWORD getError(){return lastError;}
 static BOOLEAN suspend(BOOLEAN hibernate,BOOLEAN force,BOOLEAN disableWake){++apiCalls;apiArguments.push_back({hibernate,force,disableWake});lastError=apiError;return apiAccepted?TRUE:FALSE;}
@@ -351,7 +360,7 @@ static void wake(){g_sgLastPowerButtonWakeEventFileTime=fixtureFileTime;g_sgOrig
 static void reset(){
     fixturePowerDispatch.emplace();lastCancellationDeferredRecovery=false;g_sharedPowerSuspendSerial=1;afterFileTimeRead=nullptr;afterSharedPowerRead=nullptr;
     g_entryFailureInterruptedAt=0;g_entryFailureDisplayOffFileTime=g_entryFailureNewOffFileTime=0;g_entryFailureQuickDeadline=0;g_entryFailureExpanded=false;g_sgLastS0WakeReason=-1;g_sgLastKernel506EventFileTime=0;
-    afterLog=nullptr;afterPowerRead=nullptr;afterPrivilege=nullptr;throwLogEvent.clear();g_sgSleepTimeoutWindow={};g_sgKernelSystemWake=0;sgResetKernelPowerIntervalObservations();g_sgSleepTimeoutObservation={};g_sgSleepTimeoutGeneration=0;unselectedTimeoutSourceCalls=0;
+    afterLog=nullptr;afterPowerRead=nullptr;afterPrivilege=nullptr;afterCapabilityRead=nullptr;liveAoAcOverride=-1;throwLogEvent.clear();g_sgSleepTimeoutWindow={};g_sgKernelSystemWake=0;sgResetKernelPowerIntervalObservations();g_sgSleepTimeoutObservation={};g_sgSleepTimeoutGeneration=0;unselectedTimeoutSourceCalls=0;
     g_hwnd=reinterpret_cast<HWND>(1);g_guardEnabled=g_sgRetrySleepTimeout=true;g_sgRetryEntryFailure=g_sgResleepEnabled=false;g_sgRepairEligible=true;g_exitRequested=false;
     g_sgLastPowerButtonSleepIntentFileTime=g_sgLatestUserSleepEntryFileTime=epoch;g_sgLatestSleepEntryFileTime=0;g_sgLastPowerButtonWakeEventFileTime=g_sgOriginalPowerButtonWakeFileTime=g_sgClosedSleepIntentFileTime=0;
     g_sgTask={};g_sgTask.generation=771;g_sgTask.mode=SgSleepMode::S3;g_sgInternalSleepRequest={};g_sgRetryInProgress=false;fixtureGeneration=771;g_sgPauseWorkCompletedGeneration=771;
@@ -408,10 +417,11 @@ static unsigned runTests(){
     scenario("239999ms early tick preserves original deadline",[]{arm();const auto first=timers.at(timeoutTimerId);at(239999);sgSleepTimeoutTick();check(g_sgSleepTimeoutWindow.waiting&&!apiCalls&&!sgSleepRetryActive()&&timers.at(timeoutTimerId)==first,"early tick rearms only remaining one millisecond");check(timerWrites==2,"early delivery has bounded single remaining timer");});
     scenario("240000ms enters actual shared sender once",[]{arm();deadline();check(!g_sgSleepTimeoutWindow.waiting&&g_sgSleepTimeoutWindow.requested&&sgSleepRetryActive()&&g_sgTask.retryKind==SgRetryKind::SleepTimeout&&!apiCalls,"deadline hands off to existing scheduler");dispatch();check(apiCalls==1&&g_sgAutomaticSleepBudget.requests()==1,"actual dispatcher charges shared budget exactly once");const auto writes=timerWrites;for(unsigned i=0;i<8;++i)sgSleepTimeoutTick();check(apiCalls==1&&timerWrites==writes&&!timers.count(timeoutTimerId),"consumed oneShot never polls or duplicates accepted request");});
     scenario("late original506 uses remaining time",[]{at(230000);arm();check(timers.at(timeoutTimerId)-fixtureTick==10000,"delivery latency does not restart240seconds");deadline();dispatch();check(apiCalls==1,"late original reaches original deadline");});
-    const std::array<const char*,12> continuationCases{"late exact pair with legacy fields missing","missing exit","longer sleep","new entry",
+    const std::array<const char*,14> continuationCases{"late exact pair with legacy fields missing","missing exit","longer sleep","new entry",
         "late matching Windows IDs","wrong exit V2 ID","wrong exit BootId","wrong successor BootId",
         "power read crosses original grace","power read leaves only original grace remainder",
-        "pair recheck crosses original grace","pair recheck leaves only original grace remainder"};
+        "pair recheck crosses original grace","pair recheck leaves only original grace remainder",
+        "S0 becomes unknown while waiting","S0 becomes unsupported while waiting"};
     for(int variant=0;variant<static_cast<int>(continuationCases.size());++variant)
         scenario("Win5 continuing 507 receipt across the deadline: "+std::string(continuationCases[variant]),[=]{
         constexpr int reason=16777220;
@@ -462,6 +472,13 @@ static unsigned runTests(){
             "one missing continuing exit behind a proved prefix keeps observation for one recheck");
         check(!sgSleepTimeoutDispatchPermitted()&&!sgSleepRetryActive(),"waiting cannot start the shared sender");
         const auto writes=timerWrites;
+        if(variant>=12){
+            capabilitiesKnown=variant==13;modern=variant==12;
+            at(243279);sgSleepTimeoutTick();
+            check(!g_sgSleepTimeoutWindow.active()&&!timers.count(timeoutTimerId)&&timerWrites==writes&&
+                !apiCalls&&!g_sgAutomaticSleepBudget.requests(),"revocation retires the evidence timer without sending or rearming");
+            return;
+        }
         at(243000);
         if(variant==0||variant==2||variant>=4)
             continuing(epoch+2422762806ULL,222714334,variant==2?10000000:1004539,variant==5?27:29,variant==6?2:1);
@@ -527,6 +544,26 @@ static unsigned runTests(){
             check(job->retired&&!g_sgSleepTimeoutObservation.waiting&&!g_sgSleepTimeoutWindow.active()&&
                 timerWrites==1&&!timers.count(timeoutTimerId)&&!apiCalls&&!g_sgAutomaticSleepBudget.requests(),
                 "revoked result cannot publish evidence, arm or spend a request");
+        }
+    });
+    scenario("queued original-source worker checks S0 at the Windows query boundary",[]{
+        for(const int revocation:{0,1,2,3,4}){
+            reset();at(240000);
+            const auto owner=std::make_shared<SgSleepTimeoutOriginalJob>();
+            auto& job=*owner;
+            check(ymcc::sleeppower::capturePowerObservation(&readSharedSystemPower,job.power),"capture the queued job scope");
+            job.observed=job.intent=epoch;
+            job.completionDueTick=fixtureTick+2000;
+            if(revocation==1)modern=false;
+            if(revocation==2)capabilitiesKnown=false;
+            if(revocation==3)afterSharedPowerRead=[]{modern=false;};
+            if(revocation==4)afterSharedPowerRead=[]{capabilitiesKnown=false;};
+            sgSleepTimeoutReadOriginal(owner);
+            check(!afterSharedPowerRead,"the late capability change occurs during the reader's shared-power check");
+            check(unselectedTimeoutSourceCalls==(revocation==0?1u:0u),"only a current S0 receipt may reach the Windows query");
+            if(revocation)check(job.error==ERROR_CANCELLED&&!job.entry&&!sgSleepTimeoutWorkerCurrent(job),
+                "the revoked reader neither supplies evidence nor authorizes a completion post");
+            check(!timerWrites&&!apiCalls&&!g_sgAutomaticSleepBudget.requests(),"a source worker cannot create a timer or spend a request");
         }
     });
     scenario("manual wake during provisional timeout clock read",[]{
@@ -712,6 +749,35 @@ static unsigned runTests(){
         check(!apiCalls&&!sgSleepRetryActive()&&routeAttempt().at("apiCall").is_null(),
             "the preflight timestamp cannot carry authority past a manual wake");
     });
+    scenario("closed original cannot arm or dispatch an S0 timeout",[]{
+        g_sgClosedSleepIntentFileTime=epoch;
+        arm();
+        check(!timerWrites&&!g_sgSleepTimeoutWindow.active(),"a closed 506 cannot arm an S0 timeout");
+        reset();arm();
+        g_sgClosedSleepIntentFileTime=epoch;
+        deadline();
+        check(!apiCalls&&!sgSleepRetryActive()&&!g_sgSleepTimeoutWindow.active()&&
+            !g_sgAutomaticSleepBudget.requests(),"closure stops an armed timeout without spending an attempt");
+        at(241000);g_sgLastPowerButtonSleepIntentFileTime=g_sgLatestUserSleepEntryFileTime=fixtureFileTime;
+        arm();
+        check(g_sgSleepTimeoutWindow.waiting&&g_sgSleepTimeoutWindow.origin==fixtureFileTime,
+            "closure does not consume a later physical button origin");
+    });
+    scenario("closed original during final preflight blocks the S0 sender",[&]{
+        arm();deadline();
+        unsigned reads=0;
+        const std::function<void()> arrange=[&]{
+            if(++reads==4)afterFileTimeRead=[]{g_sgClosedSleepIntentFileTime=epoch;};
+            else afterPowerRead=arrange;
+        };
+        afterLog=[&](const char* event){if(std::string(event)=="sleep-request-dispatch")afterPowerRead=arrange;};
+        dispatch();
+        check(reads==4&&!afterFileTimeRead&&g_sgClosedSleepIntentFileTime==epoch,
+            "closure must arrive during the final preflight timestamp read");
+        check(!apiCalls,"retired origin reached SetSuspendState");
+        check(!sgSleepRetryActive(),"retired origin retained the timeout retry");
+        check(routeAttempt().at("apiCall").is_null(),"retired origin reached the suspend API");
+    });
     scenario("duplicate and old506 cannot reset deadline",[]{arm();const auto due=timers.at(timeoutTimerId);at(90000);arm();sgSleepTimeoutArm(1,epoch-10000);check(timerWrites==1&&timers.at(timeoutTimerId)==due&&g_sgSleepTimeoutWindow.origin==epoch,"same and older event cannot refill timer");sgSleepTimeoutStop("test-retire");arm();check(!g_sgSleepTimeoutWindow.active()&&timerWrites==1,"retired original cannot rearm");});
     scenario("old nonuser guard clears marker without losing240deadline",[]{arm();at(30000);g_sgLastPowerButtonSleepIntentFileTime=0;check(sgSleepTimeoutOriginalIntent()==epoch,"independent window retains original506 identity");deadline();dispatch();check(apiCalls==1&&g_sgAutomaticSleepBudget.requests()==1,"cleared old guard marker still reaches actual shared sender once");});
     scenario("different nonzero new marker vetoes old deadline",[]{arm();at(30000);g_sgLastPowerButtonSleepIntentFileTime=fixtureFileTime;deadline();check(!apiCalls&&!sgSleepRetryActive()&&!g_sgSleepTimeoutWindow.active(),"new foreign original marker stops old window");});
@@ -858,6 +924,29 @@ static unsigned runTests(){
         check(sgSleepRetryActive()&&g_sgRetryDueTick&&g_sgAutomaticSleepBudget.requests()==0,
             "entry retry starts through production admission without charging until dispatch");
     };
+    scenario("entry retry closes during button policy read without charging",[&]{
+        startEntryRetry(10);
+        const auto original=g_sgLastPowerButtonSleepIntentFileTime.load();
+        check(original!=0,"entry retry has the original human intent");
+        afterPowerRead=[original]{g_sgClosedSleepIntentFileTime=original;};
+        dispatch();
+        check(!afterPowerRead&&g_sgClosedSleepIntentFileTime==original,"policy read publishes the original closure");
+        check(!g_sgAutomaticSleepBudget.requests()&&!g_sgTask.retryAttempt,
+            "closed origin before budget does not spend a retry slot");
+        check(!apiCalls&&!sgSleepRetryActive()&&!g_sgSleepTimeoutWindow.active()&&
+            !timers.count(timeoutTimerId)&&!timers.count(retryTimerId)&&
+            g_sgInternalSleepRequest.kind==SgRetryKind::None&&aborts<=1,
+            "retire both unissued windows without an OS call or duplicate recovery");
+    });
+    scenario("entry retry permits a newer physical origin after a prior close",[&]{
+        startEntryRetry(10);
+        const auto original=g_sgLastPowerButtonSleepIntentFileTime.load();
+        check(original!=0,"the newer physical origin is present");
+        g_sgClosedSleepIntentFileTime=original-1;
+        dispatch();
+        check(apiCalls==1&&g_sgAutomaticSleepBudget.requests()==1,
+            "closing an older intent does not spend or suppress the next physical request");
+    });
     const auto sendAcceptedEntryRetry=[&]{
         startEntryRetry(10);dispatch();
         check(apiCalls==1&&g_sgTask.retryAttempt==1&&g_sgAutomaticSleepBudget.requests()==1&&
@@ -974,6 +1063,32 @@ static unsigned runTests(){
                 "late hibernate or unreadable button action must retire entry retry before Windows call");
         }
     });
+    for(const bool entryRetry:{false,true})scenario(entryRetry?"entry retry rechecks S0 after the last button action read":"timeout rechecks S0 after the last button action read",[&,entryRetry]{
+        for(const int unavailable:{0,2}){
+            reset();if(entryRetry)startEntryRetry(10);else{arm();deadline();}
+            unsigned reads=0;const unsigned finalSnapshot=entryRetry?6U:4U;
+            const std::function<void()> revoke=[&]{
+                if(++reads==finalSnapshot)liveAoAcOverride=unavailable;
+                else afterPowerRead=revoke;
+            };
+            afterLog=[&](const char* event){if(std::string(event)=="sleep-request-dispatch")afterPowerRead=revoke;};
+            dispatch();
+            check(reads==finalSnapshot&&!afterPowerRead&&modern&&capabilitiesKnown,
+                "the real capability changes at the final source snapshot, without a new admission receipt");
+            check(!apiCalls&&!sgSleepRetryActive()&&routeAttempt().at("apiCall").is_null(),
+                "lost or unreadable S0 must not send a Windows request or schedule another retry");
+            check(g_sgAutomaticSleepBudget.requests()==1,"late veto preserves the charged original budget slot");
+        }
+    });
+    scenario("manual wake during final S0 capability query still vetoes sender",[&]{
+        startEntryRetry(10);bool delivered=false;
+        afterLog=[&](const char* event){if(std::string(event)=="sleep-request-dispatch")
+            afterCapabilityRead=[&]{delivered=true;wake();};};
+        dispatch();
+        check(delivered&&!afterCapabilityRead&&capabilityReads==2,"wake arrives during the fresh S0 read, not the route snapshot");
+        check(!apiCalls&&!sgSleepRetryActive()&&routeAttempt().at("apiCall").is_null(),
+            "manual wake must retain priority without an additional timer");
+    });
     scenario("entry retry keeps same sleep action across AC DC switch",[&]{
         startEntryRetry(10);afterPrivilege=[]{acLine=0;};dispatch();
         check(apiCalls==1,"current applicable sleep action preserves original entry retry");
@@ -1017,10 +1132,55 @@ static unsigned runTests(){
                 "repeated journal failures exhaust only the original budget and retire the retry");
         });
     }
-    scenario("classic S3 does not inherit an S0 timeout retry",[]{modern=false;arm();deadline();dispatch();check(!apiCalls&&g_sgAutomaticSleepTarget==ymcc::sleeprequest::Mode::None&&!sgSleepRetryActive(),"classic capability alone cannot dispatch the original S0 timeout retry");});
-    scenario("all automatic sleep capabilities unavailable does not S4",[]{modern=classic=false;arm();deadline();dispatch();check(!apiCalls&&g_sgAutomaticSleepBudget.requests()==1&&!g_sgRetryDueTick&&!sgSleepRetryActive(),"unsupported route retires without forging a Windows failure or S4 fallback");});
+    scenario("no S0 or S3 capability cannot arm, charge or fall back to S4",[]{
+        modern=classic=false;arm();deadline();dispatch();
+        check(!timerWrites&&!apiCalls&&!g_sgAutomaticSleepBudget.requests()&&!g_sgRetryDueTick&&
+            !sgSleepRetryActive()&&!g_sgSleepTimeoutWindow.active()&&
+            g_sgAutomaticSleepTarget==ymcc::sleeprequest::Mode::None,
+            "unsupported platform exits before arming or any automatic request");
+    });
+    scenario("classic S3 does not arm an S0 timeout retry",[]{modern=false;arm();check(!timerWrites&&!powerReads&&!g_sgSleepTimeoutWindow.active(),"classic capability alone must not start the S0 timer");});
+    scenario("unknown S0 capability does not arm a timeout or fall back to S4",[]{capabilitiesKnown=false;arm();check(!timerWrites&&!powerReads&&!apiCalls&&!g_sgSleepTimeoutWindow.active()&&!g_sgAutomaticSleepBudget.requests(),"unknown capability must not spend an automatic attempt");});
+    scenario("lost S0 capability at the deadline prevents the retry handoff",[]{arm();modern=false;deadline();check(!apiCalls&&!sgSleepRetryActive()&&!g_sgSleepTimeoutWindow.active()&&!g_sgAutomaticSleepBudget.requests(),"an old original cannot dispatch once S0 support is withdrawn");});
+    scenario("reentry receipt cannot keep a revoked S0 timeout alive",[]{
+        for(const bool known:{false,true}){
+            reset();arm();at(50);
+            ++fixtureGeneration;g_sgTask.generation=fixtureGeneration;
+            const auto receipt=g_sleepPowerDispatch.window(PBT_APMSUSPEND,fixtureTick,fixtureFileTime);
+            g_sleepPowerDispatch.complete(receipt,fixtureTick);
+            sgSleepTimeoutStageReentry(fixtureGeneration,receipt);
+            check(sgSleepTimeoutReentryPending(),"valid S0 reentry is pending before revocation");
+            capabilitiesKnown=known;modern=!known;
+            check(!sgSleepTimeoutReentryPending()&&!sgSleepTimeoutDeferReentryPublication(),"revocation cannot defer publication or retain the old reentry");
+            sgSleepTimeoutStageReentry(fixtureGeneration,receipt);
+            check(!g_sgSleepTimeoutReentry.pending,"no new staged continuation without S0 support");
+            deadline();check(!timers.count(timeoutTimerId)&&!apiCalls&&!g_sgAutomaticSleepBudget.requests(),"no new timer or automatic request");
+        }
+    });
+    scenario("revoked S0 capability vetoes continuation evidence",[]{
+        for(const bool known:{false,true}){
+            reset();arm();
+            check(sgSleepTimeoutEvidenceVeto()==nullptr,"current S0 original has no evidence veto");
+            capabilitiesKnown=known;modern=!known;
+            const auto veto=sgSleepTimeoutEvidenceVeto();
+            check(veto&&std::string_view(veto)=="s0-capability-unconfirmed","a revoked S0 original cannot retain continuation evidence");
+        }
+    });
+    scenario("provisional suspend needs confirmed S0 capability",[]{
+        for(const bool known:{false,true}){
+            reset();capabilitiesKnown=known;modern=!known;
+            sgSleepTimeoutObserveSuspend();
+            check(!timerWrites&&!g_sgSleepTimeoutObservation.waiting&&!g_sgSleepTimeoutObservation.job&&!apiCalls,
+                "suspend receipt must not start an S0 observer on unknown or classic capability");
+        }
+    });
+    scenario("lost S0 capability revokes a queued timeout dispatch",[]{
+        arm();deadline();check(sgSleepRetryActive()&&g_sgRetryDueTick,"original S0 retry was queued");
+        capabilitiesKnown=false;dispatch();
+        check(!apiCalls&&!sgSleepRetryActive()&&!g_sgAutomaticSleepBudget.requests(),"expired capability cannot spend or send the queued request");
+    });
     scenario("ordinary logs independent of detail logging and IO failure",[]{throwLogEvent="sleep-timeout-armed";arm();check(g_sgSleepTimeoutWindow.waiting,"arm log failure preserves elapsed policy");throwLogEvent="sleep-timeout-due";deadline();dispatch();check(apiCalls==1,"timeout fact IO cannot grant repeat or block power");for(const auto& fact:facts)if(fact.first=="sleep-timeout-armed"||fact.first=="sleep-timeout-due")check(fact.second.at("detailLogsRequired")==false&&fact.second.at("mandatoryEvidence")==true,"ordinary timeout facts explicitly mandatory without detailed logging");});
-    scenario("power broadcast success and manual resume cancel",[]{arm();wake();sgSleepTimeoutPowerBroadcast(PBT_APMRESUMESUSPEND);check(!g_sgSleepTimeoutWindow.active(),"interactive resume retires");reset();arm();sgSleepTimeoutPowerBroadcast(PBT_APMRESUMECRITICAL);check(!g_sgSleepTimeoutWindow.active(),"critical resume retires");reset();modern=false;arm();sgSleepTimeoutPowerBroadcast(PBT_APMSUSPEND);check(!g_sgSleepTimeoutWindow.active(),"classic Windows suspend confirmation retires");});
+    scenario("power broadcast success and manual resume cancel",[]{arm();wake();sgSleepTimeoutPowerBroadcast(PBT_APMRESUMESUSPEND);check(!g_sgSleepTimeoutWindow.active(),"interactive resume retires");reset();arm();sgSleepTimeoutPowerBroadcast(PBT_APMRESUMECRITICAL);check(!g_sgSleepTimeoutWindow.active(),"critical resume retires");reset();arm();check(g_sgSleepTimeoutWindow.active(),"original S0 window was armed");modern=false;sgSleepTimeoutPowerBroadcast(PBT_APMSUSPEND);check(!g_sgSleepTimeoutWindow.active(),"classic Windows suspend confirmation retires");});
     scenario("AoAc suspend notification alone is not lowpower proof",[]{arm();sgSleepTimeoutPowerBroadcast(PBT_APMSUSPEND);check(g_sgSleepTimeoutWindow.waiting,"AoAc PBT alone keeps original elapsed fallback");deadline();sgSleepTimeoutPowerBroadcast(PBT_APMSUSPEND);check(!g_sgSleepTimeoutWindow.active(),"requested Windows suspend boundary retires");});
     scenario("policy rollback overflow and monotonic original fence",[]{ymcc::sleeptimeout::Window window;check(!window.arm(0,0)&&!window.arm(epoch,epoch-1),"invalid or backwards arm refuses");check(!window.arm((std::numeric_limits<ULONGLONG>::max)()-1,(std::numeric_limits<ULONGLONG>::max)()-1),"deadline overflow refuses");arm();fixtureFileTime=epoch-1;sgSleepTimeoutTick();check(!g_sgSleepTimeoutWindow.active()&&!apiCalls,"clock rollback cancels oneShot");});
     reset();g_sgRetrySleepTimeout=false;::captured.clear();

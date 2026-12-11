@@ -8,11 +8,12 @@ function fixture(initial: Partial<PredownloadPolicy> = {}) {
   let now = 1000000000, online = true, gameRunning = false, manifestVersion = info.version, manifestSha = info.sha256;
   let policy: PredownloadPolicy = { enabled: true, bootId: 'boot-A', lastNotifiedBoot: '', failureCount: 0, nextCheckAt: 0, ...initial };
   let current: { info: UpdateInfo | null; progress: UpdateProgressState } = { info: null, progress: { phase: 'idle' } };
-  const calls = { refresh: 0, check: 0, download: 0, cache: 0, cancel: 0, notice: 0, ack: 0, schedule: 0, noticeVersions: [] as string[] };
+  const calls = { refresh: 0, check: 0, download: 0, cache: 0, cancel: 0, notice: 0, ack: 0, schedule: 0, policyWrites: 0, noticeVersions: [] as string[] };
   const timers = new Map<number, { at: number; fn: () => void }>(); let timerId = 0;
   let hasPackage = false, checkFail = false, prepareFail = false, cacheMissing = false, noticeAvailable = true, ackFail = false;
   let pendingCheck: (() => Promise<void>) | null = null, pendingPrepare: (() => Promise<void>) | null = null;
   let powerScope = 0, publication = 1, pendingSchedule: (() => Promise<void>) | null = null, pendingNotice: (() => Promise<void>) | null = null;
+  let afterPolicyCommit: (() => void) | undefined;
   const scheduler = createUpdatePredownloadScheduler({
     now: () => now, online: () => online, canRun:()=>!gameRunning,
     capturePolicyScope: () => { const scope = powerScope; return () => scope === powerScope; },
@@ -22,7 +23,12 @@ function fixture(initial: Partial<PredownloadPolicy> = {}) {
     },
     timer: (fn, ms) => { const id = ++timerId; timers.set(id, { at: now + ms, fn }); return id; },
     clearTimer: id => { timers.delete(id as number); },
-    readPolicy: async () => ({ ...policy }), setEnabled: async enabled => ({ ...(policy = { ...policy, enabled }) }),
+    readPolicy: async () => ({ ...policy }), setEnabled: async enabled => {
+      calls.policyWrites++;
+      const saved = policy = { ...policy, enabled };
+      afterPolicyCommit?.();
+      return { ...saved };
+    },
     saveSchedule: async (failureCount, nextCheckAt) => { calls.schedule++; policy = { ...policy, failureCount, nextCheckAt }; await pendingSchedule?.(); },
     initialize: async () => {}, refresh: async () => { calls.refresh++; }, current: () => current,
     check: async () => {
@@ -65,12 +71,27 @@ function fixture(initial: Partial<PredownloadPolicy> = {}) {
     holdCheck(fn: () => Promise<void>) { pendingCheck = fn; }, holdPrepare(fn: () => Promise<void>) { pendingPrepare = fn; },
     advancePower() { ++powerScope; scheduler.wake(); },
     advancePublication() { ++publication; },
+    onPolicyCommit(fn: () => void) { afterPolicyCommit = fn; },
     holdReadyStep(step: 'schedule' | 'notice', fn: (() => Promise<void>) | null) {
       if (step === 'schedule') pendingSchedule = fn; else pendingNotice = fn;
     },
   };
 }
 const idleTimersOnly=process.argv.includes('--idle-timers');
+if (!idleTimersOnly) {
+  const f = fixture();
+  assert.equal((await f.scheduler.read()).enabled, true);
+  f.onPolicyCommit(() => f.advancePower());
+  await assert.rejects(f.scheduler.setEnabled(false), /未确认/);
+  await f.scheduler.run();
+  check('retired toggle after durable OFF reads back without replay or download', () => {
+    assert.equal(f.policy().enabled, false);
+    assert.equal(f.calls.policyWrites, 1);
+    assert.equal(f.calls.check, 0);
+    assert.equal(f.calls.download, 0);
+  });
+}
+
 if (!idleTimersOnly) {
   const f=fixture();
   let release!:()=>void, enter!:()=>void;

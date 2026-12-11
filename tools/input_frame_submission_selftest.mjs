@@ -155,7 +155,7 @@ const parts={
   UNIFIED_CONTROLLER_INPUT:bytes.get('tools/fixtures/unified_controller_input/fixture.inc').toString('utf8'),
   HARDWARE_TLS:main.match(/^static thread_local bool t_inputHostRequestHardwareRequired=false;\r?$/m)?.[0],CONTEXT:context,SNAPSHOT_TYPE:struct('InputCaptureGamepadSnapshot')+'\n'+struct('CommonControllerHidRead'),POWER_WRITER:fn('sgVirtualWriterAllowedNow'),
   COMMON_SOURCE_SCOPE:struct('CommonFrameSourceScope'),
-  ADAPTERS:[fn('inputCaptureBindStandardInput'),fn('inputHostPhysicalPublicationSourceAdmitted'),fn('inputHostFrameSubmissionSample'),current,
+  ADAPTERS:[fn('inputCaptureBindStandardInput'),...(main.includes('inputCapturePublishedReadBinding(')?['#define FRAME_HAS_STAMPED_READ_BINDING 1',fn('inputCaptureReadBindingOrdinal'),fn('inputCapturePublishedReadBinding')]:[]),fn('inputHostPhysicalPublicationSourceAdmitted'),fn('inputHostFrameSubmissionSample'),current,
     fn('inputHostFrameSubmissionNote'),fn('inputHostWindowsMotionSubmissionCurrent'),fn('inputHostFrameSharedPowerCurrent'),fn('inputHostFrameSubmissionMayIssue'),fn('inputHostFrameSubmissionRequestCurrent'),
     beforeClassifier.code.replace('inputHostFrameSubmissionSample(', 'inputHostFrameSubmissionSampleBeforeUnified(')].join('\n'),
   PERSONA:[fn('inputHostConfiguredPersona'),fn('inputHostPersona'),fn('inputHostProfileIdentityOf'),fn('inputHostProfileIdentity'),

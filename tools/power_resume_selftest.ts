@@ -178,8 +178,13 @@ await test('native commit does not wait for InputHost recovery', async () => {
     commit.includes('{"sleepBoundarySequence",receipt.boundary.sequence}') &&
     commit.includes('{"readyTicket",receipt.ticket}') &&
     commit.includes('{"originalWakeFileTime100ns",receipt.boundary.originalWakeFileTime}') &&
+    commit.includes('{"readyReceiptOrigin",receipt.originName()}') &&
     commit.indexOf('return true;') < classification,
     'only a new Ready commit journals its original receipt and the preceding classification gate state');
+  for (const origin of ['Automatic','Interactive','KernelS4']) {
+    assert(nativeSource.includes(`PowerResumeReadyReceipt::Origin::${origin}`),
+      `the Native worker must supply its ${origin} Ready receipt origin`);
+  }
   assert(!/\b(?:gamepadRecoverAfterResume|inputHostRequestPowerRearm)\s*\(/.test(receiver + commit + gate),
     'power.resumeComplete and the shared commit helper must not synchronously run gamepad/InputHost recovery');
 });

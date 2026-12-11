@@ -817,7 +817,7 @@ await check(speedCompletionCase,async()=>{
  }
  {
   const sent=[];const state={known:true,installed:true,running:true,enabled:true,selected:true,preset:'inert',output:'inert',reason:''};
-  const owner=load(src('src/bridge/fxSound.ts'),{'./ipc':{invoke:async(command,args)=>{sent.push({command,args});return {ok:true,state,copied:false,reused:false,repaired:false,reason:'Legacy normal YMCC owner'};}}},{clearTimeout:()=>{throw Error('Unexpected legacy owner timer');}});
+  const owner=load(src('src/bridge/fxSound.ts'),{'./powerLifecycleState':{captureSharedPowerPublicationPermit:()=>null},'./ipc':{invoke:async(command,args)=>{sent.push({command,args});return {ok:true,state,copied:false,reused:false,repaired:false,reason:'Legacy normal YMCC owner'};}}},{clearTimeout:()=>{throw Error('Unexpected legacy owner timer');}});
   await assert.rejects(owner.fxSound.setEnabled(true),/FXSOUND_POWER_NOT_READY/);
   const wire={powerScope:[1,0,0],powerPublicationRevision:1};
   await assert.rejects(owner.fxSound.setEnabled(true,undefined,undefined,{wire,current:()=>false}),/FXSOUND_POWER_NOT_READY/);

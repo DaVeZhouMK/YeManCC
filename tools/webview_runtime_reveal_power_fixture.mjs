@@ -8,7 +8,7 @@ function section(start, end) {
   return main.slice(a, b);
 }
 assert.match(section('case kSharedPowerStateMessage: {', 'case kSleepPowerForwardMessage:'), /reconcileRuntimeWebViewReveal\(\);/);
-assert.match(section('static void showWindowAnimated(HWND hwnd, int showCmd, bool activate,\n    const std::function<bool()>* presentationCurrent, bool* committed) {'.replace('\n', main.includes('\r\n') ? '\r\n' : '\n'), 'static void hideWindowAnimated(HWND hwnd, bool preserveRestoreIntent, const char* overlayEntrypoint) {'), /if \(!current\(\)\) return;\s+if \(committed\) \*committed = true;[\s\S]+?ShowWindow\(hwnd, showCmd\);/);
+assert.match(section('static void showWindowAnimated(HWND hwnd, int showCmd, bool activate,\n    const std::function<bool()>* presentationCurrent, bool* committed, std::uint64_t mouseSummonTicket) {'.replace('\n', main.includes('\r\n') ? '\r\n' : '\n'), 'static void hideWindowAnimated(HWND hwnd, bool preserveRestoreIntent, const char* overlayEntrypoint) {'), /if \(!current\(\)\) return;\s+if \(committed\) \*committed = true;[\s\S]+?ShowWindow\(hwnd, showCmd\);/);
 fs.writeFileSync(process.argv[2], String.raw`
 #include <Windows.h>
 #include <atomic>
@@ -45,7 +45,7 @@ static bool focusLightMayRefocus(ULONGLONG){return true;}
 static void focusClearSession(){++g_focusSessionSequence;}
 static bool replayShortcutSummonAfterRender(const std::function<bool()>* current){if(!(*current)())return false;++replays;if(revokeAfterReplay)setReady(false);return false;}
 static bool gameOverlayMainPresented(HWND){return visible;}
-static void showWindowAnimated(HWND,int,bool,const std::function<bool()>* current,bool* committed){
+static void showWindowAnimated(HWND,int,bool,const std::function<bool()>* current,bool* committed,std::uint64_t=0){
  if(blockBeforeShow)setReady(false);
  if(!(*current)())return;
  *committed=true;visible=true;++shows;

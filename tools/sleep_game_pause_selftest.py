@@ -760,11 +760,21 @@ int main(){
  ++g_sharedPowerSuspendSerial;
  assert(!commitPowerResumeGate(oldReceipt,g_sleepPowerDispatch.observedSequence(),true,false,feedbackReturn));
  assert(!hardwareWriteAllowed()&&feedbackReturn==0);
- const auto currentTicket=recordPowerResumeReady(7,capturePowerResumeBoundary(),true);
+ using ReadyOrigin=PowerResumeReadyReceipt::Origin;
+ const auto boundary=capturePowerResumeBoundary();
+ const auto currentTicket=recordPowerResumeReady(7,boundary,true,ReadyOrigin::Automatic);
  assert(currentTicket>pendingTicket);
+ assert(recordPowerResumeReady(7,boundary,true,ReadyOrigin::Interactive)==currentTicket);
+ assert(std::strcmp(readPowerResumeReady(7,currentTicket).originName(),"automatic-resume")==0);
  assert(commitPowerResumeGate(readPowerResumeReady(7,currentTicket),g_sleepPowerDispatch.observedSequence(),true,false,feedbackReturn));
  assert(hardwareWriteAllowed()&&feedbackReturn==19);
  pass("only the current worker receipt commits Ready and returns the captured feedback generation");
+ reset();g_powerLifecycle=PowerLifecycle::Resuming;
+ const auto kernelBoundary=capturePowerResumeBoundary(120);
+ const auto kernelTicket=recordPowerResumeReady(7,kernelBoundary,true,ReadyOrigin::KernelS4);
+ assert(kernelTicket&&std::strcmp(readPowerResumeReady(7,kernelTicket).originName(),"kernel-s4-107")==0);
+ assert(readPowerResumeReady(7,kernelTicket).boundary.originalWakeFileTime==120);
+ pass("Ready provenance stays with the original worker and kernel FILETIME");
  for(bool superseded:{false,true}){
   reset();g_powerLifecycle=PowerLifecycle::Resuming;g_hardwareWriteGate=false;
   g_resumeWatchdogGeneration=7;reconcilePowerResumeReady(7); // Nudge ran before the worker finished.

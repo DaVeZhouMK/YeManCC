@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import {calibrationFixtureChildEnvironment,makeFreshCalibrationFixtureOutput,reclaimOwnedFixtureScratch} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 
 // No recursion to the raw/witness runners. Only the fake-boundary binary runs;
 // real Windows/HidP declarations are checked by compilation, never execution.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sources = ['native/msi_external_gamepad_decode_windows.h',
   'tools/msi_external_gamepad_decode_selftest.cpp', 'tools/msi_external_gamepad_decode_selftest.mjs',
-  'native/msi_external_raw_receipts.h'];
+  'native/msi_external_raw_receipts.h', 'tools/fixtures/hc_reviewed_calibration/toolchain.mjs'];
 const hash = p => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const source = sources.map(p => ({ path: path.join(root, p), sha256: hash(path.join(root, p)) }));
 const header = fs.readFileSync(path.join(root, sources[0]), 'utf8');
@@ -36,19 +36,36 @@ assert(sdkVersion, 'Installed Windows SDK with x64 headers/libraries required');
 const sdkInclude = ['ucrt', 'shared', 'um'].map(p => path.join(sdkRoot, 'Include', sdkVersion, p)).join(';');
 const sdkLib = ['ucrt', 'um'].map(p => path.join(sdkRoot, 'Lib', sdkVersion, p, 'x64')).join(';');
 const retainOutput = Boolean(process.env.YMCC_MSI_DECODE_OUT);
-const out = retainOutput ? path.resolve(process.env.YMCC_MSI_DECODE_OUT) :
-  fs.mkdtempSync(path.join(os.tmpdir(), 'ymcc-msi-gamepad-decode-'));
-fs.mkdirSync(out, { recursive: true });
+const workspace = path.resolve(root, '../../..');
+assert.equal(path.relative('G:/YeManCC-Work', workspace), '', 'Run this fixture from the G workspace mainline');
+const slot = path.join(workspace, 'Temp', 'msi-gamepad-decode-scratch');
+const requested = retainOutput ? process.env.YMCC_MSI_DECODE_OUT : slot;
+const out = path.resolve(requested);
+const contains = (base, target) => {
+  const rel = path.relative(base, target);
+  return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
+};
+if (retainOutput) {
+  assert(!/[:"%<>|?*\x00-\x1f]/.test(requested.replace(/^[a-z]:[\\/]/i, '')) &&
+    !requested.split(/[\\/]/).some(part => part !== '.' && part !== '..' && /[ .]$/.test(part)),
+    'Unsupported fixture output path spelling');
+  assert(!contains(out, slot) && !contains(slot, out), 'Explicit output cannot overlap the reserved scratch slot');
+}
 const quote = text => {
   assert(!/["\r\n%]/.test(text), 'Path must be safe for cmd batch quoting');
   return `"${text}"`;
 };
-quote(sdkInclude); quote(sdkLib);
+quote(sdkInclude); quote(sdkLib); quote(vcvars); quote(out);
+makeFreshCalibrationFixtureOutput(workspace, out);
+const owned = retainOutput ? null : fs.lstatSync(out, {bigint:true});
+let childTerminal = true;
 const cpp = path.join(root, sources[1]);
 const run = (command, args, logName) => {
-  const env = { ...process.env, VSLANG: '1033' };
+  const env = { ...calibrationFixtureChildEnvironment(out), VSLANG: '1033' };
   for (const k of Object.keys(env)) if (/^(CL|_CL_|LINK|_LINK_)$/i.test(k)) delete env[k];
+  childTerminal = false;
   const p = spawnSync(command, args, { env, cwd: out, encoding: 'utf8', timeout: 120000, windowsHide: true });
+  childTerminal = Number.isInteger(p.status) && !p.signal && !p.error;
   const text = (p.stdout || '') + (p.stderr || '');
   fs.writeFileSync(path.join(out, logName), text);
   assert.ifError(p.error);
@@ -87,8 +104,7 @@ try {
   if (retainOutput) console.log(`evidenceDirectory=${out}`);
 } finally {
   if (!retainOutput) {
-    assert(path.dirname(out) === path.resolve(os.tmpdir()) && path.basename(out).startsWith('ymcc-msi-gamepad-decode-'),
-      'Cleanup stays in this test-owned temporary directory');
-    fs.rmSync(out, { recursive: true, force: true });
+    if (childTerminal) console.log('MSI decode scratch reclaimed ' + JSON.stringify(reclaimOwnedFixtureScratch(workspace, slot, owned)));
+    else console.error('MSI decode scratch retained (subprocess termination unproven): ' + slot);
   }
 }

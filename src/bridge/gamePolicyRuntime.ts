@@ -2,7 +2,7 @@ import { watch } from 'vue';
 import { performanceConsumptionSignature, normalizeHyperThreadMode, normalizeControlPowerSchemes, beginInvalidTdpRecovery, finishInvalidTdpRecovery, type InvalidTdpRecovery } from './performanceControls';
 import { isGameStatusCurrent, isCurrentGameTarget, subscribeGameTargetReadiness } from './gamedetect';
 import { powerSourceMode, powerSourceBatteryPresent } from './powerSource';
-import { detectPerformanceTemplate, detectPowerMode } from './yeman';
+import { detectPerformanceTemplate, detectPowerMode, onRtssHostReady } from './yeman';
 import { loadGlobalFrameRates, onFrameRatesChanged, dedicatedFrameRatePair, applyIndependentFrameRates } from './frameRateLimits';
 import { setFloatRtssLinked, getFloatInfo } from './autofloat';
 import { subscribeMonitorControlSnapshot, type MonitorSnapshotView } from './monitorData';
@@ -16,6 +16,7 @@ import { powerLifecycle } from './api';
 import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, onSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, sharedPowerWriteScope } from './powerLifecycleState';
 import { isQuickActionBusy } from './quickActionLock';
 import { createPowerResumeQueue } from './powerResume';
+import { getSettingsGeneration } from './settingsRepository';
 
 // Resident owner: automatic dedicated policies never depend on menu/page visibility.
 let active = false;
@@ -128,6 +129,7 @@ async function reconcile(): Promise<void> {
   if (!dirty && tdpPending && Date.now() < tdpNextCheck) return;
   return resumeQueue.run(powerGeneration, async ownerCurrent => {
   const generation = epoch;
+  const settingsAtStart = getSettingsGeneration();
   const admittedPower = getSharedPowerLifecycle();
   const admittedScope = sharedPowerWriteScope(admittedPower);
   if (!admittedScope || admittedPower?.known !== true) return;
@@ -135,7 +137,8 @@ async function reconcile(): Promise<void> {
   const admittedGeneration = powerGeneration;
   const current = () => {
     const power = getSharedPowerLifecycle();
-    return ownerCurrent() && active && !powerHeld && generation === epoch && power?.known === true && isSharedPowerLifecycleAdmitted(power) &&
+    return ownerCurrent() && active && !powerHeld && generation === epoch && getSettingsGeneration() === settingsAtStart &&
+      power?.known === true && isSharedPowerLifecycleAdmitted(power) &&
       power?.generation === admittedGeneration && power.observedNotificationSequence === admittedPower?.observedNotificationSequence &&
       power.suspendSerial === admittedPower?.suspendSerial && power.admissionRevision === admittedPower?.admissionRevision;
   };
@@ -260,19 +263,29 @@ async function reconcile(): Promise<void> {
     await reconcileTdp(bankApplied);
     if (!gameCurrent()) return;
     const frameSignature=JSON.stringify([identity,side,!!enabledEntry,frameOwner?.enabled,frames[side].fps,frames[side].lastFps]);
+    let framePending = false;
     if(frameSignature!==appliedFrames){
-      if(!await applyIndependentFrameRates(gameCurrent,frameWakeReloadPending))return;
+      // An unconfirmed apply can still have changed Global before reload failed
+      // or the owner retired. Returning to the prior preference must reconcile.
+      appliedFrames = '';
+      framePending = !await applyIndependentFrameRates(gameCurrent,frameWakeReloadPending,undefined,{
+        side, dedicated: !!enabledEntry && frameOwner?.enabled !== false, fps: frames[side].fps, lastFps: frames[side].lastFps,
+      }).catch(() => false);
       if(!gameCurrent())return;
-      frameWakeReloadPending=false;
-      appliedFrames=frameSignature;
+      // Keep the frame retry without withholding the independent core-policy update.
+      if (!framePending) {
+        frameWakeReloadPending=false;
+        appliedFrames=frameSignature;
+      }
     }
+    const retryPending = performancePending || framePending;
     if (coreSignature !== appliedCore) {
       if (coreWritePending) return;
       // Do not replay the same submitted write when IPC loses its receipt.
-      if (uncertainCore === coreSignature) { dirty = performancePending; return; }
+      if (uncertainCore === coreSignature) { dirty = retryPending; return; }
       const capabilities = await withPolicyReadSignal(detectGameCorePolicy);
       if (!capabilities) return; // failed probe is not permission to drop a lease.
-      if (coreSignature === appliedCore && gameCurrent()) { dirty = performancePending; return; }
+      if (coreSignature === appliedCore && gameCurrent()) { dirty = retryPending; return; }
       const mode = 'default';
       const hyper = capabilities.smtAvailable ? hyperIntent : 'default';
       const powerScope = sharedPowerWriteScope(admittedPower);
@@ -296,7 +309,7 @@ async function reconcile(): Promise<void> {
       if (!gameCurrent()) return;
     }
     if (!gameCurrent()) return;
-    dirty = performancePending;
+    dirty = retryPending;
   } catch {
     // Retain state and retry; never manufacture a restore from a failed read.
   } finally {
@@ -311,6 +324,11 @@ async function reconcile(): Promise<void> {
   });
 }
 function invalidate(tdp = false): void { epoch += 1; retireWork(); dirty = true; if (tdp) resetTdpChecks(); ensureRetry(); void reconcile(); }
+function requestGamePolicyFrameReconciliation(): void {
+  if (!active) return;
+  appliedFrames = '';
+  invalidate();
+}
 export function startGamePolicyRuntime(): void {
   if (active) return;
   active = true; dirty = true; powerHeld = true; powerGeneration = 0; powerNotificationSequence = undefined;
@@ -336,8 +354,15 @@ export function startGamePolicyRuntime(): void {
       () => { if (active) { appliedPerformance = ''; tdpAppliedIntent = ''; appliedCpuIntent = ''; dirty = true; ensureRetry(); } }),
     onSharedPowerLifecycle(power => {
       if (!active) return;
+      const admissionChanged = power.admissionRevision !== powerAdmissionRevision;
       const scopeChanged = power.observedNotificationSequence !== powerNotificationSequence || power.suspendSerial !== powerSuspendSerial ||
-        power.admissionRevision !== powerAdmissionRevision;
+        admissionChanged;
+      if (admissionChanged && powerAdmissionRevision !== undefined) {
+        // A denied admission can recover without a new sleep serial. The
+        // resident must ask RTSS to reconcile instead of reusing its old receipt.
+        appliedFrames = '';
+        dirty = true;
+      }
       powerNotificationSequence = power.observedNotificationSequence;
       powerSuspendSerial = power.suspendSerial;
       powerAdmissionRevision = power.admissionRevision;
@@ -374,6 +399,7 @@ export function startGamePolicyRuntime(): void {
     // without an AC/DC transition. Reuse the original bounded reconciliation.
     watch(powerSourceBatteryPresent,() => { if (followsTemplateDefaults !== false) invalidate(true); }),
     onFrameRatesChanged(() => invalidate()),
+    onRtssHostReady(requestGamePolicyFrameReconciliation),
     onGameCustomConfigChanged(() => invalidate(true)),
     onPerformanceScheduleChanged((config) => {
       const next = scheduleSignature(config);

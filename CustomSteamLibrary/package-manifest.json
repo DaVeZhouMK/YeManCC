@@ -2,7 +2,7 @@
     "schemaVersion":  2,
     "packageId":  "custom-steam-library",
     "packageType":  "green-child",
-    "packageVersion":  "0.0.46",
+    "packageVersion":  "0.0.48",
     "productName":  "Steam自定义游戏库",
     "productNameEnglish":  "Custom Steam Library",
     "entryPoint":  "CustomSteamLibrary.exe",
@@ -74,10 +74,10 @@
     "legacyPaths":  [
                         "D:\\YeMan\\Steam大屏"
                     ],
-    "generatedAt":  "2026-12-08T03:21:42.9131086+08:00",
+    "generatedAt":  "2026-12-10T19:25:03.4080704+08:00",
     "sourceBuild":  {
-                        "host":  "29d65a4f720e601a35d7b6580c481452e90f7c6c818fa719113e86db44be200c",
-                        "worker":  "31cd4effab73f63131e0562beb59882020fc3c2031e62f73f1bb7dc6ac2a4ca2",
+                        "host":  "ac2c72e222ba539b5791fef2790fa6545792056ffa246370241a07fe6e8e81ba",
+                        "worker":  "6ecb026b861c57144d5b02fe6036527eae0e0302e9573fe250686efa56d8cd84",
                         "hostSources":  [
                                             {
                                                 "path":  "CustomSteamLibrary/assets/custom-steam-library.ico",
@@ -113,11 +113,11 @@
                                             },
                                             {
                                                 "path":  "native/custom-steam-library/custom_steam_library_exclusions.h",
-                                                "sha256":  "a091dc094de8d932b18f6dee9ae799214ddbfbbcac70d63fae1f9bd6bdb8a439"
+                                                "sha256":  "fd993bac8e09cb7231676507813b0b0a97c9083a40c6725dfb1b455d21867890"
                                             },
                                             {
                                                 "path":  "native/custom-steam-library/custom_steam_library_identity_cache.h",
-                                                "sha256":  "9bf5180dbb1666b60f4996fa82a44e782d53eca67a7af7dbb8a0bf26d43f9ad9"
+                                                "sha256":  "efa254a28abe4f3689af9b3b0a2b7780829c0e461d24d8edc36b388764e3ef8e"
                                             },
                                             {
                                                 "path":  "native/custom-steam-library/custom_steam_library_inventory.h",
@@ -133,7 +133,7 @@
                                             },
                                             {
                                                 "path":  "native/custom-steam-library/custom_steam_library_logo.h",
-                                                "sha256":  "23e5f73a4eaabb9587b66001f21ba879a070f68dc95406073ef151ab5f07e76f"
+                                                "sha256":  "4089529249d28291dd582f356a957cdcd38a3c249e30e0b848dd333590d8b1bc"
                                             },
                                             {
                                                 "path":  "native/custom-steam-library/custom_steam_library_network_policy.h",
@@ -145,7 +145,7 @@
                                             },
                                             {
                                                 "path":  "native/custom-steam-library/custom_steam_library_paths.h",
-                                                "sha256":  "22986f316ec29bd1ef189591b26d082c2737f03af40fe1e011fcd6e1cb22b1ac"
+                                                "sha256":  "1f1470166801e958925ff09e38e15d346434f4f1e3641847a52525d731a6be6a"
                                             },
                                             {
                                                 "path":  "native/custom-steam-library/custom_steam_library_plan_receipt.h",
@@ -169,15 +169,19 @@
                                             },
                                             {
                                                 "path":  "native/custom-steam-library/workspace_host.cpp",
-                                                "sha256":  "aea1221243cacc97fc7a227466643374c54b19a69b5da7d857d8efe57aace4d0"
+                                                "sha256":  "24cf18b244b54373e8f0e441ecebadf51a8d5554b4b149a8873aebf3a5452980"
                                             },
                                             {
                                                 "path":  "native/custom-steam-library/workspace_host.rc",
                                                 "sha256":  "176a7500df6f3d392b69401148cd413f540624c726d6fee748cb0576f4399fca"
                                             },
                                             {
+                                                "path":  "native/custom-steam-library/workspace_sleep_power.h",
+                                                "sha256":  "fc25e454ee8dd9cb22b1f3632956966a245b295e177d48f0aff26f1c8f2ddbdb"
+                                            },
+                                            {
                                                 "path":  "native/game_application_catalog.h",
-                                                "sha256":  "4ce3873fb283af610adc6c1b532e222c2124cc270c54d96342f9675030394e17"
+                                                "sha256":  "8978a0ddcf896b3518f52028d1d171e23017291398e254640ef3e068d1e3263f"
                                             },
                                             {
                                                 "path":  "native/game_detection_blacklist_entries.h",
@@ -193,11 +197,11 @@
                                             },
                                             {
                                                 "path":  "native/library_key_feedback.h",
-                                                "sha256":  "2acc061bd11351eb9699c2715c22bfa7b2c6663bb32c6d55625cf3c2e465b4d7"
+                                                "sha256":  "d27147452d3eef7c35cb6265c215686335b44a46299d2890b21f31eb9a9b2e12"
                                             },
                                             {
                                                 "path":  "native/opti_catalog_startup.h",
-                                                "sha256":  "b2e7aa7f98e226dac7a5683c26942cdac900b301071f4b90b197860a211d3b71"
+                                                "sha256":  "b7789e4eff9635b5171f620e8b79a82fc24692aad48ee09668087d1e2493f3b7"
                                             },
                                             {
                                                 "path":  "native/power_source_channel.h",
@@ -217,19 +221,19 @@
                                             },
                                             {
                                                 "path":  "native/process_inventory.h",
-                                                "sha256":  "fdc720a60a5ca9c540dbd26e082fd030b9e346f16cf13b68ab5171b606f6bba8"
+                                                "sha256":  "3b3a69d81f3ed9ec8ae3a67bc6259eeb7bfdec8eeb3331480c8eabe627dddae1"
                                             },
                                             {
                                                 "path":  "native/shared_game_media.h",
-                                                "sha256":  "01fec3136428c65660a62a297654e39f1dfc3db8cccecb45564d458a93213854"
+                                                "sha256":  "d5dbde6de71f6c5665cd7635c247756aea9b8b36e25900ea2143e7f64c86eec1"
                                             },
                                             {
                                                 "path":  "native/shared_game_media_capacity.h",
-                                                "sha256":  "b554cd98f73979f1a4c3a9604972f7a11c67e74becf176f0b6f6445f6b079a39"
+                                                "sha256":  "2213afdfacfa2d676f1c199f9533b08d63093c0d51657374013531fc67982414"
                                             },
                                             {
                                                 "path":  "native/shared_game_media_download_queue.h",
-                                                "sha256":  "46bfe2a92b5f4e6cc47f628eb42e038a118b370342849e77d8b5e1be67de6218"
+                                                "sha256":  "1abc99c9d34482c91d78c19bbf3812fbb1e989dfd862053f7d89a42bc79b5c54"
                                             },
                                             {
                                                 "path":  "native/shared_game_media_download_resources.h",
@@ -237,7 +241,7 @@
                                             },
                                             {
                                                 "path":  "native/shared_game_media_download_worker.h",
-                                                "sha256":  "6656cedc05a7c60884af717176835e1f97b10fbae07bf673a1338f83965e97be"
+                                                "sha256":  "d74e550ecb4f681050becb795f822d651c7c9e69bc4c5ee65d4071d9cb6e24fa"
                                             },
                                             {
                                                 "path":  "native/shared_game_media_frame_probe.h",
@@ -249,7 +253,7 @@
                                             },
                                             {
                                                 "path":  "native/shared_game_media_identity_worker.h",
-                                                "sha256":  "b058692a116f0f9d8c3e5ff2dacd985ae64b1d37e7565e8dacfed1761d7cf400"
+                                                "sha256":  "e176b8dff3abd9ccee8d8ea4b90e05e848332051f3a067040cc4e4fa84e9ad35"
                                             },
                                             {
                                                 "path":  "native/shared_game_media_playback30_deadline.h",
@@ -265,11 +269,11 @@
                                             },
                                             {
                                                 "path":  "native/shared_game_media_shortcut.h",
-                                                "sha256":  "515abb2cc410ea0a35c01f2d3ab2c9cb0066dcb602c1148a6c3eae5e86c54bf8"
+                                                "sha256":  "1a96741ea6bf471ca9564584e3e2d4d627a24e29d10cd28e5d6390f64fbd7f92"
                                             },
                                             {
                                                 "path":  "native/shared_game_media_video_request.h",
-                                                "sha256":  "6745b92ae37952155d8c3e03c5ff5f2aa028dc224c332ef81998ebc5313159f8"
+                                                "sha256":  "5561d1f0124b13d962619ca25bf781e5e31057b7b31d62507b9d9fc32e116528"
                                             },
                                             {
                                                 "path":  "native/sleep_power_native_task.h",
@@ -277,27 +281,27 @@
                                             },
                                             {
                                                 "path":  "native/sleep_power_observation.h",
-                                                "sha256":  "da7b333216fc5e6f0cf0abea2667fa690cb704c9ed092d50b43534895c8f210a"
+                                                "sha256":  "a41858c08b0c573d92d5b77ddf56796248c09f338921ef8390970af64149d9e2"
                                             },
                                             {
                                                 "path":  "native/sleep_power_remote_client.h",
-                                                "sha256":  "3a50558b9a519d0a164371a943f783772351ea53d2f9a29b0ee9642aebfa4702"
+                                                "sha256":  "09a13fb5487af5761aac6bffd7140a42ca5a206dcafadd3a72b2f4fc7e3ed14b"
                                             },
                                             {
                                                 "path":  "native/sleep_power_remote_contract.h",
-                                                "sha256":  "62fd951f6800124f2c8aa1a0c583536bc9b6acd2eb74749fa7335ad844fd3c1a"
+                                                "sha256":  "fc048e8870176a581451b45a4e1633ff24b1dfc868bae0955e69e41f5df6342c"
                                             },
                                             {
                                                 "path":  "native/sleep_power_remote_provider.h",
-                                                "sha256":  "b09455767e2784a5a690f72a6d9d77c341f7760e15a199f02ce93f63df34f72a"
+                                                "sha256":  "25355c98b95189f61326e632c29cbbced1862f2bcc994187821b77e86577ceee"
                                             },
                                             {
                                                 "path":  "native/sleep_power_remote_transport.h",
-                                                "sha256":  "9a4c069d205a098362d5a149f74e04a7f74622bb1734465d2bf795b483325b49"
+                                                "sha256":  "aaffec5502b7d88ccaabd67525da637a60af0d37c1a87aad777509ce11efa4e6"
                                             },
                                             {
                                                 "path":  "native/sleep_power_revocation.h",
-                                                "sha256":  "b9a4f4d1e01bd4f01a1ed98c3a0f3cbf6fcd9667129dddc7376f27a01ecd75d3"
+                                                "sha256":  "1b9dc61594e22b64e9126fa3200af425b1110d974030f6b3adf18486735ae2ff"
                                             },
                                             {
                                                 "path":  "native/sleep_power_state.h",
@@ -325,7 +329,7 @@
                                             },
                                             {
                                                 "path":  "native/steam_listener_executor.h",
-                                                "sha256":  "7b3e01b0e0adb5c9aef4de9915b4b5fecf13285f79f82f77a2a303f6549e87e2"
+                                                "sha256":  "1269d7c9d804042801fd13645ca7f3967519758c3f421f6a11afcba7d28f7fae"
                                             },
                                             {
                                                 "path":  "native/steam_offline_mutation_gate.h",
@@ -377,7 +381,7 @@
                                             },
                                             {
                                                 "path":  "native/webview_process_efficiency.h",
-                                                "sha256":  "e455cac6940cd51633febd729ef3987c0c8e46f432e84226f5f1dbf04981019c"
+                                                "sha256":  "1a55f47d23adcbaf630de30c03a1ed9537e03dd69d1ea2a862d6584a3fc7c767"
                                             },
                                             {
                                                 "path":  "native/worker_thread_name.h",
@@ -435,7 +439,7 @@
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/custom_steam_library_logo.h",
-                                                  "sha256":  "23e5f73a4eaabb9587b66001f21ba879a070f68dc95406073ef151ab5f07e76f"
+                                                  "sha256":  "4089529249d28291dd582f356a957cdcd38a3c249e30e0b848dd333590d8b1bc"
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/custom_steam_library_network_policy.h",
@@ -447,7 +451,7 @@
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/custom_steam_library_paths.h",
-                                                  "sha256":  "22986f316ec29bd1ef189591b26d082c2737f03af40fe1e011fcd6e1cb22b1ac"
+                                                  "sha256":  "1f1470166801e958925ff09e38e15d346434f4f1e3641847a52525d731a6be6a"
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/custom_steam_library_plan_receipt.h",
@@ -467,7 +471,7 @@
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/steam_artwork_lab.cpp",
-                                                  "sha256":  "3b71dcb48508aa2343806478fa28ca3d4ca7eb2643db9b23ed1f8a03dc4f36bf"
+                                                  "sha256":  "c3022b3295b1d8950c25a333ce29dff141db35fc31c698832767ba0703b8460a"
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/steam_artwork_lab.rc",
@@ -479,7 +483,7 @@
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/workspace_sleep_power.h",
-                                                  "sha256":  "6c7f76099b131215dac61e4edf7412bb932f98cbf94dd3fb3dacecdbbd4ebb5f"
+                                                  "sha256":  "fc25e454ee8dd9cb22b1f3632956966a245b295e177d48f0aff26f1c8f2ddbdb"
                                               },
                                               {
                                                   "path":  "native/game_application_catalog.h",
@@ -495,7 +499,7 @@
                                               },
                                               {
                                                   "path":  "native/game_rule_file_guard.h",
-                                                  "sha256":  "731c24dcabbcb6dcb17364044634830bfc339571348d7439c94ba381b21259ad"
+                                                  "sha256":  "dcd2f9850ffc484f137440f1f10c0ccad7d668b7e010ecc820505c0b6c780553"
                                               },
                                               {
                                                   "path":  "native/game_rule_literal.h",
@@ -515,7 +519,7 @@
                                               },
                                               {
                                                   "path":  "native/shared_game_media.h",
-                                                  "sha256":  "4150b834be9d21023f6b2f5ea753504de7f8497df6f5df2da0fbf754cbb89600"
+                                                  "sha256":  "d5dbde6de71f6c5665cd7635c247756aea9b8b36e25900ea2143e7f64c86eec1"
                                               },
                                               {
                                                   "path":  "native/shared_game_media_capacity.h",
@@ -584,13 +588,13 @@
                       },
                       {
                           "path":  "CustomSteamLibrary.exe",
-                          "bytes":  3572736,
-                          "sha256":  "29d65a4f720e601a35d7b6580c481452e90f7c6c818fa719113e86db44be200c"
+                          "bytes":  3720192,
+                          "sha256":  "ac2c72e222ba539b5791fef2790fa6545792056ffa246370241a07fe6e8e81ba"
                       },
                       {
                           "path":  "SteamArtworkLab.exe",
-                          "bytes":  3926528,
-                          "sha256":  "31cd4effab73f63131e0562beb59882020fc3c2031e62f73f1bb7dc6ac2a4ca2"
+                          "bytes":  3928064,
+                          "sha256":  "6ecb026b861c57144d5b02fe6036527eae0e0302e9573fe250686efa56d8cd84"
                       },
                       {
                           "path":  "run-workspace.bat",
@@ -609,8 +613,8 @@
                       },
                       {
                           "path":  "workspace-ui/app.js",
-                          "bytes":  503193,
-                          "sha256":  "b4917af6b1b399a9733d6fa2b0435e3580f36698850026ba7980df47a811222a"
+                          "bytes":  517165,
+                          "sha256":  "6ca23a7a798e46cfd279b20db8caa1a96fc2fd674155f3b6daa00d30e517a5ca"
                       },
                       {
                           "path":  "workspace-ui/styles.css",

@@ -36,26 +36,51 @@ inline bool currentWithStandbyQuery(sleeppower::Reader reader,const sleeppower::
 // The Native process provides the reader and registry. A pending operation
 // retains this exact object; Ready or a newer capture cannot revive it.
 class Scope final {
+public:
+    using QualifiedEntryReader=ULONGLONG (*)() noexcept;
+private:
     const sleeppower::Reader reader_;
     const sleeppower::SharedPowerV1 power_;
     const bool keepTarget_;
+    const bool exactPublication_;
     const Use use_;
+    const QualifiedEntryReader repairEntryReader_;
+    const ULONGLONG repairEntry_;
     sleeppower::RevocationMirrors::Registration registration_;
     mutable std::atomic<bool> retired_{false};
     Scope(sleeppower::Reader reader,sleeppower::SharedPowerV1 power,bool keepTarget,Use use,
-          sleeppower::RevocationMirrors::Registration registration) noexcept
-        :reader_(reader),power_(power),keepTarget_(keepTarget),use_(use),registration_(std::move(registration)){}
-public:
-    Scope(const Scope&)=delete;Scope& operator=(const Scope&)=delete;
-    static std::shared_ptr<Scope> create(sleeppower::Reader reader,sleeppower::RevocationMirrors& mirrors,bool keepTarget,Use use=Use::Input) noexcept {
+          sleeppower::RevocationMirrors::Registration registration,bool exactPublication,
+          QualifiedEntryReader repairEntryReader,ULONGLONG repairEntry) noexcept
+        :reader_(reader),power_(power),keepTarget_(keepTarget),exactPublication_(exactPublication),use_(use),
+         repairEntryReader_(repairEntryReader),repairEntry_(repairEntry),registration_(std::move(registration)){}
+    static std::shared_ptr<Scope> createImpl(sleeppower::Reader reader,sleeppower::RevocationMirrors& mirrors,bool keepTarget,Use use,
+        const sleeppower::SharedPowerV1* expectedPublication,QualifiedEntryReader repairEntryReader,ULONGLONG repairEntry) noexcept {
         try {
             sleeppower::SharedPowerV1 power;
             if(use==Use::Input){if(!capture(reader,keepTarget,power))return {};}
             else if(!sleeppower::capturePowerObservation(reader,power)||(power.flags&sleeppower::kNotificationPending))return {};
+            if(expectedPublication&&(!sleeppower::samePowerObservation(*expectedPublication,power)||
+                expectedPublication->publicationRevision!=power.publicationRevision))return {};
             auto registration=mirrors.observeRead(reader,power);
             if(!registration||registration.cancelled()||!sleeppower::powerObservationCurrent(reader,power))return {};
-            return std::shared_ptr<Scope>(new Scope(reader,power,keepTarget,use,std::move(registration)));
+            if(expectedPublication&&!sleeppower::powerPublicationCurrent(reader,power))return {};
+            if(repairEntryReader&&repairEntryReader()!=repairEntry)return {};
+            return std::shared_ptr<Scope>(new Scope(reader,power,keepTarget,use,std::move(registration),expectedPublication!=nullptr,
+                repairEntryReader,repairEntry));
         }catch(...){return {};}
+    }
+public:
+    Scope(const Scope&)=delete;Scope& operator=(const Scope&)=delete;
+    static std::shared_ptr<Scope> create(sleeppower::Reader reader,sleeppower::RevocationMirrors& mirrors,bool keepTarget,Use use=Use::Input,
+        const sleeppower::SharedPowerV1* expectedPublication=nullptr) noexcept {
+        return createImpl(reader,mirrors,keepTarget,use,expectedPublication,nullptr,0);
+    }
+    // Only a sleep-repair ticket binds the coordinator journal. Keep its original
+    // boundary through InputHost and sensor STA without changing ordinary scopes.
+    static std::shared_ptr<Scope> createSleepRepair(sleeppower::Reader reader,sleeppower::RevocationMirrors& mirrors,
+        QualifiedEntryReader qualifiedEntryReader,ULONGLONG inspectedEntry) noexcept {
+        if(!qualifiedEntryReader)return {};
+        return createImpl(reader,mirrors,false,Use::Input,nullptr,qualifiedEntryReader,inspectedEntry);
     }
     const sleeppower::SharedPowerV1& power()const noexcept{return power_;}
     bool keepTarget()const noexcept{return keepTarget_;}
@@ -64,7 +89,9 @@ public:
     bool current()const noexcept {
         if(retired_.load(std::memory_order_acquire)||registration_.cancelled())return false;
         if((use_==Use::Lifecycle||inputAdmitted(power_,keepTarget_))&&
-           sleeppower::powerObservationCurrent(reader_,power_))return true;
+           (exactPublication_?sleeppower::powerPublicationCurrent(reader_,power_):
+                              sleeppower::powerObservationCurrent(reader_,power_))&&
+           (!repairEntryReader_||repairEntryReader_()==repairEntry_))return true;
         retired_.store(true,std::memory_order_release);return false;
     }
     // Only the original serial request/Host owner calls cancel or releases its

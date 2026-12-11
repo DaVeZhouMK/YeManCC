@@ -8,7 +8,7 @@ import {createServer} from 'node:http';
 import {monitorHudVuePlugin} from './monitor_hud_vue_build.mjs';
 const root=process.cwd(), req=createRequire(path.join(root,'package.json')), {build}=req('esbuild');
 const out=path.resolve(process.env.YMCC_MONITOR_FPS_ENTRY_OUT || path.join(root,'../../../Build/Tasks/YMCC-Steam-HUD-Probe/fps-family-entry-20261014/validation'));
-fs.mkdirSync(out,{recursive:true});
+const unitOnly=process.argv.includes('--unit-only');
 const unitBundle=await build({stdin:{contents:"export * from './src/bridge/monitorHudFpsVisibility.ts';export * from './src/bridge/monitorHudModel.ts';",resolveDir:root,loader:'ts'},bundle:true,write:false,platform:'node',format:'esm',alias:{'@':path.join(root,'src')}});
 const model=await import('data:text/javascript;base64,'+Buffer.from(unitBundle.outputFiles[0].text).toString('base64'));
 const start=1700000000000, checks=[];
@@ -48,6 +48,23 @@ run('continuous nonzero HW FPS resumes after delayed delivery without a second e
   h.gate.dispose();assert.equal(h.timers.size,0);
  }
 });
+run('Win5 export-shaped RTSS frames cannot stand in for current HWiNFO FPS or revive expired LOW',()=>{
+ const at=start+80000,limit={fpsLimit:90,fpsLimitValid:true,fpsLimitSource:'rtss-global',fpsLimitTs:at};
+ const packet={ts:at,pid:2077,processCreated:'99',fps:23.9,fpsSource:'rtss',fpsObservedAt:at,fpsValidUntil:at+5000,fpsPollPeriodMs:0,
+  fps1:-1,fps1Source:'hwinfo-presented-1percent-low',fps1ObservedAt:start,fps1ValidUntil:start+6000,fps1PollPeriodMs:3000,
+  frametime:41.968,frameTimeSource:'rtss-current-frame',frameTimeTs:at,frameTimeValidUntil:at+5000,frameTimePollPeriodMs:0,frameTimes:[41.968]};
+ const view={available:true,session:1,generation:12,seq:3063,relayEpoch:1,collectedAt:at,topActive:true,fpsActive:true,hwDown:false,top:limit,fps:packet};
+ const rtss=model.hudFromUniformSnapshot(view,at);
+ for(const key of ['fps','fps1','frametime'])assert.equal(model.hudValue(rtss,key),'—');
+ assert.equal(rtss.values.fpsLimit,90);assert(rtss.freshUntil.fpsLimit>at);
+ const hw=model.hudFromUniformSnapshot({...view,fps:{...packet,fpsSource:'hwinfo-presented',fpsPollPeriodMs:1000,fps1:21}},at);
+ assert.equal(hw.values.fps,23.9);assert.equal(hw.values.fps1,null,'a positive but expired LOW remains unavailable');
+ assert.equal(hw.values.fpsLimit,90);
+});
+if(unitOnly){
+ console.log(JSON.stringify({ok:true,unitChecks:checks.length,checks,browserRun:false}));
+}else{
+fs.mkdirSync(out,{recursive:true});
 const browserEntry=String.raw`
 import {mountMonitorHud} from './src/bridge/monitorHudRenderer.ts';
 import {createHudAgeLease} from './src/bridge/monitorHudFreshness.ts';
@@ -155,3 +172,4 @@ try{browser=await chromium.launch({headless:true,executablePath:'C:/Program File
  await page.evaluate(()=>window.__cleanup());assert.deepEqual(errors,[]);assert(browserInputsUnchanged(),'Production browser input sources changed during replay');ok=true;
 }finally{await browser?.close();await new Promise(r=>server.close(r));fs.writeFileSync(path.join(out,'FPS-FAMILY-ENTRY.json'),JSON.stringify({ok,checks,scenarios,errors,hardwareGeometry,sourceHashes:browserSourceHashes,inputsUnchanged:browserInputsUnchanged(),scope:'Production shared model, pure gate, actual Vue output renderer and inline template. Synthetic YMCC packets and deterministic clock; no hardware IO, live-game acceptance or CPU benchmark.'},null,2));}
 console.log(JSON.stringify({ok,checks:checks.length,browserScenarios:scenarios.length,out}));
+}

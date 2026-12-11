@@ -733,12 +733,18 @@ async function appearancePreferenceFeedback(page,input,expected){
     assert.deepEqual(await input(action),expected('BasicNav'));
     assert.equal(await active(target),true,`${action} must reach ${target}`);
   };
-  await page.evaluate(()=>{
+  await page.evaluate(initialVideo=>{
     const prefs=window.__fixture.appearancePreferences={writes:[],events:[]};
     window.__fixture.game=null;
-    for(const name of ['background:video-battery-pause-changed','dynamic-background:settings-changed'])
-      window.addEventListener(name,()=>prefs.events.push(name));
-  });
+    let lastVideo=initialVideo;
+    window.addEventListener('ui-settings:changed', evt=>{
+      const next=evt.detail?.videoBatteryPause;
+      if(prefs.key==='videoBatteryPause'&&typeof next==='boolean'&&next===prefs.expected&&next!==lastVideo)
+        prefs.events.push('ui-settings:videoBatteryPause');
+      if(typeof next==='boolean')lastVideo=next;
+    });
+    window.addEventListener('dynamic-background:settings-changed',()=>prefs.events.push('dynamic-background:settings-changed'));
+  }, (await video.getAttribute('aria-checked')) === 'true');
   await page.locator('.window-placement-options button').last().focus();
   await move('nav-down',floating);
   await move('back',appearance);
@@ -750,7 +756,7 @@ async function appearancePreferenceFeedback(page,input,expected){
   const wanted=[];
   for(const [key,control,event] of [
     ['floatingSummonEnabled',floating,null],
-    ['videoBatteryPause',video,'background:video-battery-pause-changed'],
+    ['videoBatteryPause',video,'ui-settings:videoBatteryPause'],
     ['dynamicBackgroundEnabled',dynamic,'dynamic-background:settings-changed'],
   ]){
     for(const mode of ['confirm','touch','reject','mismatch','roundtrip']){

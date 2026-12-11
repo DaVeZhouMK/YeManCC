@@ -4,11 +4,12 @@ Run from the YeManCC source root after the main owner confirms stable sources:
 
     node tools/legion_motion_consumer_selftest.mjs
 
-The default fresh evidence root is
-Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/LegionFamilies/ConsumerTests.
-Use --root consumer for the previous approved LegionConsumer/Tests root; an explicit
---out must be a fresh direct child of either selected approved root. No existing
-source, protocol header, test outside this fixture, UI or deployment is changed.
+The default run uses workspace `Temp`, prints a summary, and reclaims scratch on
+exit. To retain full evidence, pass `--out` with a fresh direct child of an
+approved `ControllerMotion` validation root: `LegionRuntime/Consumer` (runtime),
+`LegionFamilies/ConsumerTests` (families), or `LegionConsumer/Tests` (consumer).
+Use `--root` with `--out` to select the root explicitly. `--raw-packet-only`
+continues to require explicit output. No product or deployment is changed.
 
 extract_main.mjs copies complete exact main function definitions and structures,
 with UTF-8 byte offsets, line ranges and SHA256; the complete main byte snapshot

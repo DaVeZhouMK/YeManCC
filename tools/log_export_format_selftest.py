@@ -753,10 +753,65 @@ def jsonl_sax_source(before_header,fixture_name='log_export_jsonl_sax.inc'):
     return PRELUDE+'\n#include <cstdlib>\n#include <new>\n#include <stdexcept>\n#include <iterator>\nusing namespace ymcc::logexport;\n'+hashes+'\n'+tests
 
 
+def fan_ledger_status_source():
+    source=(ROOT/'native/main.cpp').read_text(encoding='utf-8-sig')
+    block=extract(source,'{\n                    const std::wstring ledgerDir = fan_host_state_dir() + L"\\\\logs";')
+    return PRELUDE+r'''
+#include <sstream>
+namespace fixture_fs {
+    using path = std::filesystem::path;
+    static std::error_code existsError, sizeError;
+    static bool present;
+    static int sizeCalls, hashCalls;
+    static bool exists(const std::wstring&, std::error_code& ec) { ec = existsError; return present; }
+    static std::uintmax_t file_size(const std::wstring&, std::error_code& ec) { ++sizeCalls; ec = sizeError; return 12; }
+}
+static std::wstring fan_host_state_dir() { return L"fixture"; }
+static std::string fixtureHash;
+static std::string sha256File(const std::wstring&) { ++fixture_fs::hashCalls; return fixtureHash; }
+static std::string manifestText(bool includeLedger) {
+    namespace fspath = fixture_fs;
+    std::ostringstream manifest;
+    std::vector<std::wstring> files;
+    if(includeLedger) files.push_back(L"fixture\\logs\\fan-host-fault.log");
+    PRODUCTION_LEDGER_STATUS
+    return manifest.str();
+}
+int wmain() {
+    using namespace fixture_fs;
+    auto probe=[&](const char* name, bool packed, const char* status, int sizes, int hashes) {
+        sizeCalls=hashCalls=0;
+        const auto text=manifestText(packed);
+        check(name,text.find(std::string("\nhostFaultLedgerStatus=")+status)!=std::string::npos &&
+            text.find(packed?"\nhostFaultLedgerPacked=1\n":"\nhostFaultLedgerPacked=0\n")!=std::string::npos &&
+            sizeCalls==sizes && hashCalls==hashes);
+        return text;
+    };
+    probe("confirmed-absence",false,"missing (file absent; NOT proof that no fault occurred)\n",0,0);
+    existsError={5,std::system_category()};
+    probe("existence-query-error-not-absence",false,"error:5\n",0,0);
+    probe("query-error-preserves-packing-list",true,"error:5\n",1,0);
+    existsError.clear(); present=true; sizeError={32,std::system_category()};
+    probe("size-query-error",false,"error:32\n",1,0);
+    sizeError.clear();
+    auto text=probe("hash-read-error",false,"present\n",1,1);
+    check("hash-read-error-receipt",text.find("\nhostFaultLedgerSha256=error:read-failed\n")!=std::string::npos);
+    fixtureHash=std::string(64,'a');
+    text=probe("normal-ledger-stays-packed",true,"present\n",2,1);
+    check("normal-size-and-hash-unchanged",text.find("\nhostFaultLedgerSize=12\nhostFaultLedgerSha256="+fixtureHash+"\n")!=std::string::npos);
+    unsigned failed=0; for(const auto& row:checks) failed+=!row["pass"].get<bool>();
+    std::cout<<json{{"checks",checks},{"failures",failed}}.dump()<<'\n'; return failed?3:0;
+}
+'''.replace('PRODUCTION_LEDGER_STATUS',block,1)
+
+
 def main():
  parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--output-dir',required=True,type=pathlib.Path);parser.add_argument('--baseline',type=pathlib.Path);parser.add_argument('--cost-bundle',type=pathlib.Path,help='Optional offline ZIP central-directory replay; never runs the product')
- parser.add_argument('--case',choices=['opaque-tail','jsonl-range','jsonl-sax','finite-outcomes','touchpad-recovery','mouse-shortcut-guide','mouse-hold-gate']);parser.add_argument('--opaque-before-header',type=pathlib.Path);parser.add_argument('--jsonl-before-header',type=pathlib.Path)
+ parser.add_argument('--case',choices=['opaque-tail','jsonl-range','jsonl-sax','finite-outcomes','touchpad-recovery','mouse-shortcut-guide','mouse-hold-gate','fan-ledger-status']);parser.add_argument('--opaque-before-header',type=pathlib.Path);parser.add_argument('--jsonl-before-header',type=pathlib.Path)
  args=parser.parse_args()
+ if args.case=='fan-ledger-status':
+  if args.opaque_before_header or args.jsonl_before_header or args.baseline or args.cost_bundle:parser.error('fan-ledger-status accepts only output directory')
+  return run_opaque_tail(args,fan_ledger_status_source(),'fan-ledger-status')
  if args.case=='mouse-hold-gate':
   if args.opaque_before_header or args.jsonl_before_header or args.baseline or args.cost_bundle:parser.error('mouse-hold-gate accepts only output directory')
   return run_opaque_tail(args,mouse_hold_gate_source(),'mouse-hold-gate')

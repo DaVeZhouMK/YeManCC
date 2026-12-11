@@ -43,11 +43,20 @@ static int wrongApartment=0;
 #if defined(SERIAL_OWNER_FIXTURE) || defined(SERIAL_POWER_FIXTURE) || defined(SERIAL_CONFIG_FIXTURE) || defined(SERIAL_MEDIA_FIXTURE)
 static void fixtureMayThrowEmit();
 #endif
+static std::function<void()> beforeWatchSend;
+static std::function<void(int)> afterWatchSend;
+static std::vector<int> watchTargets;
+static void fixtureWatchSend(const json& message,int id){delivered.push_back(message);watchTargets.push_back(id);if(afterWatchSend)afterWatchSend(id);}
 static void ipc_emit(const std::string& event,const json& data={}){
 #if defined(SERIAL_OWNER_FIXTURE) || defined(SERIAL_POWER_FIXTURE) || defined(SERIAL_CONFIG_FIXTURE) || defined(SERIAL_MEDIA_FIXTURE)
 fixtureMayThrowEmit();
 #endif
-if(GetCurrentThreadId()!=uiThread){++wrongApartment;return;}delivered.push_back({{"event",event},{"data",data}});}
+if(GetCurrentThreadId()!=uiThread){++wrongApartment;return;}
+ if(event=="controller.axisCalibration.changed"&&data.contains("observerId")){
+  if(beforeWatchSend)beforeWatchSend();fixtureWatchSend({{"event",event},{"data",data}},0);
+  if(afterWatchSend)fixtureWatchSend({{"event",event},{"data",data}},1);
+ }else delivered.push_back({{"event",event},{"data",data}});
+}
 static void ipc_emit_owned_gyro_telemetry(std::string event,json data){ipc_emit(event,data);}
 struct UiCostSerialScope{explicit UiCostSerialScope(const char*){}};
 #ifdef SERIAL_CONFIG_FIXTURE
@@ -165,17 +174,34 @@ static std::string fixtureLastUiCancelReason(std::size_t from){
 #endif
 
 namespace ymcc::sleeppower {
-struct SharedPowerV1 { unsigned long long generation, suspendSerial, observedNotificationSequence,publicationRevision; };
-
-// Legacy fixture does not exercise the optional exact-publication route.
-struct RevocationMirrors {struct Registration { explicit operator bool()const{return false;} bool cancelled()const{return true;} };};
-static bool samePowerRevocation(const SharedPowerV1&,const SharedPowerV1&){return false;}
+static unsigned fixtureRevocation=0;
+struct RevocationMirrors {struct Registration { unsigned captured; explicit operator bool()const{return true;} bool cancelled()const{return captured!=fixtureRevocation;} };};
 }
-static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1&){return ymcc::sleeppower::RevocationMirrors::Registration{};}
-static ymcc::sleeppower::SharedPowerV1 fixturePower{1,2,3};
+static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1&){return ymcc::sleeppower::RevocationMirrors::Registration{ymcc::sleeppower::fixtureRevocation};}
+static ymcc::sleeppower::SharedPowerV1 fixturePower=[] { ymcc::sleeppower::SharedPowerV1 power;power.generation=1;power.suspendSerial=2;power.observedNotificationSequence=3;power.publicationRevision=7;power.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;return power; }();
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& out){out=fixturePower;return true;}
 static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& s){
  return s.generation==fixturePower.generation&&s.suspendSerial==fixturePower.suspendSerial&&s.observedNotificationSequence==fixturePower.observedNotificationSequence;
+}
+static ymcc::sleeppower::SharedPowerV1 readSharedSystemPower(){return fixturePower;}
+namespace ymcc {
+static bool shortcutActionDeliveryCurrent(const std::string&,const json&,decltype(&readSharedSystemPower)){return true;}
+}
+static bool radialShortcutFeedbackDocumentCurrent(const json&){throw std::runtime_error("unexpected radial feedback");}
+static bool radialSummonDeliveryCurrent(const json&){throw std::runtime_error("unexpected radial summon");}
+struct UiCostIpcScope{explicit UiCostIpcScope(const char*){}};
+static bool g_view=true;
+struct FixtureAxisChild{bool view=true;};
+static FixtureAxisChild axisChild;
+static std::vector<std::pair<int,FixtureAxisChild*>> g_children;
+static bool ipc_post_json(int id,const json& message,const std::string&,std::optional<std::wstring>* wire,
+                         const std::function<bool()>& current){
+ if(message.at("event")!="controller.axisCalibration.changed"||!message.at("data").contains("observerId"))
+  throw std::runtime_error("unexpected IPC");
+ if(GetCurrentThreadId()!=uiThread){++wrongApartment;return false;}
+ if(wire&&!wire->has_value()){wire->emplace(L"fixture-cached-watch-wire");if(beforeWatchSend)beforeWatchSend();}
+ if(current&&!current())return false;
+ fixtureWatchSend(message,id);return true;
 }
 struct PowerWriteAdmissionRejected:std::runtime_error{using std::runtime_error::runtime_error;};
 /*PRODUCTION_POWER_SCOPE*/
@@ -189,11 +215,14 @@ static std::shared_ptr<const int> published=std::make_shared<const int>(1);
 /*PRODUCTION_CENTER_TYPE*/
 static Center center;
 static std::string watchId;
+static std::optional<PowerPolicyWriteScope> watchPower;
+static std::uint64_t watchInstance=0;
 static std::uint64_t lastWatchAt=0;
 static InputCaptureGamepadSnapshot latest;
 static json axes(const Pad& p){return{{"left",{{"x",axis(p.sThumbLX)},{"y",axis(p.sThumbLY)}}},{"right",{{"x",axis(p.sThumbRX)},{"y",axis(p.sThumbRY)}}},{"lt",p.bLeftTrigger/255.0},{"rt",p.bRightTrigger/255.0}};}
 static json snapshot(){const auto b=binding(latest,GetTickCount64());return{{"protocol","ymcc.axis-calibration.v1"},{"inputRevision",4},{"inputConfigHash","native-delivery-controlled-4"},{"config",defaults()},{"source",bindingJson(b)},{"capabilities",{{"sticks","standard-independent"},{"lt","independent-analog"},{"rt","independent-analog"},{"virtualWrite","available"},{"localWrite","unsupported"}}},{"routes",{{"virtual",{{"state","bypass"},{"reason","master-disabled"},{"appliedInputRevision",nullptr},{"appliedConfigHash",nullptr},{"source",nullptr}}},{"local",{{"state","bypass"},{"reason","master-disabled"},{"appliedInputRevision",nullptr},{"appliedConfigHash",nullptr},{"source",nullptr}}}}},{"axes",{{"raw",axes(latest.pad)},{"virtual",nullptr},{"local",nullptr}}},{"sample",{{"source",bindingJson(b)},{"readSequence",std::to_string(latest.readAttemptSequence)},{"readStartedTick",std::to_string(latest.readStartedTick)},{"readCompletedTick",std::to_string(latest.readCompletedTick)}}},{"centerSession",{{"sessionId",center.id},{"active",center.active}}}};}
 /*PRODUCTION_OBSERVE_AND_TICK*/
+/*PRODUCTION_WATCH_DELIVERY*/
 static void applySavedNotification(){const auto result=snapshot();/*PRODUCTION_APPLY_EMIT*/if(result.is_null())throw std::runtime_error("apply ACK moved away");}
 }
 // Calibration never sends the separate Steam completion tag.
@@ -472,11 +501,21 @@ int main(int argc,char** argv){
 int main(int argc,char** argv){if(argc!=2)return 2;uiThread=GetCurrentThreadId();WNDCLASSW wc{};wc.lpfnWndProc=windowProc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"AxisCalibrationDeliverySelftest";RegisterClassW(&wc);g_hwnd=CreateWindowW(wc.lpszClassName,L"",0,0,0,0,0,HWND_MESSAGE,nullptr,wc.hInstance,nullptr);if(!g_hwnd)return 3;
  using namespace axisCalibrationRuntime;
  std::vector<json> checks;auto check=[&](const char* name,bool ok){checks.push_back({{"name",name},{"pass",ok}});};
- observe({{"active",true},{"watchId","watch-A"}});workerTick(16384,-8192,128);check("worker queues without calling WebView",delivered.empty()&&wrongApartment==0);pump();check("first raw axes reach UI thread",delivered.size()==1&&delivered.back()["data"]["axes"]["raw"]["left"]["x"]>0.49);
+ auto requestWatch=[&](const char* id){return json{{"active",true},{"watchId",id},{"powerScope",{fixturePower.generation,fixturePower.suspendSerial,fixturePower.observedNotificationSequence}},{"powerPublicationRevision",fixturePower.publicationRevision}};};
+ check("missing power cannot start a watch",observe({{"active",true},{"watchId","missing"}}).value("watchId",std::string{}).empty());
+ const auto stale=requestWatch("stale");++fixturePower.publicationRevision;
+ try{observe(stale);check("stale publication cannot start a watch",false);}catch(const PowerWriteAdmissionRejected&){check("stale publication cannot start a watch",!watchActive.load());}
+ observe(requestWatch("watch-A"));workerTick(16384,-8192,128);check("worker queues without calling WebView",delivered.empty()&&wrongApartment==0);pump();check("first raw axes reach UI thread",delivered.size()==1&&delivered.back()["data"]["axes"]["raw"]["left"]["x"]>0.49);
  workerTick(-16384,8192,220);pump();check("moving stick updates next frame",delivered.size()==2&&delivered.back()["data"]["axes"]["raw"]["left"]["x"]<0);
  const auto originalEvents=delivered;
  auto count=delivered.size();foreground=false;workerTick(20000,0,0);pump();check("background stays gated",delivered.size()==count);foreground=true;
- workerTick(2000,1000,0);observe({{"active",false},{"watchId","watch-A"}});observe({{"active",true},{"watchId","watch-B"}});workerTick(3000,0,0);pump();check("queued page identity stays exact",delivered.size()==count+2&&delivered[count]["data"]["observerId"]=="watch-A"&&delivered[count+1]["data"]["observerId"]=="watch-B");
+ workerTick(2000,1000,0);observe({{"active",false},{"watchId","watch-A"}});observe(requestWatch("watch-B"));workerTick(3000,0,0);pump();check("only the replacement page receives a queued frame",delivered.size()==count+1&&delivered.back()["data"]["observerId"]=="watch-B");
+ count=delivered.size();workerTick(2000,1000,0);const auto replacement=observe(requestWatch("watch-B"));workerTick(3000,0,0);pump();check("same ID replacement excludes the previous instance",delivered.size()==count+1&&delivered.back()["data"]["observerInstance"]==replacement.at("observerInstance"));
+ count=delivered.size();workerTick(3000,0,0);++fixturePower.publicationRevision;pump();check("publication-only refresh keeps queued frame",delivered.size()==count+1);
+ count=delivered.size();workerTick(3000,0,0);++fixturePower.observedNotificationSequence;pump();check("late notification revokes the queued frame",delivered.size()==count);
+ observe({{"active",false},{"watchId","watch-B"}});check("stop needs no current permit",!watchActive.load());
+ observe(requestWatch("watch-B"));workerTick(3000,0,0);++ymcc::sleeppower::fixtureRevocation;pump();check("same-stamp sticky revocation rejects queued frame",delivered.size()==count);
+ observe(requestWatch("watch-B"));workerTick(3000,0,0);pump();check("fresh watch delivers after revocation",delivered.size()==count+1);
  count=delivered.size();observe({{"active",false},{"watchId","watch-B"}});workerTick(4000,0,0);pump();check("stopped observer sends no frames",delivered.size()==count);
  auto armCenter=[&](const char* id){auto& s=latest;s.pad={};s.readStartedTick=s.readCompletedTick=GetTickCount64();center={};center.active=true;center.id=id;center.source=binding(s,GetTickCount64());center.revision=4;center.started=GetTickCount64();center.power.emplace(json{{"powerScope",{fixturePower.generation,fixturePower.suspendSerial,fixturePower.observedNotificationSequence}}});centerActive.store(true);};
  std::thread centerWorker([&]{auto& s=latest;armCenter("center-test");for(int i=0;i<32;++i){Sleep(6);s.readAttemptSequence++;s.readStartedTick=s.readCompletedTick=GetTickCount64();tick(s);}center.started=GetTickCount64()-2201;s.readAttemptSequence++;s.readStartedTick=s.readCompletedTick=GetTickCount64();tick(s);});centerWorker.join();pump();check("center terminal crosses UI thread",delivered.size()==count+1&&delivered.back()["data"].value("ok",false)&&delivered.back()["data"]["sampleCount"]>=30&&!centerActive.load());
@@ -487,6 +526,18 @@ int main(int argc,char** argv){if(argc!=2)return 2;uiThread=GetCurrentThreadId()
   check(id,delivered.size()==count+1&&delivered.back()["data"]["sessionId"]==id&&delivered.back()["data"]["reason"]=="center-power-expired"&&!centerActive.load());
  }
  count=delivered.size();std::thread savedWorker([]{applySavedNotification();});savedWorker.join();pump();check("Apply saved notification uses same UI lane",delivered.size()==count+1);
+ count=delivered.size();observe(requestWatch("wire"));workerTick(1000,2000,0);
+ beforeWatchSend=[] {++fixturePower.observedNotificationSequence;};pump();beforeWatchSend={};
+ check("notification advance just before COM rejects old watch frame",delivered.size()==count);
+ count=delivered.size();observe(requestWatch("wire"));workerTick(1000,2000,0);
+ beforeWatchSend=[] {++fixturePower.publicationRevision;};pump();beforeWatchSend={};
+ check("diagnostic revision just before COM preserves watch frame",delivered.size()==count+1);
+ count=delivered.size();observe(requestWatch("wire"));workerTick(1000,2000,0);
+ beforeWatchSend=[] {++ymcc::sleeppower::fixtureRevocation;};pump();beforeWatchSend={};
+ check("same-stamp revocation just before COM rejects old watch frame",delivered.size()==count);
+ observe(requestWatch("wire"));workerTick(1000,2000,0);watchTargets.clear();g_children.emplace_back(1,&axisChild);
+ afterWatchSend=[&](int id){if(id==0)observe(requestWatch("wire"));};pump();afterWatchSend={};g_children.clear();
+ check("same-ID replacement during main post blocks cached wire to child",watchTargets==std::vector<int>{0});
  bool pass=wrongApartment==0;for(const auto& c:checks)pass=pass&&c["pass"].get<bool>();json report={{"pass",pass},{"wrongApartmentCalls",wrongApartment},{"uiThread",uiThread},{"checks",checks},{"frames",originalEvents},{"allEvents",delivered},{"hardwareIo",false},{"settingsWrite",false},{"actualWindowsMessagePump",true}};std::ofstream(argv[1])<<report.dump(2);DestroyWindow(g_hwnd);std::cout<<report.dump()<<std::endl;return pass?0:1;}
 
 #endif

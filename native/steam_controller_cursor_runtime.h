@@ -54,6 +54,13 @@ static bool steamClientPresent(const std::shared_ptr<const ymcc::steamsession::I
 }
 static void retirePadTicket() noexcept {padTicket.store(0,std::memory_order_release);currentTicket+=2;}
 static void stopTimer() noexcept {if(g_hwnd)KillTimer(g_hwnd,timer);retirePadTicket();}
+// A controller edge and an installed cursor belong to the original Ready
+// observation, even when the next Ready has the same physical suspend serial.
+static void retireCursorPower() noexcept {
+    stopTimer();
+    for(auto& [identity,entry]:entries)entry.budget.padSeen=false;
+    visual.restore();
+}
 static bool projectedPowerChanged=false;
 static void projectPower(const ymcc::sleeppower::SharedPowerV1& state,ULONGLONG now) noexcept {
     const bool known=state.size==sizeof(state)&&state.version==1&&state.generation&&(state.flags&ymcc::sleeppower::kKnown);
@@ -63,15 +70,17 @@ static void projectPower(const ymcc::sleeppower::SharedPowerV1& state,ULONGLONG 
     // it before a mouse veto, including while Resuming, so late Ready cannot
     // refund mouse input that already belongs to this wake.
     const bool newer=known&&state.suspendSerial>suspendSerial;
+    const bool nextReady=known&&ymcc::sleeppower::powerAdmitted(state)&&state.suspendSerial>=suspendSerial;
+    const bool revoked=wasReady&&(!nextReady||!ymcc::sleeppower::samePowerRevocation(powerScope,state));
     if(newer){
         suspendSerial=state.suspendSerial;
         for(auto& [identity,entry]:entries){
             entry.budget.reset(now);entry.wakePending=true;
             if(entry.mouseAwaitingPower)entry.budget.mouse(now);
         }
-        retirePadTicket();
+        if(!revoked)retirePadTicket();
     }
-    ready=known&&ymcc::sleeppower::powerAdmitted(state)&&state.suspendSerial>=suspendSerial;
+    ready=nextReady;
     powerScope=ready?state:ymcc::sleeppower::SharedPowerV1{};
     if(ready&&(newer||!wasReady))for(auto& [identity,entry]:entries)if(entry.wakePending){
         // Start the 60-second clock at Ready, preserving any mouse/focus veto
@@ -79,13 +88,17 @@ static void projectPower(const ymcc::sleeppower::SharedPowerV1& state,ULONGLONG 
         if(!entry.budget.mouseStopped)entry.budget.reset(now);
         entry.wakePending=false;entry.mouseAwaitingPower=false;
     }
-    projectedPowerChanged=projectedPowerChanged||newer||wasReady!=ready;
+    projectedPowerChanged=projectedPowerChanged||newer||revoked||wasReady!=ready;
+    if(revoked)retireCursorPower();
 }
 static bool refreshPower(ULONGLONG) noexcept {
     // Read only the current proof supplied by the sole publisher. A missed or
     // superseded projection closes admission; it never invents another wake.
     const bool wasReady=ready;
-    if(ready&&(!powerCurrent||!powerCurrent(powerScope)))ready=false;
+    if(ready&&(!powerCurrent||!powerCurrent(powerScope))){
+        ready=false;
+        retireCursorPower();
+    }
     const bool changed=projectedPowerChanged||wasReady!=ready;
     projectedPowerChanged=false;return changed;
 }
@@ -132,6 +145,9 @@ static void context() {
     }
     if(!ready){stopTimer();visual.restore();if(suspended){withdraw();return;}}
     const auto observation=g_gameValveObservation.load(std::memory_order_acquire);
+    if(observation&&observation->rulesEpoch!=g_gameRulesEpoch.load(std::memory_order_acquire)){
+        stopTimer();visual.restore();return; // The next published selection can reconcile.
+    }
     const auto window=GetForegroundWindow();DWORD pid=0;
     if(window)GetWindowThreadProcessId(window,&pid);
     if(!observation||observation->discoveryState!=NativeGameDiscoveryState::Complete||!pid||
@@ -180,6 +196,12 @@ static void tick() {
         observation->game.pid==pid&&pid==entry->pid&&observation->game.processCreated==entry->birth&&
         WaitForSingleObject(entry->process,0)==WAIT_TIMEOUT;
     if(!foreground){entry->budget.end();withdraw();return;}
+    if(!observation->rulesEpoch||observation->rulesEpoch!=g_gameRulesEpoch.load(std::memory_order_acquire)){
+        stopTimer();visual.restore();return;
+    }
+    const auto workPower=powerScope;
+    const auto workTicket=currentTicket;
+    const auto workWindow=gameWindow;
     if(!entry->budget.check(now)){arm(now);return;}
     ++checks;
     // No controller operation means no Steam/file query at all. The existing
@@ -234,13 +256,29 @@ static void tick() {
             if(!entry->confirmed)entry->clearSteam();
         }
     }
-    if(entry->budget.mayHide(now,foreground,entry->confirmed,enabled.load(),ready)&&powerCurrent&&powerCurrent(powerScope)&&steamAssociationCurrent(*entry)){
-        ++hideAttempts;visual.hide(gameWindow);
-        // Guard startup and User32 can run across a foreground/input change.
-        // Recheck after the write so no late result owns the desktop cursor.
-        if(current!=entry||entry->budget.mouseStopped||GetForegroundWindow()!=gameWindow||
-           !powerCurrent||!powerCurrent(powerScope)||!steamAssociationCurrent(*entry)){
-            entry->budget.end();withdraw();return;
+    const auto sameWorkPower=[&]{return ready&&ymcc::sleeppower::samePowerRevocation(workPower,powerScope)&&
+        powerCurrent&&powerCurrent(workPower);};
+    const auto hideCurrent=[&]{
+        if(current!=entry||currentTicket!=workTicket||gameWindow!=workWindow||entry->budget.mouseStopped||
+           !enabled.load()||g_exitRequested.load()||GetForegroundWindow()!=workWindow)return false;
+        const auto live=g_gameValveObservation.load(std::memory_order_acquire);
+        return live&&live->discoveryState==NativeGameDiscoveryState::Complete&&
+            live->game.pid==entry->pid&&live->game.processCreated==entry->birth&&
+            live->identityGeneration==observation->identityGeneration&&live->rulesEpoch==observation->rulesEpoch&&
+            live->rulesEpoch==g_gameRulesEpoch.load(std::memory_order_acquire)&&
+            steamAssociationCurrent(*entry)&&sameWorkPower();
+    };
+    if(entry->budget.mayHide(now,foreground,entry->confirmed,enabled.load(),ready)&&hideCurrent()){
+        ++hideAttempts;visual.hide(workWindow,hideCurrent);
+        // Guard startup and User32 can cross a revocation. Never leave an old
+        // replacement installed, and never end a successor's wake budget.
+        if(!hideCurrent()){
+            if(current==entry&&currentTicket==workTicket&&sameWorkPower()){
+                entry->budget.end();withdraw();
+            }else{
+                refreshPower(now);visual.restore();
+            }
+            return;
         }
     }else visual.restore();
     // Only a confirmed Steam association enters the long-lived state. Unknown
@@ -273,7 +311,7 @@ static void deliver(WPARAM reason,LPARAM value) {
         auto posted=ticket|padNoticePosted;
         if(ticket!=currentTicket||!padTicket.compare_exchange_strong(posted,0,std::memory_order_acq_rel))return;
         const auto now=GetTickCount64();refreshPower(now);
-        if(!current||!ready||!enabled.load()||g_exitRequested.load())return;
+        if(ticket!=currentTicket||!current||!ready||!enabled.load()||g_exitRequested.load())return;
         if(GetForegroundWindow()!=gameWindow){current->budget.end();withdraw();return;}
         current->budget.gamepad();
         arm(now);

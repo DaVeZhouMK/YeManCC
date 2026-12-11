@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import configparser
 from contextlib import ExitStack
 from copy import deepcopy
 import base64
@@ -19,7 +20,7 @@ import os
 import re
 import zipfile
 from pathlib import Path
-from ai_log_reader import iter_log_members, canonical_name, ZIP_READ_ERRORS, evidence_json_loads, COST_ARCHIVE, json_rejection_evidence, evidence_error_type
+from ai_log_reader import iter_log_members, canonical_name, ZIP_READ_ERRORS, evidence_json_loads, COST_ARCHIVE, json_rejection_evidence, evidence_error_type, checked_zip_member_bytes
 from ai_log_reader import (fan_dispatch_begin_copies_projection, fan_remote_settlement_resource_projection,
                            frontend_trace_message_projection)
 from ai_log_reader import TOUCHPAD_IDLE_CURSOR_OBSERVER_MARKER, touchpad_idle_cursor_observer_projection
@@ -51,7 +52,7 @@ from ai_log_reader import (bus_rate_sample_derived_projection, common_hid_read_e
 from ai_log_reader import monitor_inventory_failure_projection, monitor_inventory_fallback_flags_projection
 from ai_log_reader import native_ui_action_link_projection, system_xinput_disconnected_slots_projection
 from ai_log_reader import idle_counter_metadata_projection
-from ai_log_reader import win5_guide_omission_projection
+from ai_log_reader import win5_guide_omission_projection, win5_guide_read_window_projection
 from ai_log_reader import NATIVE_CONTROL_FIELDS, native_control_field_order_projection
 from ai_log_reader import (KEY_FEEDBACK_ASSET_UNAVAILABLE_EVENT, KEY_FEEDBACK_OUTPUT_FAILURE_EVENT,
                            KEY_FEEDBACK_ASSET_FAILURES_V1, is_resident_key_feedback_asset_failure,
@@ -6897,7 +6898,91 @@ def foreground_authority_failure_facts(row):
     return facts['Stage'], capability
 
 
-def foreground_configuration_return_progress(data, event, rows, export_writer):
+def _foreground_return_cache_sample(row):
+    if 'inputBoundary' not in row:return {'state':'missing'}
+    for expand in (restore_foreground_boundary_clocks, restore_foreground_boundary_read_defaults):
+        row, encoding = expand(row)
+        if encoding is not None and encoding['state'] != 'restored':
+            return {'state':'invalid-compact-cache-evidence'}
+    node=row['inputBoundary']
+    if not isinstance(node,dict) or node.get('captured') is not True:
+        return {'state':'capture-not-reported'}
+    uint64=('sampleSequence','powerGeneration','currentPowerGeneration','captureBeginTick','captureEndTick',
+            'readStartedTick','readCompletedTick','readAgeMs','identityGeneration','currentIdentityGeneration')
+    uint32=('topologyGeneration','currentTopologyGeneration','primarySlot','connectedMask')
+    if (node.get('inputSource')!='xinput' or any(node.get(k) is not True for k in ('live','readContextStable','readWindowCurrent')) or
+            not all(_control_uint(node.get(k)) for k in uint64) or not all(_control_uint(node.get(k),32) for k in uint32)):
+        return {'state':'live-current-xinput-cache-not-qualified'}
+    if not (node['sampleSequence']>0 and 0<node['readStartedTick']<=node['readCompletedTick']<=node['captureEndTick'] and
+            node['captureBeginTick']<=node['captureEndTick'] and node['readAgeMs']==node['captureEndTick']-node['readCompletedTick'] and
+            _control_uint(row.get('powerGeneration')) and
+            node['powerGeneration']==node['currentPowerGeneration']==row['powerGeneration']>0 and
+            node['topologyGeneration']==node['currentTopologyGeneration'] and
+            node['identityGeneration']==node['currentIdentityGeneration'] and
+            node['primarySlot']<4 and node['connectedMask']<16 and node['connectedMask']&(1<<node['primarySlot'])):
+        return {'state':'cache-clock-slot-or-epoch-conflict'}
+    return {'state':'reported-current-xinput-cache',**{k:node[k] for k in
+            ('inputSource','readWindowCurrent','primarySlot','connectedMask','sampleSequence','powerGeneration',
+             'topologyGeneration','identityGeneration','captureBeginTick','captureEndTick',
+             'readStartedTick','readCompletedTick','readAgeMs')}}
+
+
+def _foreground_return_capture_window(row):
+    # The capture clock brackets the snapshot access, even when the sample
+    # inside it is stale, disconnected, or from a different input source.
+    row, encoding = restore_foreground_boundary_clocks(row)
+    if encoding is not None and encoding['state'] != 'restored':
+        return 0, 0
+    node = row.get('inputBoundary')
+    if not isinstance(node, dict) or node.get('captured') is not True:
+        return 0, 0
+    begin, end = node.get('captureBeginTick'), node.get('captureEndTick')
+    return (begin, end) if _control_uint(begin) and _control_uint(end) and 0 < begin <= end else (0, 0)
+
+
+def _foreground_return_terminal_clock(row, cache, latest_wait_capture_end):
+    tick=row['helperTerminalObservedTick']
+    result=dict(scope='same terminal receipt, Native monotonic observation before cache capture; not an exit timestamp',
+                exactProcessExitTimeProven=False,gameConsumptionProven=False)
+    if not _control_uint(tick) or not tick:
+        return dict(result,state='invalid-terminal-observation-tick')
+    if not native_foreground_exit_query_record(row)['exitValueValidatedByReportedQuery']:
+        return dict(result,state='terminal-query-not-qualified')
+    # The same lease serializes wait capture before terminal observation.
+    # Equal ticks are possible at the clock's resolution.
+    if latest_wait_capture_end > tick:
+        return dict(result,state='observation-before-wait-capture-end')
+    begin, _ = _foreground_return_capture_window(row)
+    if begin and tick > begin:
+        return dict(result,state='observation-after-capture-start')
+    if cache['state']!='reported-current-xinput-cache':
+        return dict(result,state='cache-window-not-qualified')
+    state=('cache-read-started-after-native-terminal-observation' if tick<cache['readStartedTick'] else
+           'cache-read-finished-before-native-terminal-observation' if tick>cache['readCompletedTick'] else
+           'cache-window-overlaps-or-touches-observation')
+    return dict(result,state=state,observedTick=tick)
+
+
+def _foreground_return_cache_comparison(wait, terminal):
+    if wait['state']==terminal['state']=='missing':return None
+    state='cache-observations-unqualified'
+    if wait['state']==terminal['state']=='reported-current-xinput-cache':
+        if any(wait[k]!=terminal[k] for k in ('powerGeneration','topologyGeneration','identityGeneration','primarySlot','connectedMask')):
+            state='cache-context-changed'
+        elif (wait['sampleSequence']==terminal['sampleSequence'] and
+              all(wait[k]==terminal[k] for k in ('readStartedTick','readCompletedTick')) and
+              wait['captureEndTick']<=terminal['captureBeginTick']):
+            state='same-cache-sample'
+        elif (wait['sampleSequence']<terminal['sampleSequence'] and
+              wait['captureEndTick']<=terminal['readStartedTick'] and wait['readCompletedTick']<terminal['readCompletedTick']):
+            state='later-cache-read-at-terminal-receipt'
+        else:state='cache-order-unverified'
+    return {'state':state,'wait':wait,'terminal':terminal,'afterHelperExitProven':False,
+            'physicalIdentityOrGameConsumptionProven':False,
+            'scope':'same-member exact attempt; cached canonical reads, not an independently timed helper exit or external input receipt'}
+
+
+def foreground_configuration_return_progress(data, event, rows, export_writer, *, admission_rows=None):
     """Track reported return and subsequent observations, not a full restore proof."""
     edges, counts = {}, collections.Counter()
     limit = 1024
@@ -6906,9 +6991,34 @@ def foreground_configuration_return_progress(data, event, rows, export_writer):
         'restored-config': 'configuration-only-power-transition',
         'restored-old-config': 'old-root-no-longer-current',
     }
+    def attempt_edge(row):
+        value = row.get('refreshAttemptEdge')
+        return value if _control_uint(value) and value > 0 else None
+
+    def pending_wait_status(row, *, legacy=False):
+        # Older retained waits may omit the status, but explicit contradictions
+        # are never equivalent to an omitted field.
+        code=row.get('helperExitCode', 259 if legacy else None)
+        return (row.get('helperPending', True if legacy else None) is True and
+                _control_uint(code,32) and code == 259 and row.get('cycleAccepted', False) is False and
+                row.get('helperFailure', '') == '' and
+                native_foreground_exit_query_record(row)['state'] in ('missing', 'reported-not-attempted'))
+
+    def pending_attempt(row):
+        if not pending_wait_status(row):
+            return None
+        attempt = foreground_refresh_attempt(row, terminal=False)
+        edge = attempt_edge(row)
+        return (attempt, edge) if attempt is not None and edge is not None else None
+
+    def observe_wait_capture(item, row, span):
+        _, end = _foreground_return_capture_window(row)
+        if end > item['latestWaitCaptureEnd']:
+            item['latestWaitCaptureEnd'] = end
+            item['latestWaitCaptureSpan'] = span
+
     for line, row, start, end in _native_low_row_spans(data, rows):
-        if (row.get('event') != event or row.get('configurationReturned') is not True or
-                _native_low_writer_bucket(row, export_writer) != 'export-writer'):
+        if (row.get('event') != event or _native_low_writer_bucket(row, export_writer) != 'export-writer'):
             continue
         generation, edge, root = (row.get(key) for key in ('powerGeneration', 'edge', 'sourceRoot'))
         if not (_control_uint(generation) and generation and _control_uint(edge) and edge and
@@ -6917,15 +7027,72 @@ def foreground_configuration_return_progress(data, event, rows, export_writer):
         phase, reason = row.get('phase'), row.get('reason')
         key = generation, edge, root
         span = (line, start, end)
+        observed = edges.get(key)
+        if phase == 'restore-wait' and reason == 'port-refresh-pending' and observed and 'close' not in observed:
+            handoff = observed.get('handoff')
+            if handoff is not None and 'firstWait' not in handoff:
+                # A contradictory first same-lease wait must not be bypassed by a retry.
+                handoff['firstWait'] = None
+                if (row.get('configurationReturned') is True and row.get('cycleForRestore') is True and
+                        row.get('refreshSeriesActive') is True and 'foregroundWaitRepeat' not in row and
+                        _control_uint(row.get('refreshTargetIndex')) and row['refreshTargetIndex'] == 1 and
+                        _control_uint(row.get('refreshTargetCount')) and row['refreshTargetCount'] > 0 and
+                        (pending := pending_attempt(row)) is not None):
+                    handoff['firstWait'] = (pending, span)
+        # Do not filter a conflicting terminal claim out before checking uniqueness.
+        if (observed and 'close' not in observed and reason == 'same-helper-terminal-receipt' and
+                (handoff := observed.get('handoff')) is not None):
+            writer = row.get('nativeRefreshWriter')
+            old_attempt, old_edge = handoff['isolation']
+            if isinstance(writer, dict) and writer.get('attemptId') == old_attempt[0]:
+                _, validated = native_foreground_lane_state(event, row)
+                terminal = (span, row['helperExitCode']) if (
+                    'isolationTerminal' not in handoff and row.get('configurationReturned') is True and
+                    row.get('cycleForRestore') is False and
+                    attempt_edge(row) == old_edge and foreground_refresh_attempt(row, terminal=True) == old_attempt and
+                    validated and native_foreground_exit_query_record(row)['exitValueValidatedByReportedQuery']) else None
+                handoff['isolationTerminal'] = terminal
+        if reason == 'same-helper-terminal-receipt':
+            if observed is None or 'close' in observed:
+                continue
+            outcome, validated = native_foreground_lane_state(event, row)
+            target = row.get('refreshTargetIndex'), row.get('refreshTargetCount')
+            attempt = (foreground_refresh_attempt(row, terminal=True)
+                       if all(type(part) is int for part in target) else None)
+            item = observed['attempts'].get((*target, attempt)) if attempt is not None else None
+            qualified = (validated and all(type(part) is int for part in target) and
+                         row.get('configurationReturned') is True and row.get('cycleForRestore') is True)
+            if item is not None:
+                # An exact settled writer/target claiming a terminal consumes
+                # uniqueness even if its flags, result or query are contradictory.
+                item['edgeReported'] |= 'refreshAttemptEdge' in row
+                if qualified and item['terminal'] is None:
+                    item['terminal'] = outcome, span
+                    item['terminalEdge'] = attempt_edge(row)
+                    item['terminalCache'] = _foreground_return_cache_sample(row)
+                    if 'helperTerminalObservedTick' in row:
+                        item['terminalClock'] = _foreground_return_terminal_clock(
+                            row,item['terminalCache'],item['latestWaitCaptureEnd'])
+                else:
+                    item['terminal'] = 'ambiguous', None
+            elif qualified:
+                observed['unpairedTerminal'] = True
+            if (item is not None and 'waitStatusConflict' not in item and
+                    attempt == observed.get('attempt') and target == observed['target']):
+                observed['helper'] = item['terminal']
+            continue  # A helper terminal claim is never the lease's restore close.
+        if row.get('configurationReturned') is not True:
+            continue
         if phase == 'config-returned':
             if key in edges:
                 edges[key]['ambiguous'] = True
             elif len(edges) < limit:
-                edges[key] = dict(configurationReturn=span, attempts={}, reportedTargetCount=None)
+                observed = edges[key] = dict(configurationReturn=span, attempts={}, reportedTargetCount=None)
+                if row.get('cycleForRestore') is False and (pending := pending_attempt(row)) is not None:
+                    observed['handoff'] = dict(isolation=pending)
             else:
                 counts['return-rows-beyond-edge-limit'] += 1
             continue
-        observed = edges.get(key)
         if observed is None:
             continue
         if isinstance(phase, str) and phase in terminal_phases:
@@ -6938,9 +7105,25 @@ def foreground_configuration_return_progress(data, event, rows, export_writer):
             else:
                 observed['close'] = terminal_phases[phase], span
             continue
-        if 'close' in observed or row.get('cycleForRestore') is not True:
+        if 'close' in observed:
             continue
-        if (phase == 'restore-wait' and reason == 'port-refresh-pending' and
+        if row.get('cycleForRestore') is not True:
+            continue
+        if (phase == 'restore-wait' and reason == 'same-cycle-helper-still-live' and
+                row.get('refreshSeriesActive') is True):
+            # A live repeat cannot establish a launch or replace the first wait.
+            # Check its identity before deciding whether status or clock agrees.
+            attempt = foreground_refresh_attempt(row, terminal=False)
+            edge_value = attempt_edge(row)
+            index, total = row.get('refreshTargetIndex'), row.get('refreshTargetCount')
+            if attempt is not None and edge_value is not None and _control_uint(index) and _control_uint(total):
+                item = observed['attempts'].get((index, total, attempt))
+                if item is not None and item['terminal'] is None and item['waitEdge'] == edge_value:
+                    if not pending_wait_status(row, legacy=True):
+                        item.setdefault('waitStatusConflict', span)
+                    elif 'waitStatusConflict' not in item and pending_wait_status(row):
+                        observe_wait_capture(item, row, span)
+        elif (phase == 'restore-wait' and reason == 'port-refresh-pending' and
                 row.get('refreshSeriesActive') is True and 'foregroundWaitRepeat' not in row):
             index, total = row.get('refreshTargetIndex'), row.get('refreshTargetCount')
             if _control_uint(index) and _control_uint(total) and 0 <= index <= total and total > 0:
@@ -6954,23 +7137,29 @@ def foreground_configuration_return_progress(data, event, rows, export_writer):
                 attempt_key = (index, total, attempt)
                 if not index or attempt is None:
                     observed['unverifiedWait'] = True
-                elif attempt_key not in observed['attempts']:
-                    if len(observed['attempts']) < 64:
-                        observed['attempts'][attempt_key] = dict(wait=span, terminal=None)
+                else:
+                    item = observed['attempts'].get(attempt_key)
+                    edge_value = attempt_edge(row)
+                    status_ok = pending_wait_status(row, legacy=True)
+                    if item is not None:
+                        # Repeated waits are not extra attempts and must agree
+                        # before certifying the edge of this exact writer.
+                        item['edgeReported'] |= 'refreshAttemptEdge' in row
+                        if item['waitEdge'] != edge_value:
+                            item['waitEdgeConflict'] = True
+                        if not status_ok:
+                            item.setdefault('waitStatusConflict', span)
+                        if (item['terminal'] is None and not item.get('waitEdgeConflict') and
+                                'waitStatusConflict' not in item):
+                            observe_wait_capture(item, row, span)
+                    elif len(observed['attempts']) < 64:
+                        sample = _foreground_return_cache_sample(row)
+                        observed['attempts'][attempt_key] = dict(wait=span, terminal=None,
+                            waitEdge=edge_value, edgeReported='refreshAttemptEdge' in row,
+                            waitCache=sample, latestWaitCaptureEnd=_foreground_return_capture_window(row)[1], latestWaitCaptureSpan=span,
+                            **({} if status_ok else {'waitStatusConflict':span}))
                     else:
                         observed['attemptLimitReached'] = True
-        elif phase in ('refresh-completed', 'refresh-failed') and reason == 'same-helper-terminal-receipt':
-            outcome, validated = native_foreground_lane_state(event, row)
-            target = row.get('refreshTargetIndex'), row.get('refreshTargetCount')
-            if validated and all(type(part) is int for part in target):
-                attempt = foreground_refresh_attempt(row, terminal=True)
-                series_attempt = observed['attempts'].get((*target, attempt)) if attempt is not None else None
-                if series_attempt is not None:
-                    series_attempt['terminal'] = ((outcome, span) if series_attempt['terminal'] is None else ('ambiguous', None))
-                else:
-                    observed['unpairedTerminal'] = True
-                if attempt is not None and attempt == observed.get('attempt') and target == observed['target']:
-                    observed['helper'] = (outcome, span) if observed.get('helper') is None else ('ambiguous', None)
 
     if not edges and not counts:
         return None
@@ -6980,28 +7169,119 @@ def foreground_configuration_return_progress(data, event, rows, export_writer):
         return dict(line=line, byteOffset=start, byteLength=end-start,
                     rawLineSha256=hashlib.sha256(memoryview(data)[start:end]).hexdigest())
 
-    def series_view(observed):
+    def handoff_view(observed):
+        handoff = observed.get('handoff')
+        if not handoff or not handoff.get('firstWait') or not handoff.get('isolationTerminal'):
+            return None
+        (new_attempt, new_edge), wait = handoff['firstWait']
+        old_attempt, old_edge = handoff['isolation']
+        terminal, code = handoff['isolationTerminal']
+        if not (terminal[0] < wait[0] and old_edge < new_edge and
+                old_attempt[0] != new_attempt[0] and old_attempt[2] != new_attempt[2]):
+            return None
+        return dict(state='reported-isolation-terminal-before-distinct-return-wait',
+                    configurationReturnedWhileIsolationPending=witness(observed['configurationReturn']),
+                    isolationTerminal=witness(terminal), firstReturnWait=witness(wait),
+                    isolationHelperAttempt=list(old_attempt), returnHelperAttempt=list(new_attempt),
+                    isolationRefreshAttemptEdge=old_edge, returnRefreshAttemptEdge=new_edge, isolationExitCode=code,
+                    physicalReturnProven=False, causationProven=False,
+                    scope='retained same-member writer receipts in line order; not proof of the first actual attempt, '
+                          'physical return, or game input consumption')
+
+    def matched_edge(item):
+        terminal = item['terminal']
+        edge = item['waitEdge']
+        return edge if (edge is not None and not item.get('waitEdgeConflict') and 'waitStatusConflict' not in item and
+                        terminal and terminal[1] is not None and item.get('terminalEdge') == edge) else None
+
+    # Use only the same retained member and exact reported attempt edge. The
+    # ownership lease edge and nearby presentation events are not substitutes.
+    markers = {}
+    if admission_rows is not None:
+        wanted = {(generation, edge) for (generation, _, _), observed in edges.items()
+                  if not observed.get('ambiguous') for item in observed['attempts'].values()
+                  if (edge := matched_edge(item)) is not None}
+        if wanted:
+            for line, row, start, end in _native_low_row_spans(data, admission_rows):
+                if (row.get('event') != ADMISSION_EVENT or row.get('phase') != 'overlay-edge' or
+                        _native_low_writer_bucket(row, export_writer) != 'export-writer' or
+                        admission_row_kind(row) != 'overlay-edge'):
+                    continue
+                power = row.get('powerGeneration')
+                key = row['isolationPower'], row['edge']
+                if not _control_uint(power) or power != key[0] or key not in wanted:
+                    continue
+                if key in markers:
+                    markers[key] = None  # More than one retained producer mark is not a unique anchor.
+                else:
+                    markers[key] = (row['summonGeneration'], row['uiOutputOwnedAtEdge'], (line, start, end))
+
+    def overlay_context(generation, edge, wait):
+        key = generation, edge
+        context = dict(state='no-exact-overlay-marker-in-member', retryCauseProven=False)
+        if key not in markers:
+            return context
+        marker = markers[key]
+        if marker is None:
+            context['state'] = 'ambiguous-markers'
+        else:
+            summon, owned, span = marker
+            context.update(state='prior-exact-overlay-edge' if span[0] < wait[0] else 'matching-marker-after-wait',
+                           marker=witness(span), summonGeneration=summon, uiOutputOwnedAtEdge=owned)
+        return context
+
+    def attempt_view(index, count, attempt, item, generation):
+        row = dict(targetIndex=index, reportedTargetCount=count, helperAttempt=list(attempt), wait=witness(item['wait']),
+                   terminal=witness(item['terminal'][1]) if item['terminal'] and item['terminal'][1] else None,
+                   outcome=item['terminal'][0] if item['terminal'] else 'terminal-not-observed')
+        if 'waitStatusConflict' in item:
+            row['conflictingWaitStatusV1']=witness(item['waitStatusConflict'])
+        elif row['terminal'] is not None:
+            cache=_foreground_return_cache_comparison(item['waitCache'],item['terminalCache'])
+            if cache is not None:row['canonicalCacheComparison']=cache
+        edge = matched_edge(item)
+        if edge is not None:
+            row['refreshAttemptEdge'] = edge
+            if 'terminalClock' in item:
+                clock = item['terminalClock']
+                if clock['state'] == 'observation-before-wait-capture-end':
+                    clock = dict(clock, conflictingWaitCapture=witness(item['latestWaitCaptureSpan']))
+                row['terminalObservationClockV1'] = clock
+            if admission_rows is not None:
+                row['overlayEdgeContext'] = overlay_context(generation, edge, item['wait'])
+        return row
+
+    def series_view(observed, generation):
         attempts = observed['attempts']
         total = observed['reportedTargetCount']
         target_counts = collections.Counter(index for index, _, _ in attempts)
         outcomes = collections.Counter(item['terminal'][0] if item['terminal'] else 'terminal-not-observed'
                                        for item in attempts.values())
-        conflicted = observed.get('targetCountConflict') or any(count > 1 for count in target_counts.values()) or outcomes['ambiguous']
+        conflicted = (observed.get('targetCountConflict') or any(count > 1 for count in target_counts.values()) or
+                      outcomes['ambiguous'] or any('waitStatusConflict' in item for item in attempts.values()))
         limited = observed.get('attemptLimitReached', False)
         all_linked = (not conflicted and not limited and not observed.get('unverifiedWait') and
                       not observed.get('unpairedTerminal') and
                       len(target_counts) == total and not outcomes['terminal-not-observed'])
+        by_edge = collections.Counter(edge for item in attempts.values() if (edge := matched_edge(item)) is not None)
+        target_edges = collections.Counter((index, edge) for (index, _, _), item in attempts.items()
+                                           if (edge := matched_edge(item)) is not None)
+        edge_evidence = (dict(matchedTerminalAttemptsByEdge={str(edge): count for edge, count in sorted(by_edge.items())},
+                              sameEdgeRepeatedTargetGroups=sum(count > 1 for count in target_edges.values()),
+                              attemptsWithUnverifiedEdge=len(attempts)-sum(by_edge.values()),
+                              retryCauseProven=False, scope='reported attempt edge on exact same-member wait and terminal; '
+                              'counts retained matched attempts, not retry cadence or complete coverage')
+                         if any(item['edgeReported'] for item in attempts.values()) else None)
         return dict(state='conflicting-or-repeated-target-evidence' if conflicted else
                           'all-reported-targets-have-matched-terminals' if all_linked else 'incomplete-target-evidence',
                     reportedTargetCount=None if observed.get('targetCountConflict') else total,
                     matchedAttemptOutcomes=dict(outcomes), attemptLimitReached=limited,
                     unverifiedWaitObserved=observed.get('unverifiedWait', False),
                     unpairedTerminalObserved=observed.get('unpairedTerminal', False),
-                    attempts=[dict(targetIndex=index, reportedTargetCount=count, helperAttempt=list(attempt), wait=witness(item['wait']),
-                                   terminal=witness(item['terminal'][1]) if item['terminal'] and item['terminal'][1] else None,
-                                   outcome=item['terminal'][0] if item['terminal'] else 'terminal-not-observed')
+                    attempts=[attempt_view(index, count, attempt, item, generation)
                               for (index, count, attempt), item in list(attempts.items())[:8]],
-                    attemptsOmitted=max(0, len(attempts)-8))
+                    attemptsOmitted=max(0, len(attempts)-8),
+                    **({'attemptEdgeEvidence': edge_evidence} if edge_evidence is not None else {}))
 
     states, examples = collections.Counter(), collections.deque(maxlen=16)
     for (generation, edge, root), observed in edges.items():
@@ -7015,9 +7295,11 @@ def foreground_configuration_return_progress(data, event, rows, export_writer):
         row = dict(powerGeneration=generation, edge=edge, sourceRoot=root, state=state,
                    configurationReturn=witness(observed['configurationReturn']))
         if state != 'ambiguous-edge-observations':
+            if (handoff := handoff_view(observed)) is not None:
+                row['isolationToReturnHandoffV1'] = handoff
             if 'lastWait' in observed:
                 row['lastPortWait'] = witness(observed['lastWait'])
-                row['portRefreshSeriesEvidence'] = series_view(observed)
+                row['portRefreshSeriesEvidence'] = series_view(observed, generation)
                 if observed.get('helper') is not None:
                     outcome, span = observed['helper']
                     row['lastPortWaitHelper'] = dict(outcome=outcome, terminal=witness(span) if span else None)
@@ -7028,6 +7310,175 @@ def foreground_configuration_return_progress(data, event, rows, export_writer):
                 rows=rows, edgesOmitted=len(edges)-len(rows), returnRowsBeyondEdgeLimit=counts['return-rows-beyond-edge-limit'],
                 scope='one root Native member occurrence; exact reported writer, power, edge and source root; '
                       'matches retained waits to helper terminals; target coverage is not proof of current port or game input')
+
+
+WIN5_GUIDE_RAW_LOCATION_LIMIT = 2048
+
+
+def _win5_guide_raw_locations(data, rows, name, occurrence, archive_sha, writer, budget):
+    """Index bounded retained Guide byte spans without keeping member data or reopening the ZIP."""
+    if writer is None or budget <= 0:
+        return {}, 0
+    refs = []
+    for line, row in rows:
+        if row.get('event') == 'win5-menu-guide-read' and _native_low_writer_bucket(row, writer) == 'export-writer':
+            refs.append({'line': line})
+            if len(refs) == budget:
+                break
+    locations = _selected_physical_row_locations(data, refs, name, occurrence, archive_sha)
+    for loc in locations.values():
+        loc['spanIncludesLf'] = data[loc['byteOffset']+loc['byteLength']-1] == 10
+    return locations, len(refs)
+
+
+def win5_return_slot_context(files, members):
+    """Bracket retained return receipts with nearby independent slot diagnostics.
+
+    Brackets surround the full interval from the earlier of canonical read
+    start and cache capture start through cache capture end. The 5s bound is
+    for presentation, not a slot lifetime guarantee or a same-read join.
+    """
+    limit, window = 64, 5000
+    targets=collections.defaultdict(list); omitted=0; total=0
+    for file in files:
+        if not NATIVE_LOW_ROOT_MEMBER.fullmatch(file.get('file','')) or file.get('containerOnly'):continue
+        progress=file.get('nativeForegroundConfigurationReturnProgress',{}).get('native-foreground-isolation',{})
+        writer=progress.get('reportedExportWriter')
+        if writer is None:continue
+        for row in progress.get('rows',()):
+            for attempt in row.get('portRefreshSeriesEvidence',{}).get('attempts',()):
+                sample=attempt.get('canonicalCacheComparison',{}).get('terminal',{})
+                if (sample.get('state')!='reported-current-xinput-cache' or
+                        attempt.get('outcome')!='reported-nonzero-exit' or 'refreshAttemptEdge' not in attempt):continue
+                if total>=limit:
+                    omitted+=1;continue
+                key=writer['writerPid'],writer['writerProcessCreation100ns']
+                ref={'file':file['file'],'archiveEntryOccurrence':file.get('archiveEntryOccurrence'),
+                     **attempt['terminal'],'refreshAttemptEdge':attempt['refreshAttemptEdge']}
+                if 'terminalObservationClockV1' in attempt:
+                    ref['terminalObservationClockV1']=attempt['terminalObservationClockV1']
+                targets[key].append((ref,row['sourceRoot'],sample,{}));total+=1
+    raw_locations={}
+    for name,rows,meta in members:
+        if not targets:break
+        if not NATIVE_DETAIL_ROOT_MEMBER.fullmatch(name) or meta.get('containerOnly') or 'container' in meta:continue
+        if locations:=meta.get('win5GuideRawLocations'):
+            raw_locations[name,meta.get('archiveEntryOccurrence')]=locations
+        for line,row in rows:
+            if not isinstance(row,dict) or row.get('event')!='win5-menu-guide-read':continue
+            pid,birth=row.get('pid'),row.get('writerProcessCreation100ns')
+            if not _control_uint(pid,32) or type(birth) is not str:continue
+            for _,_,sample,nearest in targets.get((pid,birth),()):
+                read_id=row.get('canonicalReadAttemptSequence')
+                if _control_uint(read_id) and read_id and read_id==sample['sampleSequence']:
+                    # Record duplicates before any clock/path validation. Never pick a prettier copy.
+                    nearest['sameRead']=(0,None if 'sameRead' in nearest else
+                                         (name[:160],meta.get('archiveEntryOccurrence'),line,row))
+                    continue  # This is not an independent neighboring read.
+                start,end=row.get('readStartedTick'),row.get('observedTick')
+                if not (_control_uint(start) and _control_uint(end) and 0<start<=end):continue
+                # A Guide offer can happen before capture, inside the very read
+                # that produced this cache. Without its ID, it isn't a distinct witness.
+                boundary_start=min(sample['readStartedTick'],sample['captureBeginTick'])
+                if end<boundary_start:side, distance='before',boundary_start-end
+                elif start>sample['captureEndTick']:side,distance='after',start-sample['captureEndTick']
+                else:side,distance='overlapping',0
+                if distance>window:continue
+                prior=nearest.get(side)
+                if prior is None or distance<prior[0]:
+                    nearest[side]=(distance,(name[:160],meta.get('archiveEntryOccurrence'),line,row))
+                elif distance==prior[0]:nearest[side]=(distance,None)  # Never prefer one equal-distance witness.
+
+    def explain(record, root, sample, *, same_read=False):
+        if record is None:return {'state':'not-observed'}
+        distance, found=record
+        if found is None:return {'state':'ambiguous-read-attempt' if same_read else 'ambiguous-nearest'}
+        name,occurrence,line,raw=found
+        evidence={'file':name,'archiveEntryOccurrence':occurrence,'line':line}
+        if loc:=raw_locations.get((name,occurrence),{}).get(line):
+            evidence['rawLineLocationV1']=loc
+        if same_read:
+            evidence['sampleSequence']=sample['sampleSequence']
+            start,end=raw.get('readStartedTick'),raw.get('observedTick')
+            if not (_control_uint(start) and _control_uint(end) and
+                    start==sample['readStartedTick']<=end<=sample['readCompletedTick']):
+                return {**evidence,'state':'read-window-mismatch'}
+        else:
+            evidence['distanceMs']=distance
+            read_id=raw.get('canonicalReadAttemptSequence')
+            if 'canonicalReadAttemptSequence' in raw:
+                if not (_control_uint(read_id) and read_id):
+                    return {**evidence,'state':'invalid-explicit-read-attempt'}
+                evidence['canonicalReadAttemptSequence']=read_id
+        window_projection=win5_guide_read_window_projection(raw)
+        if window_projection is not None:
+            valid_window=window_projection['state']=='restored'
+        elif 'readWindowMs' in raw or 'embeddedMenuVerified' in raw:
+            duration=raw.get('readWindowMs')
+            valid_window=(_control_uint(duration) and type(raw.get('embeddedMenuVerified')) is bool and
+                          duration==raw['observedTick']-raw['readStartedTick'])
+        else:
+            valid_window=True  # Legacy tick-only evidence may still qualify.
+        if not valid_window:
+            return {**evidence,'state':'read-window-encoding-mismatch'}
+        row,compact=restore_win5_guide_slot_defaults(raw)
+        slot=sample['primarySlot']; slots=row.get('slots');cache=row.get('selectedPhysicalCache')
+        if (compact not in (None,'restored') or type(row.get('schema')) is not int or row['schema']!=1 or
+                row.get('readEpochsStable') is not True or row.get('effectiveInputSource')!='xinput' or
+                row.get('configuredPersona')!='disabled' or not _control_uint(row.get('sequence')) or not row['sequence'] or
+                not _control_uint(row.get('xinputSelectedSlot'),32) or row['xinputSelectedSlot']!=slot or
+                any(not _control_uint(row.get(k)) or row[k]!=sample[f] for k,f in
+                    (('readPower','powerGeneration'),('readTopology','topologyGeneration'),('readIdentity','identityGeneration'))) or
+                not isinstance(slots,list) or len(slots)!=4 or not isinstance(slots[slot],dict) or
+                not isinstance(cache,dict)):
+            return {**evidence,'state':'scope-or-encoding-mismatch'}
+        item=slots[slot];path=item.get('slotPhysicalPath');cached_path=cache.get('xusbPath');cached_root=cache.get('root')
+        if (not _control_uint(item.get('slot'),32) or item['slot']!=slot or item.get('admitted') is not True or
+                item.get('classifiedVirtual') is not False or item.get('identityUnknown') is not False or
+                not _control_uint(item.get('canonicalRc'),32) or item['canonicalRc']!=0 or
+                not _control_uint(item.get('canonicalPacket'),32) or
+                not _control_uint(item.get('slotEpisode')) or not item['slotEpisode'] or
+                not _control_uint(item.get('slotIdentityResolvedEpoch')) or item['slotIdentityResolvedEpoch']!=sample['identityGeneration'] or
+                not all(isinstance(value,str) and 0<len(value)<=2048 for value in (path,cached_path,cached_root,root)) or
+                path.casefold()!=cached_path.casefold() or root.casefold()!=cached_root.casefold()):
+            return {**evidence,'state':'slot-or-physical-cache-mismatch'}
+        return {**evidence,'state':('same-read-attempt-cached-root-match' if same_read else
+                                    'cached-root-match-on-independent-native-read'),'slotEpisode':item['slotEpisode'],
+                'readStartedTick':row['readStartedTick'],'observedTick':row['observedTick'],'sequence':row['sequence'],
+                'canonicalPacket':item['canonicalPacket']}
+
+    contexts=[]
+    for (pid,birth),items in targets.items():
+        for ref,root,sample,nearest in items:
+            before=explain(nearest.get('before'),root,sample);after=explain(nearest.get('after'),root,sample)
+            matched='cached-root-match-on-independent-native-read'
+            before_id=before.get('canonicalReadAttemptSequence')
+            after_id=after.get('canonicalReadAttemptSequence')
+            conflict=None
+            if before['state']==after['state']==matched:
+                # The writer shares one serialized canonical-read counter between
+                # Guide and cache publication. Missing IDs in legacy rows are allowed.
+                if before_id is not None and before_id==after_id:
+                    conflict='same-explicit-neighbor-read-attempt'
+                elif ((before_id is not None and before_id>=sample['sampleSequence']) or
+                      (after_id is not None and after_id<=sample['sampleSequence'])):
+                    conflict='inverted-explicit-neighbor-read-attempt'
+            if not conflict and before['state']==after['state']==matched and before['sequence']<after['sequence']:
+                disposition=('same-episode-bracket' if before['slotEpisode']==after['slotEpisode'] else 'episode-changed')
+            else:disposition='bracket-unverified'
+            contexts.append({'terminal':ref,'writerPid':pid,'writerProcessCreation100ns':birth,'slot':sample['primarySlot'],
+                             'before':before,'after':after,'overlappingGuideWindowSeen':'overlapping' in nearest,
+                             'sameReadAttempt':explain(nearest.get('sameRead'),root,sample,same_read=True),
+                             'state':disposition,
+                             **({'bracketConflict':conflict} if conflict else {}),
+                             'canonicalPacketChanged':before['canonicalPacket']!=after['canonicalPacket']
+                                if disposition=='same-episode-bracket' else None})
+    return {'schemaVersion':1,'scope':'same Native read attempt only with an explicit shared ID; otherwise nearby reads; '
+                                      'cached physical path, not independent device verification or game delivery',
+            'windowMsEachSide':window,'bracketBoundary':'earlier-of-read-or-capture-start-through-capture-end',
+            'rawLineLocationCandidateLimitPerArchive':WIN5_GUIDE_RAW_LOCATION_LIMIT,
+            'maxTerminalReceipts':limit,'receiptsBeyondLimit':omitted,'observations':contexts,
+            'terminalFrameIdentityProven':False,'continuousPresenceProven':False,'gameConsumptionProven':False}
 
 
 class ForegroundReturnRotationLinks:
@@ -7810,6 +8261,7 @@ def native_foreground_helper_record(row):
                 fields[key] = None; states[key] = 'null'; continue
             valid = (type(part) is bool if kind == 'bool' else
                      type(part) is int and 0 <= part < (1 << 32) if kind == 'uint32' else
+                     type(part) is int and 0 <= part < (1 << 63) if kind == 'elapsed-ms' else
                      type(part) is int and -(1 << 31) <= part < (1 << 31) if kind == 'int32' else
                      isinstance(part, str))
             if not valid:
@@ -7832,6 +8284,21 @@ def native_foreground_helper_record(row):
     diagnostic['reportedFacts'] = child(parent, 'reportedFacts', {'Schema':'uint32','Kind':'text','Stage':'text',
         'Result':'uint32','DisableResult':'uint32','EnableResult':'uint32','DisableCallEntered':'bool',
         'EnableCallEntered':'bool','ExceptionType':'text','ExceptionHResult':'int32','LastHidOpenWin32Error':'uint32'})
+    # Optional producer facts only. Preserve call and observer durations separately;
+    # neither elapsed time nor the post-failure device status proves a return.
+    facts = parent.get('reportedFacts')
+    if isinstance(facts, dict):
+        timing = {'TimingClock':'text','DisableCallElapsedMs':'elapsed-ms',
+                  'DisableFailureObservationElapsedMs':'elapsed-ms'}
+        projected = project(facts, {key: kind for key, kind in timing.items() if key in facts})
+        diag_facts = diagnostic['reportedFacts']
+        for key, values in projected.items():
+            diag_facts[key].update(values)
+        if 'DisableFailureStatus' in facts:
+            diag_facts['disableFailureStatus'] = child(facts, 'DisableFailureStatus', {
+                'State':'text','LocateResult':'uint32','SameNode':'bool','StatusResult':'uint32',
+                'Status':'uint32','Problem':'uint32','PostLocateResult':'uint32','PostSameNode':'bool',
+                'LocateElapsedMs':'elapsed-ms','StatusElapsedMs':'elapsed-ms','PostLocateElapsedMs':'elapsed-ms'})
     result = {'helperOutcome': native_foreground_helper_outcome(row),'exitQuery':native_foreground_exit_query_record(row),
         'terminalReport': project(row, {'phase':'text','reason':'text','helperPending':'bool',
             'helperExitCode':'uint32','helperFailure':'text','helperError':'uint32'}),
@@ -9402,6 +9869,96 @@ def native_finite_outcome_record(row):
         'currentBusinessSuccessInferred':False,'physicalOrResourceReturnProven':False}
 
 
+_HWINFO_ATTEMPT_CARRIER=re.compile(r'native-(?:lifecycle|detail)' + _ROOT_LOG_ROTATION)
+_HWINFO_ATTEMPT_STAGES={
+    'hwinfo-recovery-launch':'queue',
+    'hwinfo-management-complete':'management',
+    'hwinfo-management-failed':'management',
+    'hwinfo-recovery-launch-deferred':'management',
+    'hwinfo-recovery-result-discarded':'consumer',
+    'hwinfo-recovery-retry-scheduled':'consumer',
+}
+
+
+def hwinfo_recovery_attempt_evidence(members):
+    """Correlate explicit retained Native receipts, never guess at legacy adjacency."""
+    groups={}; qualified=collections.Counter(); counts=collections.Counter()
+    cap=128; outside=0
+    for filename,rows,meta in members:
+        if not _HWINFO_ATTEMPT_CARRIER.fullmatch(filename) or meta.get('containerOnly') or 'container' in meta:
+            continue
+        for line,row in rows:
+            event=row.get('event') if isinstance(row,dict) else None
+            if not isinstance(event,str) or event not in _HWINFO_ATTEMPT_STAGES:continue
+            if 'recoveryAttemptId' not in row:
+                qualified['unmarked']+=1;continue
+            attempt=row['recoveryAttemptId']
+            if not _control_uint(attempt) or attempt==0:
+                qualified['invalid-attempt-id']+=1;continue
+            writer=row.get('pid');birth=row.get('writerProcessCreation100ns')
+            if (not _control_uint(writer,32) or writer==0 or type(birth) is not str or
+                    not re.fullmatch(r'[1-9][0-9]{0,19}',birth) or not _control_uint(int(birth))):
+                qualified['invalid-writer']+=1;continue
+            qualified['explicit-writer-and-id']+=1
+            key=(writer,birth,attempt); stage=_HWINFO_ATTEMPT_STAGES[event]
+            if key not in groups:
+                if len(groups)>=cap:
+                    outside+=1;continue
+                groups[key]=({},collections.Counter())
+            stages,stage_counts=groups[key];stage_counts[stage]+=1
+            if stage in stages:continue # Duplicates are ambiguous, even across copies/rotations.
+            valid=row.get('owner')=='ymcc-native'
+            fields={};required=()
+            if stage=='queue':
+                valid=valid and row.get('result')=='queued' and row.get('startupConfirmed') is False
+            elif stage=='management':
+                required=('code','recoveryPowerGeneration','recoveryDemandGeneration')
+            elif event=='hwinfo-recovery-result-discarded':
+                required=('code','completedGeneration','completedDemandGeneration','currentGeneration','demandGeneration')
+                valid=valid and type(row.get('powerReady')) is bool
+                if type(row.get('powerReady')) is bool:fields['powerReady']=row['powerReady']
+            else:
+                # The writer overwrites powerGeneration with its envelope. The original
+                # retry generation is retained under producerPowerGeneration instead.
+                required=('code','producerPowerGeneration')
+            for name in required:
+                value=row.get(name)
+                if _control_uint(value,32 if name=='code' else 64):fields[name]=value
+                else:valid=False
+            if stage=='management' and 'code' in fields:
+                code=fields['code']
+                expected=('hwinfo-management-complete' if code==0 else
+                          'hwinfo-recovery-launch-deferred' if code in (11,12,16) else 'hwinfo-management-failed')
+                valid=valid and event==expected
+            source={'file':filename[:160],'line':line,'event':event,'validReportedFields':valid,'fields':fields}
+            if len(filename)>160:source['originalFileNameSha256']=hashlib.sha256(filename.encode('utf8')).hexdigest()
+            position=meta.get('archiveEntryOccurrence')
+            if _control_uint(position):source['archiveEntryOccurrence']=position
+            stages[stage]=source
+    attempts=[]
+    for (writer,birth,attempt),(stages,stage_counts) in groups.items():
+        issues=[]
+        if any(count>1 for count in stage_counts.values()):state='ambiguous-stages'
+        else:
+            issues=[stage+'-malformed' for stage,receipt in stages.items() if not receipt['validReportedFields']]
+            if not issues and 'management' in stages and 'consumer' in stages:
+                management=stages['management']['fields']; consumed=stages['consumer']['fields']
+                if consumed['code']!=management['code']:issues.append('completion-code-mismatch')
+                if stages['consumer']['event']=='hwinfo-recovery-result-discarded':
+                    if consumed['completedGeneration']!=management['recoveryPowerGeneration']:issues.append('completed-power-mismatch')
+                    if consumed['completedDemandGeneration']!=management['recoveryDemandGeneration']:issues.append('completed-demand-mismatch')
+                elif consumed['producerPowerGeneration']!=management['recoveryPowerGeneration']:
+                    issues.append('retry-power-mismatch')
+            state='conflicting-reports' if issues else 'matched-reports' if len(stages)==3 else 'partial-reports'
+        counts[state]+=1
+        attempts.append({'writerPid':writer,'writerProcessCreation100ns':birth,'recoveryAttemptId':attempt,
+                         'state':state,'stageCounts':dict(stage_counts),'stages':stages,'issues':issues})
+    return {'schemaVersion':1,'scope':'retained-native-receipts;explicit-writer-lifetime-and-attempt-id;not-chronology',
+            'rowsObserved':sum(qualified.values()),'countsByRowQualification':dict(qualified),
+            'maxTrackedAttempts':cap,'rowsOutsideAttemptCap':outside,'countsByState':dict(counts),
+            'attempts':attempts,'runtimeCauseOrRecoveryProven':False,'fullHistoryProven':False}
+
+
 def native_finite_outcome_evidence(members,current_pid):
     head=[];tail=collections.deque(maxlen=8);witnesses={};total=untracked=0
     events=collections.Counter();states=collections.Counter();dispositions=collections.Counter()
@@ -10106,6 +10663,7 @@ def common_evidence_summary(availability, members, current_pid, *, export_writer
         'nativeSensorRetirementFailureEvidence':native_sensor_retirement_evidence(members,current_pid),
         'nativeIpcFailureEvidence':native_ipc_failure_evidence(members,current_pid,export_writer=export_writer),
         'nativeFiniteOutcomeEvidence':native_finite_outcome_evidence(members,current_pid),
+        'hwinfoRecoveryAttemptEvidence':hwinfo_recovery_attempt_evidence(members),
         'calibrationRestoreEvidence':calibration_restore_evidence(members,current_pid),
         'menuInputTraceEvidence':menu_input_trace_evidence(members,current_pid),
         'menuCompositionEvidence':menu_composition_evidence(members,current_pid),
@@ -10762,6 +11320,67 @@ def rtss_capture_consistency(row, count):
     return 'reported-' + status if status == expected else 'contradictory-metadata'
 
 
+def _rtss_pre_read_failure_consistent(row, count, status):
+    if (count != 0 or row.get('captureComplete') is not False or
+            row.get('metadataStable') is not False or 'sourceBytesAfter' in row):
+        return False
+    if status == 'over-limit':
+        before = row.get('sourceBytesBefore')
+        return _control_uint(before) and before > RTSS_CONFIG_FILE_LIMIT and 'win32Error' not in row
+    if 'sourceBytesBefore' in row:
+        return False
+    if status == 'not-regular-file':
+        return 'win32Error' not in row
+    error = row.get('win32Error')
+    if not _control_uint(error, 32) or error == 0:
+        return False
+    # Match the native CreateFileW classification: file/path not found.
+    if status == 'missing':
+        return error in (2, 3)
+    if status == 'open-error':
+        return error not in (2, 3)
+    return status == 'metadata-error'
+
+
+def _rtss_saved_frame_limit_fields(raw):
+    try:
+        encoding = 'utf-16' if raw.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
+        text = raw.decode(encoding)
+        # Python treats these controls as whitespace even though the runtime does not.
+        if re.search(r'[\x00\x1c-\x1f\x85]', text) or '\r' in text.replace('\r\n', ''):
+            return None
+        ini = configparser.ConfigParser(interpolation=None, delimiters=('=',), empty_lines_in_values=False)
+        ini.SECTCRE = re.compile(r'\[(?P<header>[^\]]+)\]$')
+        # RTSS keys and section headers are line-based, not INI continuations.
+        # JavaScript treats U+FEFF as whitespace around keys, values and headers.
+        ini.read_string('\n'.join(line.lstrip() for line in text.replace('\ufeff', ' ').split('\n')))
+    except (UnicodeError, configparser.Error):
+        return None
+    # The frontend matches section names literally but checks aliases with
+    # Unicode trim. Count those aliases without treating them as canonical.
+    sections = ini.sections()
+    targets = [i for i, section in enumerate(sections) if section.strip().lower() == 'framerate']
+    if len(targets) != 1 or sections[targets[0]].lower() != 'framerate' or ini.defaults():
+        return None
+    target = targets[0]
+    # A whitespace-only header is not a valid boundary out of Framerate.
+    if target + 1 < len(sections) and not sections[target + 1].strip():
+        return None
+    saved = ini[sections[target]]
+    fields = {}
+    for key, minimum in (('limit', 0), ('limitDenominator', 1)):
+        value = saved.get(key)
+        if value is None and minimum == 1:
+            continue
+        if value is None or not re.fullmatch(r'[0-9]+', value):
+            return None
+        digits = value.lstrip('0') or '0'
+        if len(digits) > 10 or not minimum <= int(digits) <= 2147483647:
+            return None
+        fields[key] = int(digits)
+    return fields
+
+
 def rtss_config_export_evidence(value):
     scope = 'export-time-file-handle-bytes;not-live-RTSS-readback-or-atomic-session'
     result = {'scope': scope}
@@ -10772,7 +11391,27 @@ def rtss_config_export_evidence(value):
                                                        'sdkCalls', 'activeProcessMatchChecked'))):
         return dict(result, state='unverified-envelope')
     if version == 2 and value.get('nativeReplyScope') == 'last-reply-per-stage-this-ymcc-process;not-one-switch':
-        stages = ('prepare', 'load', 'profile-reload', 'osd-on', 'osd-off')
+        def project_profile_reply(reply, item):
+            mode = reply.get('profileReloadRequest')
+            if mode in ('profile-only', 'frame-limit', 'frame-limit-explicit'):
+                item['profileReloadRequest'] = mode
+            requested_fps = reply.get('requestedFrameLimitFps')
+            if mode in ('frame-limit', 'frame-limit-explicit') and _control_uint(requested_fps, 31):
+                item['requestedFrameLimitFps'] = requested_fps
+            for key in ('profileDispatchCompleted', 'frameLimitUiRefreshed', 'frameLimitUiNotificationCompleted'):
+                if type(reply.get(key)) is bool:
+                    item[key] = reply[key]
+
+        def project_reply_details(reply, item):
+            for key in ('win32Error', 'bridgeCode', 'readinessWaitMs'):
+                if _control_uint(reply.get(key)):
+                    item[key] = reply[key]
+            for key in ('errorCode', 'bridgeState'):
+                text = reply.get(key)
+                if isinstance(text, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', text):
+                    item[key] = text
+
+        stages = ('prepare', 'load', 'profile-reload', 'osd-on', 'osd-off', 'start', 'exclusions')
         replies = value.get('nativeReplies')
         if isinstance(replies, list) and len(replies) <= len(stages):
             projected = {}
@@ -10784,18 +11423,35 @@ def rtss_config_export_evidence(value):
                         not _control_uint(reply.get('observedAtMonotonicMs'))):
                     break
                 item = {k: reply[k] for k in ('stage', 'ok', 'observedAtMonotonicMs')}
-                for k in ('win32Error', 'bridgeCode', 'readinessWaitMs'):
-                    if _control_uint(reply.get(k)):
-                        item[k] = reply[k]
-                for k in ('errorCode', 'bridgeState'):
-                    text = reply.get(k)
-                    if isinstance(text, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', text):
-                        item[k] = text
+                project_reply_details(reply, item)
+                if stage == 'profile-reload':
+                    project_profile_reply(reply, item)
+                if stage == 'start':
+                    for k in ('alreadyRunning', 'launchDispatched', 'startupCleanupPending'):
+                        if type(reply.get(k)) is bool:
+                            item[k] = reply[k]
+                if stage == 'exclusions':
+                    for k in ('exclusionCommittedMask', 'exclusionVerifiedMask'):
+                        if _control_uint(reply.get(k), 32):
+                            item[k] = reply[k]
+                    if type(reply.get('exclusionDirectoryCreated')) is bool:
+                        item['exclusionDirectoryCreated'] = reply['exclusionDirectoryCreated']
                 if stage == 'load' and reply.get('layout') in ('YeManOBS-W-1.ovl', 'YeManOBS-L-1.ovl', 'YeManOBS-JJ-1.ovl', 'Empty.ovl'):
                     item['layout'] = reply['layout']
                 projected[stage] = item
             else:
                 result.update(nativeReplyScope=value['nativeReplyScope'], nativeReplies=list(projected.values()))
+                frame = value.get('latestFrameLimitReply')
+                profile = projected.get('profile-reload')
+                if (profile and isinstance(frame, dict) and frame.get('stage') == 'profile-reload' and
+                        frame.get('profileReloadRequest') in ('frame-limit', 'frame-limit-explicit') and
+                        type(frame.get('ok')) is bool and _control_uint(frame.get('observedAtMonotonicMs')) and
+                        frame['observedAtMonotonicMs'] <= profile['observedAtMonotonicMs']):
+                    item = {k: frame[k] for k in ('stage', 'ok', 'observedAtMonotonicMs')}
+                    project_reply_details(frame, item)
+                    project_profile_reply(frame, item)
+                    if profile.get('profileReloadRequest') == 'profile-only' or item == profile:
+                        result['latestFrameLimitReply'] = item
     entries = ('Plugins/Client/OverlayEditor.cfg', 'Profiles/Global')
     if version == 2:
         entries += ('Profiles/Config',)
@@ -10812,15 +11468,22 @@ def rtss_config_export_evidence(value):
         text, count = row.get('bytesBase64'), row.get('capturedBytes')
         if row['entry'] == 'Profiles/Config':
             visibility = row.get('sharedOsdVisibility')
+            status = row.get('status')
             if ('bytesBase64' in row or row.get('encoding') != 'redacted-shared-visibility-only' or
                     not _control_uint(count) or count > RTSS_CONFIG_FILE_LIMIT):
                 view['state'] = 'invalid-shared-visibility-receipt'
+            # The native decoder returns empty text for a zero-byte file.
             elif (visibility in ('enabled', 'disabled', 'missing', 'invalid', 'decode-error') and
+                  (count > 0 or visibility == 'missing') and
                   rtss_capture_consistency(row, count) == 'reported-captured'):
                 view.update(state='reported-redacted', sharedOsdVisibility=visibility)
-            elif visibility == 'unavailable' and row.get('status') in (
-                    'missing', 'open-error', 'not-regular-file', 'metadata-error', 'over-limit',
-                    'read-error', 'partial-read', 'metadata-unavailable', 'changed-during-read'):
+            elif (visibility == 'unavailable' and status in (
+                    'missing', 'open-error', 'not-regular-file', 'metadata-error', 'over-limit') and
+                  _rtss_pre_read_failure_consistent(row, count, status)):
+                view['state'] = 'unavailable'
+            elif (visibility == 'unavailable' and status in (
+                    'read-error', 'partial-read', 'metadata-unavailable', 'changed-during-read') and
+                  rtss_capture_consistency(row, count) == 'reported-' + status):
                 view['state'] = 'unavailable'
             else:
                 view['state'] = 'invalid-shared-visibility-receipt'
@@ -10839,6 +11502,10 @@ def rtss_config_export_evidence(value):
                             reportedComplete=row.get('captureComplete') is True,
                             reportedStable=row.get('metadataStable') is True,
                             captureConsistency=rtss_capture_consistency(row, count))
+                if row['entry'] == 'Profiles/Global' and view['captureConsistency'] == 'reported-captured':
+                    fields = _rtss_saved_frame_limit_fields(raw)
+                    if fields is not None:
+                        view['savedFrameLimitFields'] = fields
             except ValueError:
                 view['state'] = 'invalid-byte-receipt'
         files.append(view)
@@ -11829,7 +12496,7 @@ def archive_output_check_record(attempt, promotion):
                 size_valid = size is None
             elif state == 'empty-file':
                 size_valid = type(size) is int and size == 0
-            elif state in ('stream-open-failed', 'stream-opened-nonempty'):
+            elif state in ('stream-open-failed', 'stream-opened-nonempty', 'zip-header-mismatch', 'zip-header-read-failed', 'zip-end-mismatch', 'zip-end-read-failed'):
                 size_valid = type(size) is int and 0 < size < (1 << 64)
             else:
                 size_valid = False
@@ -13077,6 +13744,7 @@ def hidhide_failure_writer_links(members):
         return fields
 
     failures, settlements = [], {}
+    legacy_pipe_attempts, legacy_children = set(), {}
     observed = invalid = 0
     missing_by_lane = collections.Counter()
     for name, rows, meta in native:
@@ -13092,7 +13760,10 @@ def hidhide_failure_writer_links(members):
             if identity is None:
                 invalid += 1
             elif len(failures) < 64:
-                failures.append((identity, ref(name, line, meta), failure_fields(row)))
+                fields = failure_fields(row)
+                failures.append((identity, ref(name, line, meta), fields))
+                if fields.get('stage') == 'pipe-create':
+                    legacy_pipe_attempts.add(identity)
                 settlements.setdefault(identity, (collections.Counter(), collections.Counter(), set(), set(), []))
     if not observed and not missing_by_lane:
         return None
@@ -13114,6 +13785,14 @@ def hidhide_failure_writer_links(members):
                 lane = 'native-low' if NATIVE_LOW_ROOT_MEMBER.fullmatch(name) else 'native-detail'
                 lanes[lane] += 1
                 route = hidhide_writer_lane_state(row)
+                # Retain at most two child-tuple witnesses per selected legacy attempt.
+                # Neither a reservation nor a childless settlement proves child creation.
+                if (identity in legacy_pipe_attempts and route not in HIDHIDE_WRITER_INVALID_LANE_STATES and
+                        fields.get('childIdentityState') == 'reported-tuple'):
+                    child = (fields['childPid'], fields['childBirth'])
+                    witnesses = legacy_children.setdefault(identity, {})
+                    if len(witnesses) < 2 and child not in witnesses:
+                        witnesses[child] = ref(name, line, meta)
                 if route == 'reported-read-settlement':
                     reads[lane] += 1
                     query_commands.add('--' + row['writerReadSettlementV1'])
@@ -13167,6 +13846,15 @@ def hidhide_failure_writer_links(members):
                                                    settlementExitClasses=sorted(exit_classes)),
                           postSettlementFailure=post_settlement,
                           settlementReferencesOmitted=count-len(references)))
+        if stage == 'pipe-create':
+            witnesses = legacy_children.get(identity, {})
+            # Do not rewrite the historical stage or infer a replacement from receipt order.
+            links[-1]['legacyPipeCreateContext'] = dict(
+                state=('conflicting-reported-child-tuples' if len(witnesses) > 1 else
+                       'same-attempt-settlement-reports-child' if witnesses else
+                       'matched-settlement-without-validated-child' if count else 'reservation-marker-only'),
+                childSettlementReferences=list(witnesses.values()),
+                pipeCreationFailureProven=False, replacementStage=None)
     return dict(scope='same ZIP and reported writer identity;not child success or complete retention',
                 failureRowsMissingAttemptIdByLane=dict(missing_by_lane),
                 markedFailureRows=observed, invalidIdentityRows=invalid,
@@ -13176,7 +13864,9 @@ def hidhide_failure_writer_links(members):
 def hidhide_output_bytes_evidence(members,current_pid,*,locations=None):
     head,tail,witnesses=[],collections.deque(maxlen=8),{}
     counts=collections.Counter();total=0
-    stages=('admission','cli-path','pipe-create','pipe-inheritance','process-create',
+    stages=('admission','cli-path','pipe-create','pipe-inheritance','job-prepare','writer-reservation',
+            'pre-create-admission','process-create','pipe-write-close','writer-child-publication',
+            'pre-resume-admission','process-resume','primary-thread-close',
             'capture-or-wait','exit-query','child-exit','writer-settlement',
             'post-settlement-deadline','post-settlement-request-stale')
     for filename,rows,metadata in members:
@@ -20976,6 +21666,8 @@ FAN_RESUME_LANE_ROOT_MEMBER = re.compile(
     r'(?:fan-lifecycle|virtual-gamepad)(?:\.log(?:\.(?:prev|previous|[0-9]+))?|\.(?:prev|previous|[0-9]+)\.log)')
 FAN_WAKE_CURVE_ROOT_MEMBER = re.compile(r'fan-lifecycle\.log(?:\.(?:1|prev|previous))?')
 FAN_WAKE_CURVE_RECEIPT = 'lifecycle.resume-curve-restored'
+FAN_ACL_REFUSAL_ROOT_MEMBER = re.compile(r'fan-lifecycle\.log(?:\.(?:prev|previous|[0-9]+))?')
+FAN_ACL_REFUSAL_EVENT = 'fan-session-acl-refused'
 
 
 DECKY_LANE_ROOT_MEMBER = re.compile(
@@ -21011,6 +21703,34 @@ def decky_mode_publication_evidence(rows):
     return dict(counts=counts, reportedTriggerCounts=triggers, exampleLines=examples,
                 scope='first-matching-publication-condition-per-row;not-poll-cadence-or-action-count',
                 missingMeans='unknown-trigger', laneViolationInferred=False)
+
+
+def decky_qam_panel_evidence(rows, export_writer):
+    counts, writer_counts, examples = collections.Counter(), collections.Counter(), {}
+    for line, row in rows:
+        if row.get('event') != 'steam-mode-read' or 'deckyQamPanelState' not in row:
+            continue
+        label = row['deckyQamPanelState']
+        qualified = (label in ('unobserved', 'committed', 'native-ready-commit')
+                     and type(row.get('diagnosticSchema')) is int and row['diagnosticSchema'] == 2
+                     and row.get('modeReadPath') == 'live-path' and row.get('launchMode') == 'bigpicture'
+                     and all(row.get(key) is True for key in ('modeKnown', 'modeRunning', 'modeIdentityConfirmed')))
+        kind = label if qualified else 'unqualified'
+        counts[kind] += 1
+        pid, birth = row.get('processPid'), row.get('writerProcessCreation100ns')
+        if (qualified and type(pid) is int and 0 < pid < 1 << 32 and isinstance(birth, str)
+                and re.fullmatch(r'[1-9][0-9]{0,19}', birth) and int(birth) < 1 << 64
+                and (str(pid), birth) == export_writer):
+            writer_counts[kind] += 1
+        lines = examples.setdefault(kind, [])
+        if len(lines) < 4:
+            lines.append(line)
+    if counts:
+        return dict(counts=dict(counts), exportWriterCounts=dict(writer_counts), exampleLines=examples,
+                    scope='retained live big-picture panel labels in one member occurrence; '
+                          'not screen presentation, outage duration, or recovery outcome',
+                    missingMeans='no-qualified-observation;not-failed-mount')
+    return None
 
 
 DECKY_MIRROR_QUEUED = 'mirror-snapshot-queued'
@@ -21076,6 +21796,61 @@ def decky_admission_runtime_lane_evidence(data, rows, low):
                 bucket['exampleLines'].append(line)
     return {'schema': 1, 'counts': counts,
             'scope': 'one root member occurrence; explicit Decky runtime lane markers; checkpoint counts publications, not Steam reads'}, hits
+
+
+def fan_acl_refusal_evidence(observations, export_writer):
+    """Retained receipts, not ACL state, start outcomes, or distinct attempts."""
+    objects = ('fan-directory', 'session-sidecar', 'pending-sidecar')
+    reasons = ('FAN_SESSION_ACL_FOREIGN_OWNER', 'FAN_SESSION_ACL_FOREIGN_ALLOW')
+    counts, writer_counts = collections.Counter(), collections.Counter()
+    examples = []
+    export_witnesses = collections.deque(maxlen=4)
+    invalid = total = 0
+
+    def valid_birth(value):
+        return (isinstance(value, str) and re.fullmatch(r'[1-9][0-9]{0,19}', value) is not None
+                and int(value) < 1 << 64)
+
+    export_has_birth = export_writer is not None and valid_birth(export_writer[1])
+    for line, row in observations:
+        total += 1
+        target, reason = row.get('object'), row.get('reason')
+        item = {'line': line, 'state': 'invalid-receipt'}
+        if row.get('event') != FAN_ACL_REFUSAL_EVENT or target not in objects or reason not in reasons:
+            invalid += 1
+        else:
+            counts[f'{target}/{reason}'] += 1
+            pid, birth = row.get('pid'), row.get('writerProcessCreation100ns')
+            relation = 'writer-unresolved'
+            if type(pid) is int and 0 < pid < 1 << 32 and valid_birth(birth):
+                relation = 'export-writer-unresolved'
+                if export_has_birth:
+                    relation = 'export-writer' if (str(pid), birth) == export_writer else 'other-writer'
+                item.update(writerPid=pid, writerProcessCreation100ns=birth)
+            writer_counts[relation] += 1
+            item.update(state='reported', object=target, reason=reason, writerRelation=relation)
+            if relation == 'export-writer':
+                export_witnesses.append(dict(item))
+        if len(examples) < 16:
+            examples.append(item)
+    return dict(schema=1, reportedRows=total-invalid, invalidRows=invalid, countsByObjectReason=dict(counts),
+                writerRelations=dict(writer_counts), examples=examples, omittedExamples=total-len(examples),
+                exportWriterWitnessesV1=dict(rows=list(export_witnesses), maxRows=export_witnesses.maxlen,
+                    omittedRows=writer_counts['export-writer']-len(export_witnesses),
+                    scope='last retained matching writer rows in this member, not a cross-member timeline'),
+                scope='one root member occurrence; explicit refusal receipts only; no ACL observation, '
+                      'deduplication, startup outcome, or field root-cause verdict')
+
+
+def fan_acl_refusal_member_evidence(data, observations, export_writer, name, occurrence, archive_sha):
+    projected = fan_acl_refusal_evidence(observations, export_writer)
+    witnesses = projected['exportWriterWitnessesV1']['rows']
+    locations = _selected_physical_row_locations(data, witnesses, name, occurrence, archive_sha)
+    for witness in witnesses:
+        if location := locations.get(witness['line']):
+            witness['rawLineLocationV1'] = {**location, 'spanIncludesLf':
+                data[location['byteOffset']+location['byteLength']-1] == 10}
+    return projected
 
 
 def fan_wake_curve_receipt_evidence(observations):
@@ -21621,7 +22396,7 @@ def prior_final_output_after_move(value, attempts, archive_ok):
     if type(value['attempt']) is not int or value['attempt'] not in (1, 2) or value['attempt'] != attempts:
         return dict(result, state='unexpected-attempt')
     state, size = value['state'], value['sizeBytes']
-    if state in ('stream-opened-nonempty', 'stream-open-failed'):
+    if state in ('stream-opened-nonempty', 'stream-open-failed', 'zip-header-mismatch', 'zip-header-read-failed', 'zip-end-mismatch', 'zip-end-read-failed'):
         valid = type(size) is int and 0 < size < 1 << 64
     elif state == 'empty-file':
         valid = type(size) is int and size == 0
@@ -24772,7 +25547,7 @@ class MonitorSampleLink:
                 info = archive.getinfo(name)
                 if info.file_size <= limit:
                     try:
-                        data = archive.read(info)
+                        data = checked_zip_member_bytes(info, archive.read(info))
                     except ZIP_READ_ERRORS as exc:
                         self.prefetched[info] = exc.with_traceback(None)
                     else:
@@ -24943,6 +25718,40 @@ def monitor_temperature_candidate_coverage(data, rows):
     return None
 
 
+def monitor_gamepad_status_preferences(summary, selection):
+    if (selection['status'] != 'selected' or not isinstance(summary, dict) or
+            type(summary.get('schemaVersion')) is not int or summary['schemaVersion'] != 2 or
+            summary.get('summaryOmitted') is True or summary.get('settingsStatus') != 'parsed' or
+            summary.get('savedMonitorPreferencesPresent') is not True or
+            summary.get('evidenceScope') != 'bounded-export-metadata-only-raw-snapshots-in-detailed-log'):
+        return None
+    prefs = summary.get('savedMonitorPreferences')
+    if not isinstance(prefs, dict):
+        return None
+    result = {}
+    enabled = prefs.get('gamepadStatusEnabled')
+    if type(enabled) is bool:
+        result['gamepadStatusEnabled'] = enabled
+    appearance = prefs.get('gamepadStatusAppearance')
+    if appearance in ('follow', 'xbox', 'steamdeck', 'ps5', 'legion-go-s'):
+        result['gamepadStatusAppearance'] = appearance
+    scale = prefs.get('gamepadStatusScale')
+    if type(scale) in (int, float) and 50 <= scale <= 200 and scale == int(scale):
+        result['gamepadStatusScale'] = int(scale)
+    position = prefs.get('gamepadStatusPosition')
+    if isinstance(position, dict):
+        x, y, revision = (position.get(k) for k in ('x', 'y', 'revision'))
+        if (all(type(v) in (int, float) and 0 <= v <= 1 for v in (x, y)) and
+                _control_uint(revision, 53) and revision > 0):
+            result['gamepadStatusPosition'] = dict(x=x, y=y, revision=revision)
+    if not result:
+        return None
+    ymcc = prefs.get('ymcc')
+    if isinstance(ymcc, dict) and type(ymcc.get('dragLocked')) is bool:
+        result['dragLocked'] = ymcc['dragLocked']
+    return dict(result, scope='saved preferences only; no live overlay proof')
+
+
 def monitor_temperature_export_evidence(summary, selection):
     result = {'state': selection['status'], 'scope': 'exported cache metadata only; no live sensor or rendered HUD proof'}
     if summary is None:
@@ -25110,7 +25919,8 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                 result['coverageWarnings'].append({'file': AUDIT_MANIFEST_NAME, 'metadataSelection': state['status']})
             else:
                 try:
-                    manifest_data = archive.read(manifest_infos[0])
+                    info = manifest_infos[0]
+                    manifest_data = checked_zip_member_bytes(info, archive.read(info))
                     manifest = manifest_data.decode('utf-8-sig', errors='replace')
                     state.update(status='selected', selectedOccurrence=0)
                 except ZIP_READ_ERRORS:
@@ -25139,6 +25949,7 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
         admission_window_members = []
         gyro_lane_members = {}
         common_members=[]
+        win5_guide_raw_budget=WIN5_GUIDE_RAW_LOCATION_LIMIT
         hidhide_failure_locations={}
         lighting_locator_slots = {}
         gamepad_ipc_window = dict(reportedExportWriter=_native_low_reported_writer(export_writer),
@@ -25460,6 +26271,12 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                 ipc_locations = (_ipc_failure_raw_locations(data, rows, member_metadata, name, archive_hash, export_writer)
                                  if base in ('native-lifecycle.log', 'native-detail.log') else {})
                 common_metadata = {**member_metadata, 'ipcFailureRawLocations': ipc_locations} if ipc_locations else member_metadata
+                if win5_guide_raw_budget and not member_metadata['containerOnly'] and NATIVE_DETAIL_ROOT_MEMBER.fullmatch(name):
+                    locations, indexed = _win5_guide_raw_locations(data, rows, name, member_metadata['archiveEntryOccurrence'],
+                                                                  archive_hash, export_writer, win5_guide_raw_budget)
+                    win5_guide_raw_budget -= indexed
+                    if locations:
+                        common_metadata = {**common_metadata, 'win5GuideRawLocations': locations}
                 if not member_metadata['containerOnly'] and LIGHTING_LOW.fullmatch(name):
                     occurrence = member_metadata['archiveEntryOccurrence']
                     candidates = {}
@@ -25730,6 +26547,9 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                 publication = decky_mode_publication_evidence(events[DECKY_MODE_SIGNAL])
                 if publication is not None:
                     entry['deckyModePublicationEvidence'] = publication
+            if decky_lane_member and base == 'decky-sidebar.log' and 'steam-mode-read' in events:
+                if (panel := decky_qam_panel_evidence(events['steam-mode-read'], export_writer)) is not None:
+                    entry['deckyQamPanelEvidenceV1'] = panel
             if (decky_lane_member and
                     (DECKY_MIRROR_QUEUED in events or DECKY_MIRROR_DETAIL in events)):
                 view, hits = decky_mirror_snapshot_lane_evidence(data, rows, base != 'native-detail.log')
@@ -25749,6 +26569,11 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                     for (state, event), hit in hits.items():
                         kind = 'decky-admission-repeat-in-low' if state == 'slow-repeat' else 'decky-admission-checkpoint-in-detail'
                         result['violations'].append({'kind': kind, 'file': name, 'event': event, **member_metadata, **hit})
+            if FAN_ACL_REFUSAL_ROOT_MEMBER.fullmatch(name) and not member_metadata.get('containerOnly'):
+                acl_receipts = events.get(FAN_ACL_REFUSAL_EVENT)
+                if acl_receipts:
+                    entry['fanAclRefusalEvidence'] = fan_acl_refusal_member_evidence(
+                        data, acl_receipts, export_writer, name, member_metadata['archiveEntryOccurrence'], archive_hash)
             if FAN_WAKE_CURVE_ROOT_MEMBER.fullmatch(name) and not member_metadata.get('containerOnly'):
                 curve_receipts = events.get(FAN_WAKE_CURVE_RECEIPT)
                 if curve_receipts:
@@ -26447,7 +27272,8 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                         foreground_rotation_links.observe(data, event, entry, foreground_rows, export_writer,
                             cross_archive=cross_archive_foreground_helpers if index_foreground_helpers else None,
                             archive_sha=archive_hash)
-                        return_progress = foreground_configuration_return_progress(data, event, foreground_rows, export_writer)
+                        return_progress = foreground_configuration_return_progress(data, event, foreground_rows, export_writer,
+                            admission_rows=events.get(ADMISSION_EVENT, ()))
                         if return_progress is not None:
                             configuration_returns[event] = return_progress
                     wait_hash = hashlib.sha256() if root_native_low else None
@@ -26907,11 +27733,15 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
         result['commonEvidence']=common_evidence_summary(common_availability,common_members,current_pid,
             export_writer=export_writer,hidhide_failure_locations=hidhide_failure_locations,
             lighting_action_window=lighting_action_window)
+        result['commonEvidence']['win5ReturnSlotContext']=win5_return_slot_context(result['files'],common_members)
         crash_mirrors = crash_module_mirror_evidence(ui_presentation_members)
         if crash_mirrors is not None:
             result['commonEvidence']['webviewCrashModuleMirrorEvidence'] = crash_mirrors
         result['commonEvidence']['monitorCpuTemperatureExportEvidence'] = monitor_temperature_export_evidence(
             monitor_export_summary, selections[MONITOR_EXPORT_STATE])
+        gamepad_status = monitor_gamepad_status_preferences(monitor_export_summary, selections[MONITOR_EXPORT_STATE])
+        if gamepad_status is not None:
+            result['commonEvidence']['monitorGamepadStatusPreferences'] = gamepad_status
         result['commonEvidence']['monitorExportSnapshotLink'] = monitor_link.result(
             monitor_export_summary, selections[MONITOR_EXPORT_STATE])
         monitor_detail = common_availability.get('monitorDetail')

@@ -155,6 +155,9 @@ await test('production native path has no Windows focus, PID gate, virtual outpu
  for(const forbidden of ['GetForegroundWindow','GetWindowThreadProcessId','foregroundPid','SetForegroundWindow','SetFocus(','AttachThreadInput','sendMenuChord','SendInput','inputHostSubmit','outputTarget','g_frontendButtonPulse.request'])assert(!body.includes(forbidden),forbidden);
  const sharedStart=main.indexOf('static json nativeSteamMenuButton('),shared=main.slice(sharedStart,start);
  assert(sharedStart>=0);assert(main.includes('"operation","menu.button"'));assert(shared.includes('"menu.button"'));assert(body.includes('nativeSteamMenuButton(quick,allowed,followup,coldDeadline,requestId,quick?&origin:nullptr)'));assert(body.includes('keyDelivered'));assert(body.includes('menuStateVerified'));assert(body.includes('focusChangedByYmcc'));assert(body.includes('standaloneCurrent(generation)'));
+ const pressGate=body.indexOf('!sharedPowerLifecycleCurrent(powerScope)'),serial=body.indexOf('gamepadSerialSubmit(');
+ assert(body.includes('const auto powerScope=press->power;')&&!body.includes('captureSharedPowerLifecycle('));
+ assert(pressGate>=0&&serial>pressGate&&body.indexOf('sharedPowerLifecycleCurrent(powerScope)',serial)>serial);
  const shortcut=fs.readFileSync('native/shortcut_steam_buttons.h','utf8');
  assert(shortcut.includes('nativeSteamMenuButton(quick,allowed,json(),coldDeadline,actionEpoch,quick?&origin:nullptr)'));
  for(const forbidden of ['SendCtrl1','g_frontendButtonPulse.request','focusBeginReturnToPreviousWindow','nativeFrontendButtonTargetEpoch'])assert(!shortcut.includes(forbidden),forbidden);

@@ -3,7 +3,8 @@ import { subscribePolicyGameStatus } from './gamePolicyTarget';
 import { canAutoPrepareTrainer, cancelAutomaticTrainerPreparations, getGameTrainerState, getReadyGameTrainer, prepareGameTrainer, readGameTrainerCatalogDueAt, trainerTaskKey, refreshGameTrainerData, subscribeGameTrainerState } from './gameTrainer';
 import { startGameTrainerRecovery } from './gameTrainerRecovery';
 import { getSettingsGeneration } from './settingsRepository';
-import { getUiSetting, loadUiSettings, uiSettingsLoaded } from './uiSettings';
+import { getUiSetting, refreshUiScopedSwitch } from './uiSettings';
+import { captureSharedPowerPublicationPermit } from './powerLifecycleState';
 import { subscribeTrainerLifecycle } from './trainerLifecycle';
 
 const catalogCheckKey = 'yeman.trainer.catalog-next-check.v1';
@@ -27,13 +28,13 @@ export function startGameTrainerAutoPrepare(): () => void {
   let stopped = false;
   // The lifecycle adapter also gates Ready during WebView confirmation.
   let paused = true;
-  let initialized = false;
+  let initialized = false, preferenceEnabled = false;
   let powerEpoch = 0, preferenceAttempt = -1, preferenceReadPending = false;
   let preferenceRetryConfirmed = false, preferenceRetryUsed = false;
   let game: DetectedGame | null = null;
   let gameEpoch = 0;
   let catalogEpoch = 0;
-  let sourceGeneration = getSettingsGeneration();
+  let sourceGeneration = getSettingsGeneration(), observedPreferenceGeneration = sourceGeneration;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let catalogTimer: ReturnType<typeof setTimeout> | null = null;
   let catalogDueAt = catalogNextCheck(Date.now());
@@ -53,17 +54,22 @@ export function startGameTrainerAutoPrepare(): () => void {
   const scheduleCatalog = () => {
     if (catalogTimer !== null) clearTimeout(catalogTimer);
     catalogTimer = null;
-    if (catalogAttempt || stopped || paused || !initialized || !getUiSetting('trainerAutoPrepare') || !hasCatalogDemand()) return;
+    if (stopped || paused || !initialized) return;
+    if (observedPreferenceGeneration !== getSettingsGeneration()) { onPreferenceChange(); return; }
+    if (catalogAttempt || !preferenceEnabled || !hasCatalogDemand()) return;
+    const timerEpoch = catalogEpoch;
     catalogTimer = setTimeout(async () => {
+      if (timerEpoch !== catalogEpoch) return;
       catalogTimer = null;
-      if (stopped || paused || !getUiSetting('trainerAutoPrepare') || !hasCatalogDemand()) return;
+      if (stopped || paused || !initialized || !preferenceEnabled || !hasCatalogDemand()) return;
+      if (observedPreferenceGeneration !== getSettingsGeneration()) { onPreferenceChange(); return; }
       if (Date.now() < Math.max(catalogDueAt, catalogOpenUntil)) { scheduleCatalog(); return; }
       const generation = getSettingsGeneration();
       const catalogObservation = catalogEpoch;
       const attempt: CatalogAttempt = { hintRead: restoreCatalogDueAt ? new AbortController() : null, refreshStarted: false };
       catalogAttempt = attempt;
       const catalogCurrent = () => catalogAttempt === attempt && !stopped && !paused && catalogObservation === catalogEpoch &&
-        getUiSetting('trainerAutoPrepare') && generation === getSettingsGeneration();
+        preferenceEnabled && generation === getSettingsGeneration();
       try {
         // A fresh browser profile can still have a valid durable deadline.
         if (attempt.hintRead) {
@@ -118,6 +124,7 @@ export function startGameTrainerAutoPrepare(): () => void {
     timer = null;
     if (stopped || paused || !initialized) return;
     const generation = getSettingsGeneration();
+    if (observedPreferenceGeneration !== generation) { onPreferenceChange(); return; }
     if (sourceGeneration !== generation) {
       sourceGeneration = generation;
       retryAt.clear(); transientFailures.clear();
@@ -127,7 +134,7 @@ export function startGameTrainerAutoPrepare(): () => void {
       try { localStorage.removeItem(catalogCheckKey); } catch { /* Advisory only. */ }
       scheduleCatalog();
     }
-    if (!getUiSetting('trainerAutoPrepare')) { cancelAutomaticTrainerPreparations(); return; }
+    if (!preferenceEnabled) { cancelAutomaticTrainerPreparations(); return; }
     const target = game;
     const targetEpoch = gameEpoch;
     const current = () => !stopped && !paused && targetEpoch === gameEpoch && generation === getSettingsGeneration() &&
@@ -138,11 +145,12 @@ export function startGameTrainerAutoPrepare(): () => void {
     const instance = key + '|' + target.pid + '|' + target.processCreated;
     const delay = Math.max(2500, (retryAt.get(instance) || 0) - Date.now());
     timer = setTimeout(() => {
+      if (targetEpoch !== gameEpoch) return;
       timer = null;
-      if (stopped || paused || targetEpoch !== gameEpoch) return;
+      if (stopped || paused || !initialized) return;
       if (generation !== getSettingsGeneration()) { schedule(); scheduleCatalog(); return; }
       if (!current()) return;
-      if (!getUiSetting('trainerAutoPrepare') || game?.pid !== target.pid || game.processCreated !== target.processCreated || trainerTaskKey(detectedGameName(game), game.path) !== key) return;
+      if (!preferenceEnabled || game?.pid !== target.pid || game.processCreated !== target.processCreated || trainerTaskKey(detectedGameName(game), game.path) !== key) return;
       if (retryAt.size >= 128 && !retryAt.has(instance)) { const oldest = retryAt.keys().next().value!; retryAt.delete(oldest); transientFailures.delete(oldest); }
       retryAt.set(instance, Date.now() + 3600000);
       if (getReadyGameTrainer(name, target.path, target)) { retryAt.set(instance, Date.now() + 86400000); schedule(); return; }
@@ -156,32 +164,51 @@ export function startGameTrainerAutoPrepare(): () => void {
     }, delay);
   };
   const initializePreferences = () => {
-    if (stopped || paused || initialized) return;
-    if (uiSettingsLoaded()) { initialized = true; return; }
-    if (preferenceReadPending) return;
+    if (stopped || paused || initialized || preferenceReadPending) return;
+    const permit = captureSharedPowerPublicationPermit();
+    if (!permit) return;
     if (preferenceAttempt === powerEpoch) {
       if (!preferenceRetryConfirmed || preferenceRetryUsed) return;
       preferenceRetryUsed = true;
     }
-    preferenceAttempt = powerEpoch;
+    const epoch = powerEpoch, generation = getSettingsGeneration();
+    observedPreferenceGeneration = generation;
+    preferenceAttempt = epoch;
     preferenceReadPending = true;
-    void loadUiSettings().then(() => {
-      if (stopped) return;
+    // Queue behind the toggle. Its old reply can be retired even when OFF was durable.
+    void refreshUiScopedSwitch('trainerAutoPrepare', permit).then(saved => {
+      if (stopped || paused || epoch !== powerEpoch || generation !== getSettingsGeneration() || !permit.current()) return;
+      preferenceEnabled = saved;
       initialized = true;
       schedule(); scheduleCatalog();
     }).catch(() => {
-      // Until the preferences are known, leave automatic work disarmed.
+      // Until a current read proves the preference, neither timer may arm.
     }).finally(() => {
       preferenceReadPending = false;
       if (initialized || stopped || paused) return;
-      // A confirmed Ready may have arrived while the read was still settling.
+      if (epoch === powerEpoch && (!permit.current() || generation !== getSettingsGeneration())) preferenceAttempt = -1;
       initializePreferences();
-      if (initialized) { schedule(); scheduleCatalog(); }
     });
+  };
+  const onPreferenceChange = () => {
+    if (stopped) return;
+    const generation = getSettingsGeneration();
+    if (observedPreferenceGeneration === generation &&
+        (!initialized || preferenceEnabled === getUiSetting('trainerAutoPrepare'))) return;
+    observedPreferenceGeneration = generation;
+    initialized = false;
+    ++powerEpoch; ++gameEpoch; ++catalogEpoch;
+    preferenceRetryConfirmed = preferenceRetryUsed = false;
+    if (catalogAttempt?.refreshStarted) restoreCatalogDueAt = true;
+    retireCatalogHint();
+    retirePreparation();
+    schedule(); scheduleCatalog();
+    initializePreferences();
   };
   const stopRecovery = startGameTrainerRecovery();
   const stopLifecycle = subscribeTrainerLifecycle(() => {
     paused = true;
+    initialized = false;
     ++powerEpoch;
     preferenceRetryConfirmed = preferenceRetryUsed = false;
     ++gameEpoch;
@@ -194,11 +221,10 @@ export function startGameTrainerAutoPrepare(): () => void {
     if (catalogAttempt?.refreshStarted) restoreCatalogDueAt = true;
     retireCatalogHint();
     retirePreparation();
-  }, () => { if (paused) { paused = false; initializePreferences(); schedule(); scheduleCatalog(); } }, () => {
-    if (stopped || paused || initialized || preferenceAttempt !== powerEpoch || preferenceRetryUsed) return;
-    preferenceRetryConfirmed = true;
+  }, () => { paused = false; initializePreferences(); }, () => {
+    if (stopped || paused || initialized) return;
+    if (preferenceAttempt === powerEpoch && !preferenceRetryUsed) preferenceRetryConfirmed = true;
     initializePreferences();
-    if (initialized) { schedule(); scheduleCatalog(); }
   });
   const stopGame = subscribePolicyGameStatus((next) => {
     const changed = !!game !== !!next || game && next && (game.pid !== next.pid || game.processCreated !== next.processCreated || game.identityGeneration !== next.identityGeneration || trainerTaskKey(detectedGameName(game), game.path) !== trainerTaskKey(detectedGameName(next), next.path));
@@ -212,11 +238,11 @@ export function startGameTrainerAutoPrepare(): () => void {
     if (!isGameStatusCurrent()) retirePreparation();
     schedule(); scheduleCatalog();
   });
-  const onPreferenceChange = () => { ++catalogEpoch; retireCatalogHint(); schedule(); scheduleCatalog(); };
   const stopTrainerState = subscribeGameTrainerState(() => {
-    if (sourceGeneration !== getSettingsGeneration()) onPreferenceChange();
+    if (observedPreferenceGeneration !== getSettingsGeneration()) onPreferenceChange();
   });
   window.addEventListener('ui-settings:changed', onPreferenceChange);
+  window.addEventListener('ui-settings:loaded', onPreferenceChange);
   for (const event of catalogWindowEvents) window.addEventListener(event, onWindowOpened);
   return () => {
     stopped = true;
@@ -229,6 +255,7 @@ export function startGameTrainerAutoPrepare(): () => void {
     stopLifecycle();
     stopTrainerState();
     window.removeEventListener('ui-settings:changed', onPreferenceChange);
+    window.removeEventListener('ui-settings:loaded', onPreferenceChange);
     for (const event of catalogWindowEvents) window.removeEventListener(event, onWindowOpened);
     cancelAutomaticTrainerPreparations();
   };

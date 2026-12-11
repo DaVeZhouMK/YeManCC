@@ -121,7 +121,73 @@ template<class Check> static void checkQuickAccessPress(const Config& cfg,Check 
     check("qam-down-origin-reclaimed-current-up-once",submits==prior+1&&qualified==3&&submitted.origin.window==b&&!quickAccessPress.generation);
     quickAccessCapture=nullptr;standaloneSubmit=recordAction;active=false;
 }
+template<class Check> static void checkStandalonePowerPress(Check check) {
+    using namespace ymcc::sleeppower;
+    static SharedPowerV1 power;
+    static unsigned captures=0,submits=0,actions=0;
+    static ScreenQuickAccessPress submitted;
+    power={};power.generation=17;power.flags=kKnown|kHardwareAllowed;
+    captures=submits=actions=0;
+    standaloneCancel();
+    quickAccessCapture=[](ScreenQuickAccessPress& press,const QuickAccessActivation&) noexcept {++captures;press.power=power;};
+    standaloneSubmit=[](StandaloneAction action,UINT_PTR generation,const ScreenQuickAccessPress* press){
+        ++submits;
+        const bool current=press&&press->generation==generation&&press->action==action&&samePowerRevocation(press->power,power);
+        if(press)submitted=*press;
+        if(current)++actions;
+        standaloneFinish(generation,current?StandaloneStatus::Accepted:StandaloneStatus::PowerBlocked);return true;
+    };
+    auto cfg=profileDefault(0);cfg.standaloneSpecialMode=StandaloneSpecialMode::PS5;activeProfile=appliedProfile=0;
+    {std::lock_guard<std::mutex> lock(mutex);core.config=cfg;}
+    for(const int index:{1,2}){
+        const auto action=index==1?StandaloneAction::SteamMainMenu:StandaloneAction::MicrophoneMute;
+        const std::string label=index==1?"standalone-main":"standalone-mute";
+        const auto captured=power;const auto down=captures,queued=submits,ran=actions;
+        buttonEventAtHit(cfg,index,901,0,true);
+        ++power.observedNotificationSequence;
+        buttonEventAtHit(cfg,index,901,2,true);
+        check(label+"-late-up-keeps-original-power",captures==down+1&&submits==queued+1&&actions==ran&&
+            submitted.action==action&&submitted.power.observedNotificationSequence==captured.observedNotificationSequence);
+        buttonEventAtHit(cfg,index,902,0,true);buttonEventAtHit(cfg,index,902,2,true);
+        check(label+"-fresh-down-after-ready",captures==down+2&&submits==queued+2&&actions==ran+1);
+        buttonEventAtHit(cfg,index,903,0,true);handleButtonCaptureLoss(index,903);buttonEventAtHit(cfg,index,903,2,true);
+        check(label+"-capture-loss-retires-scope",submits==queued+2&&!standaloneButtonPress(index).generation);
+    }
+    const auto queued=submits;
+    buttonEventAtHit(cfg,2,904,0,true);
+    cfg.standaloneSpecialMode=StandaloneSpecialMode::SteamDeck;
+    {std::lock_guard<std::mutex> lock(mutex);core.config=cfg;}
+    buttonEventAtHit(cfg,2,904,2,true);
+    check("standalone-action-cannot-change-between-down-and-up",submits==queued);
+    quickAccessCapture=nullptr;standaloneSubmit=recordAction;
+}
 static UINT batchAccepted=4;
+template<class Check> static void checkSummonPowerPress(Check check) {
+    using namespace ymcc::sleeppower;
+    static SharedPowerV1 current;
+    current={};current.generation=19;current.flags=kKnown|kHardwareAllowed;
+    ownerPowerCapture=[](SharedPowerV1& out){out=current;return powerAdmitted(out);};
+    ownerPowerCurrent=[](const SharedPowerV1& captured){return samePowerRevocation(captured,current);};
+    auto cfg=profileDefault(0);cfg.summonPosition=SummonPosition::Right;
+    {std::lock_guard<std::mutex> lock(mutex);core.config=cfg;}
+    const bool wasDryRun=dryRun;dryRun=false;
+    const auto down=[&](UINT32 id){buttonEventAtHit(cfg,0,id,0,true);};
+    const auto up=[&](UINT32 id){UINT_PTR token=0;buttonEventAtHit(cfg,0,id,2,true,false,&token);return token;};
+    SharedPowerV1 consumed;
+    down(920);++current.observedNotificationSequence;
+    check("summon-stale-up-cannot-post",up(920)==0);
+    down(921);const auto queued=up(921);++current.suspendSerial;
+    check("summon-queued-click-retires-after-suspend",queued&&!takeSummonClick(queued,consumed));
+    down(922);const auto old=up(922);down(923);const auto fresh=up(923);
+    check("summon-old-message-cannot-consume-fresh-click",old&&fresh&&old!=fresh&&!takeSummonClick(old,consumed));
+    check("summon-fresh-click-delivers-original-scope-once",takeSummonClick(fresh,consumed)&&
+        samePowerRevocation(consumed,current)&&!takeSummonClick(fresh,consumed));
+    down(924);const auto cancelled=up(924);buttonsReleaseMapped();
+    check("summon-withdrawal-clears-queued-click",cancelled&&!takeSummonClick(cancelled,consumed));
+    down(925);handleButtonCaptureLoss(0,925);
+    check("summon-capture-loss-clears-down-scope",!summonDownPower.generation&&!up(925));
+    ownerPowerCapture=nullptr;ownerPowerCurrent=nullptr;dryRun=wasDryRun;
+}
 static std::vector<std::vector<INPUT>> inputBatches;
 static UINT WINAPI recordInput(UINT count,LPINPUT inputs,int size) {
     if(size!=sizeof(INPUT))return 0;
@@ -215,6 +281,8 @@ int main(int argc,char** argv) {
         deferAction=true;buttonEventAtHit(cfg,2,777,0,true);buttonEventAtHit(cfg,2,777,2,true);const auto stale=deferredGeneration;
         standaloneCancel();standaloneFinish(stale,StandaloneStatus::Accepted);check("cancel-rejects-late-action-receipt",!standaloneCurrent(stale)&&!standalonePending.load());
         checkQuickAccessPress(cfg,check);
+        checkStandalonePowerPress(check);
+        checkSummonPowerPress(check);
         standaloneSubmit=nullptr;result["ok"]=std::all_of(result["cases"].begin(),result["cases"].end(),[](const Json& row){return row["ok"]==true;});
         std::ofstream out(argv[1]);out<<result.dump(2);std::cout<<result.dump()<<'\n';return result["ok"]==true?0:1;
     }

@@ -16,10 +16,18 @@ static void nativeShortcutFeedback(const std::string& action,const char* state,c
         {"occurredAtUnixMs",now},{"expiresAtUnixMs",now+(std::strcmp(state,"failed")==0?5000:2500)},
         {"powerGeneration",power},{"presentation",{{"fullscreen",true},{"leftMonitor",true}}}};
     if(value.is_object()&&!value.empty())result["value"]=value;
+    // A bound result cannot borrow the scope of a later Ready publication.
     if(powerScope)result["powerScope"]=*powerScope;
+    else {
+        auto source=g_gamepadSerialReady;
+        if(!source.generation&&!captureSharedPowerLifecycle(source))return;
+        if(source.generation!=power)return;
+        result["powerScope"]=json::array({source.generation,source.suspendSerial,source.observedNotificationSequence});
+    }
     if(powerPublicationRevision)result["powerPublicationRevision"]=*powerPublicationRevision;
     if(nativeDocument)result["nativeDocument"]=std::to_string(nativeDocument);
-    (void)gamepadSerialTryPostEvent("input.shortcutFeedback",result,power,revision);
+    if(ymcc::shortcutActionDeliveryCurrent("input.shortcutFeedback",result,&readSharedSystemPower))
+        (void)gamepadSerialTryPostEvent("input.shortcutFeedback",result,power,revision);
     } catch (...) {} // An unavailable notification must not replay an action.
 }
 static void nativeShortcutFeedbackFromResult(const std::string& event,const json& data) {

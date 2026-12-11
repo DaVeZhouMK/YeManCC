@@ -88,6 +88,10 @@ static long long g_nativeKeyboardShortcutRevision=1;
 static bool g_mainWindowWasMaximized=false;
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& out);
 static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& expected);
+namespace ymcc::screenpads {
+// Fixture port for current-power/readiness checks; shared input and button-configuration owners are modeled separately.
+static bool summonPowerCurrent(const ymcc::sleeppower::SharedPowerV1& power){return sharedPowerLifecycleCurrent(power)&&g_inputReady.load(std::memory_order_acquire);}
+}
 static void gameOverlaySurfaceRecord(const char*,const json& =json::object())noexcept{}
 static json dismissReceipt;
 static void appendNativeLifecycleLog(const char* event,const json& data){
@@ -272,6 +276,9 @@ static void monitorHudPulseRetire(){throw std::logic_error("unselected HUD pulse
 static bool monitorControlCurrent(){throw std::logic_error("unselected monitor control lease");}
 static void monitorControlClose(){throw std::logic_error("unselected monitor control close");}
 namespace ymcc::monitorgamepad {struct PowerScope{std::uint64_t generation=0,suspend=0,notification=0;};}
+using StatusScope=ymcc::monitorgamepad::PowerScope;
+static StatusScope gamepadStatusScope(const ymcc::sleeppower::SharedPowerV1& power) noexcept{return {power.generation,power.suspendSerial,power.observedNotificationSequence};}
+static void gamepadStatusRefreshAccessories(HWND,const StatusScope&) noexcept {} // Disabled status-overlay port in this fixture.
 static struct {
  bool enabled()const{return false;}
  void reconcilePower(HWND,ymcc::monitorgamepad::PowerScope,void(*)(),std::uint64_t){throw std::logic_error("unselected gamepad status reconcile");}

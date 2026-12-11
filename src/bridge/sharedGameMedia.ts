@@ -840,14 +840,20 @@ export function startSharedGameMedia(){
   }
   async function refresh(repair=false){
     if(disposed||admissionSuspended||wallpaperPowerBlocked())return;
-    const power=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(power),operation=sharedPowerOperationKey(power);
-    if(!scope||!operation||power?.scopeReadbackPending)return;
+    const power=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(power);
+    if(!scope||power?.scopeReadbackPending)return;
+    // Capture the validated numbers once. Each row still checks fresh authority.
+    const [generation,suspendSerial,notificationSequence]=scope;
+    const admissionRevision=power?.admissionRevision??0;
     if(refreshWork){refreshAgain=true;return;}
     const powerEpoch=captureWallpaperPower(),work=new AbortController();refreshWork=work;
     refreshRepairActive=repair;refreshReadFailed=refreshReadConfirmed=false;
     const stillAdmitted=()=>{
       const live=getSharedPowerLifecycle();
-      return !disposed&&!admissionSuspended&&wallpaperPowerCurrent(powerEpoch)&&!live?.scopeReadbackPending&&sharedPowerOperationKey(live)===operation;
+      return !disposed&&!admissionSuspended&&wallpaperPowerCurrent(powerEpoch)&&live!==null&&
+        !live.scopeReadbackPending&&isSharedPowerLifecycleAdmitted(live)&&live.generation===generation&&
+        live.suspendSerial===suspendSerial&&live.observedNotificationSequence===notificationSequence&&
+        (live.admissionRevision??0)===admissionRevision;
     };
     const current=()=>refreshWork===work&&stillAdmitted();
     try{

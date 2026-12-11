@@ -3,7 +3,7 @@ import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 import {closeBrace} from './fixtures/hc_remaining_model_capabilities/expectations.mjs';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const runner=fileURLToPath(import.meta.url),repo=path.resolve(path.dirname(runner),'..'),workspace=path.resolve(repo,'../../..');
-const control=process.argv[2]||'';if(!['','--ignore-owner','--ignore-cancellation'].includes(control)||process.argv.length>3)throw Error('Unknown arguments');
+const control=process.argv[2]||'';if(!['','--ignore-owner','--ignore-cancellation','--generation-only'].includes(control)||process.argv.length>3)throw Error('Unknown arguments');
 const root=path.join(workspace,'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/WindowsInventory-20261018');
 const out=path.join(root,new Date().toISOString().replace(/[:.]/g,'-')+(control||'-baseline'));fs.mkdirSync(out,{recursive:true});
 const sha=b=>createHash('sha256').update(b).digest('hex'),inputs=[];
@@ -13,10 +13,12 @@ const save=()=>fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify(resu
 try{
  const source=freeze(path.join(repo,'native/main.cpp')).toString('utf8');fs.writeFileSync(path.join(out,'main.cpp.snapshot'),source);
  let fixture=freeze(path.join(repo,'tools/fixtures/hc_windows_inventory/harness.cpp')).toString('utf8');
- const bindings=[['PROVIDER','inputCaptureSensorProviderKey'],['JSON','inputCaptureWindowsInventoryJson'],['OBSERVE','inputCaptureObserveWindowsInventory']];
+ const block=source.match(/^struct WindowsInventoryPermit \{[\s\S]*?^static .* g_windowsSensorInventory;$/m)?.[0];if(!block)throw Error('Inventory cache owner');
+ fixture=fixture.replace('// @@INVENTORY_TYPES@@',block).replace('// @@CACHED_STATUS@@',['inputCaptureWindowsInventoryTicket','inputCaptureWindowsSensorStatus'].map(name=>extract(source,name).code).join('\n'));
+ const bindings=[['PROVIDER','inputCaptureSensorProviderKey'],['JSON','inputCaptureWindowsInventoryJson'],['OBSERVE','inputCaptureObserveWindowsInventory'],['SCHEDULE','inputCaptureScheduleWindowsInventory']];
  for(const [marker,name]of bindings){const part=extract(source,name);result.sourceBindings.push({...part,code:undefined});fixture=fixture.replace('// @@'+marker+'_FUNCTION@@',part.code);}
  const actor=extract(source,'inputCaptureSensorThreadProc');const marker='// Metadata census runs after every command in this batch is acknowledged.';
- const start=actor.code.indexOf('if(!shutdown)',actor.code.indexOf(marker)),open=actor.code.indexOf('{',start),end=closeBrace(actor.code,open)+1;
+ const start=actor.code.indexOf('if(!shutdown && !inputCaptureSensorStopRequested())',actor.code.indexOf(marker)),open=actor.code.indexOf('{',start),end=closeBrace(actor.code,open)+1;
  if(start<0||open<0||end<=open||!actor.code.slice(0,start).includes('g_sensorThreadMailbox.complete(ticket,success);'))throw Error('Census must follow ticket acknowledgement');
  const commandLoop=actor.code.indexOf('while (const auto ticket=g_sensorThreadMailbox.take())'),commandOpen=actor.code.indexOf('{',commandLoop),commandEnd=closeBrace(actor.code,commandOpen)+1;
  if(!(commandEnd<start&&actor.code.indexOf('bool shutdown=false;')<commandLoop))throw Error('Census must follow entire command batch');
@@ -34,6 +36,11 @@ try{
   const header=path.join(out,'sensor_inventory.h'),original=fs.readFileSync(header,'utf8');
   const changed=original.replaceAll('if(cancelled())','if(false)');if(changed===original)throw Error('Negative cancellation anchor');fs.writeFileSync(header,changed);
  }
+ if(control==='--generation-only'){
+  const guard='return cancellation&&!cancellation.cancelled()&&sharedPowerLifecycleCurrent(power)&&!cancellation.cancelled();';
+  if(fixture.split(guard).length!==2)throw Error('Inventory permit negative anchor');
+  fixture=fixture.replace(guard,'return power.generation==fixturePower;');
+ }
  fs.writeFileSync(path.join(out,'inventory.cpp'),fixture);
  const vcvars='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
  for(const configuration of ['Release','Checked']){
@@ -48,6 +55,9 @@ try{
   result.configurations.push({configuration,exitCode:run.status,...data});
   if(control){if(run.status!==1||data.status!=='fail'||!data.failures?.length)throw Error('Negative control must fail executable assertions');}
   else if(run.status!==0||data.status!=='pass')throw Error('Executable assertions failed: '+configuration);
+  if(control==='--generation-only')for(const label of ['withdrawal retires live inventory without starting another query','same-generation Ready cannot requalify old metadata','same-generation revocation during enumeration prevents second kind']){
+   if(!data.failures.includes(label))throw Error('Missing generation-only failure: '+label);
+  }
  }
  result.inputIntegrity=inputs.map(p=>({...p,unchanged:sha(fs.readFileSync(p.path))===p.sha256}));if(result.inputIntegrity.some(p=>!p.unchanged))throw Error('Frozen inputs changed during execution');
  result.status=control?'negative-control-detected':'pass';save();console.log(JSON.stringify({status:result.status,out,configurations:result.configurations.map(({configuration,checks,failures})=>({configuration,checks,failures}))},null,2));

@@ -80,6 +80,7 @@ const ensureStartupPcie=(_state:any)=>{};
 const observePowerChangePerformanceRestore=(_state:any)=>{};
 const continueGamepadTdp=(_state:any)=>{};
 let dynamicBackgroundGeneration=0,lastDynamicGameIdentity=null,dynamicBackgroundNoGameTimer=null;
+${app.match(/^let dynamicBackgroundFollowup: [^\r\n]+;/m)?.[0]??''}
 const isUiVisible=()=>ports.backgroundVisible?.()??true;
 const dynamicBackgroundAllowed=()=>ports.backgroundAllowed?.()??true;
 const detectGame=()=>ports.backgroundDetect?.()??Promise.resolve(null);
@@ -135,6 +136,7 @@ ${gameReadyWatch}
 function observe(state:any){observedSharedPower=state;${body}}
 return {calls,retries,observe,watchFan,ready:onPowerResumeReady,sharedOptions:${closing[1]??"{}"},requestSharedBackgroundRefresh,
 holdBackground(){const power=getSharedPowerLifecycle();sharedMediaPending={notificationSequence:power?.observedNotificationSequence,admissionRevision:power?.admissionRevision??0};},
+${app.includes('let dynamicBackgroundFollowup:')?'holdBackgroundFollowup(){const power=getSharedPowerLifecycle();dynamicBackgroundFollowup={generation:dynamicBackgroundGeneration,power};},':''}
 stop(){stopResumeWatch?.();stopSharedFanWakeWatch?.();${sleepPlans?stopBody:'resumeLifecycleActive=false;resumePreparation?.abort.abort();resumePreparation=null;resumeQueue.invalidate();'+gameReadyStop}},
 sleepSchedule:scheduleSleepPowerPlanOptimization,
 sleepState(){return{pending:!!sleepPlanOptimizationRequest,confirming:typeof sleepPlanOptimizationConfirmation!=='undefined'&&!!sleepPlanOptimizationConfirmation};},

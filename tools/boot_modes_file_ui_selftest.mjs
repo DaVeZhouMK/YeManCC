@@ -99,7 +99,7 @@ async function editorPeek(page,mode,height){
  const file=await captureBootFixturePng(page,out,height+'-'+mode+'-editor.png');report.screenshots.push(file);
  await command(page,'back');await page.locator('.boot-workbench').waitFor({state:'detached'});await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));const returned=await edit.evaluate(el=>el===document.activeElement),actual=await page.evaluate(()=>({tag:document.activeElement?.tagName,text:document.activeElement?.textContent?.trim().slice(0,80),className:document.activeElement?.className}));if(!returned)report.navigationFailures.push({height,mode,expected:'edit trigger',actual,rule:'B must restore focus to the reachable opener after asynchronous loading'});return {returned,actual};
 }
-async function editPersonaThroughUi(page,mode,persona,softwareCheck=false){
+async function editPersonaThroughUi(page,mode,persona,softwareCheck=false,expectedAutoBackend){
  const labels={disabled:'关闭虚拟手柄',elite:'Xbox',steamdeck:'SteamDeck','dualsense-edge':'PS5'};
  const card=page.locator('.boot-mode-cards button').nth(ids.indexOf(mode));await focus(page,card);await command(page,'confirm');
  const edit=page.getByRole('button',{name:'编辑配置',exact:true});await focus(page,edit);await command(page,'confirm');await page.locator('.boot-workbench').waitFor();
@@ -114,6 +114,7 @@ async function editPersonaThroughUi(page,mode,persona,softwareCheck=false){
  const beforeProfiles=globalProfiles();
  let mousePreset;
  if(persona!=='steamdeck'){
+  if(expectedAutoBackend)assert.equal((await mouse.innerText()).trim(),'关闭');
   await command(page,'nav-right');assert(await mouse.evaluate(el=>el===document.activeElement),'Right from persona must reach mouse');
   await command(page,'nav-left');assert(await dropdown.evaluate(el=>el===document.activeElement),'Left from mouse must return to persona');
   await command(page,'nav-right');await command(page,'confirm');await page.locator('[role="listbox"]').waitFor();
@@ -147,9 +148,19 @@ async function editPersonaThroughUi(page,mode,persona,softwareCheck=false){
   }
   if(mode==='global')assert.equal(active.read().gamepad.mouseMode,'auto','global policy was not saved to gamepad');
  }
+ if(expectedAutoBackend){
+  assert.equal(active.read().gamepad.mouseBackend,expectedAutoBackend);
+  const receipt=await page.evaluate(()=>window.__bootFileDocument.global.input);
+  for(const input of [saved.global.input,receipt])assert.deepEqual([input.mouse,input.mousePolicy,input.mouseBackend],['auto','auto',expectedAutoBackend]);
+ }
  await command(page,'back');await page.locator('.boot-workbench').waitFor({state:'detached'});
- await focus(page,edit);await command(page,'confirm');await page.locator('.boot-workbench').waitFor();await focus(page,category);await command(page,'confirm');assert.equal((await page.locator('[data-field="input.persona"] button').innerText()).trim(),labels[persona],'reopening reset the saved persona');const software=softwareOwner?await verifySoftwareOwner({page,mode,owner:softwareOwner,saved:active.read().extensions.bootModes,focus,command,read:active.read}):undefined;await command(page,'back');await page.locator('.boot-workbench').waitFor({state:'detached'});
- return {changedThroughDropdown:true,savedOnce:true,reopened:true,persona,...(software?{software}:{})};
+ await focus(page,edit);await command(page,'confirm');await page.locator('.boot-workbench').waitFor();await focus(page,category);await command(page,'confirm');assert.equal((await page.locator('[data-field="input.persona"] button').innerText()).trim(),labels[persona],'reopening reset the saved persona');
+ if(expectedAutoBackend){
+  assert.equal((await mouse.innerText()).trim(),'自动','reopening reset the mouse policy');
+  assert.equal(await page.evaluate(()=>window.__bootFileDocument.global.input.mouseBackend),expectedAutoBackend);
+ }
+ const software=softwareOwner?await verifySoftwareOwner({page,mode,owner:softwareOwner,saved:active.read().extensions.bootModes,focus,command,read:active.read}):undefined;await command(page,'back');await page.locator('.boot-workbench').waitFor({state:'detached'});
+ return {changedThroughDropdown:true,savedOnce:true,reopened:true,persona,...(software?{software}:{}),...(expectedAutoBackend?{reopenedMouseBackend:expectedAutoBackend}:{})};
 }
 const cases=[];
 for(const target of ids)cases.push({kind:'absent',source:'global',target});
@@ -160,6 +171,7 @@ for(const target of ids)cases.push({kind:'custom',source:'global',target,custom:
 for(const target of ids)cases.push({kind:'preparation-retry',source:'global',target});
 for(const target of ids)cases.push({kind:'fault',source:'global',target,fault:'malformed-module'});
 for(const fault of ['write-failure','corrupt-backup','corrupt-no-backup','future-schema'])cases.push({kind:'fault',source:'global',target:'xbox-steam',fault});
+for(const [oldMouseBackend,expectedAutoBackend] of [['steam','ymcc'],['joyxoff','joyxoff']])cases.push({kind:'auto-from-'+oldMouseBackend,source:'global',target:'global',custom:'disabled',oldMouseBackend,expectedAutoBackend});
 if(softwareOwnerOnly){const selected=cases.filter(row=>row.kind==='custom');assert.equal(selected.length,4);cases.splice(0,cases.length,...selected);}
 if(legacyOriginOnly){const selected=cases.filter(row=>row.kind==='transition'&&row.target==='global');assert.equal(selected.length,4);cases.splice(0,cases.length,...selected);}
 if(rangeArgs.length||listArgs.length){
@@ -271,7 +283,7 @@ try{
  progress('ui-build-end');
  report.timing.buildMs=performance.now()-started;const publicRoot=path.join(repo,'public');
  server=http.createServer((req,res)=>{const relative=decodeURIComponent((req.url||'/').split('?')[0]).replace(/^\//,'')||'index.html';let file;if(['index.html','boot-browser.js','boot-browser.css'].includes(relative))file=path.join(ui,relative);else{const candidate=path.resolve(publicRoot,relative);if(candidate.startsWith(publicRoot+path.sep)&&fs.existsSync(candidate)&&fs.statSync(candidate).isFile()){file=candidate;pin(path.relative(repo,file).replaceAll('\\','/'));}}if(!file){res.writeHead(404);res.end();return;}res.setHeader('Content-Type',file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':file.endsWith('.svg')?'image/svg+xml':file.endsWith('.mp4')?'video/mp4':file.endsWith('.jpg')?'image/jpeg':'text/html');res.end(fs.readFileSync(file));});await listenBootFixture(server);const origin='http://127.0.0.1:'+server.address().port;
- browserRun=await launchBootBrowser(()=>createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_boot_preview.cjs')('playwright').chromium);browser=browserRun.browser;
+ browserRun=await launchBootBrowser(()=>createRequire(import.meta.url)('playwright').chromium);browser=browserRun.browser;
  uiResolutionLoop: for(const height of resolutions){
   const page=await browser.newPage({viewport:{width:1280,height}});page.setDefaultTimeout(2500);page.on('pageerror',e=>report.pageErrors.push({height,error:e.message}));
   const warnings=[];page.on('console',msg=>{if(msg.type()==='warning'&&msg.text().startsWith('[开机模式]'))warnings.push(msg.text());});
@@ -306,7 +318,11 @@ try{
     active=await createDiskRuntime(dir,native,{storageDirectory:path.join(report.storageWorkspace,height+'-'+String(index).padStart(2,'0')),moduleDirectory:out+'/runtime-module'});collect(active.a);const defaults=JSON.parse(fs.readFileSync(repo+'/PowerControl/settings-defaults-v1.json','utf8'));
     if(c.kind==='field-win5')active.writeRaw(JSON.parse(fs.readFileSync(repo+'/tools/boot_modes_fixture/fixtures/win5-unconfigured-20261025.json','utf8')));
     else if(c.kind==='legacy')active.writeRaw({schemaVersion:1,input:{revision:7,outputTarget:{persona:'disabled',buttonMappingEnabled:false},startupAppliedSession:'legacy-native-process'},startupDesired:{virtualGamepadPersona:'disabled'},future:{sentinel:'keep'}});
-    else if(c.kind!=='absent'){defaults.future={sentinel:'keep'};active.writeRaw(defaults);}
+    else if(c.kind!=='absent'){
+     defaults.future={sentinel:'keep'};
+     if(c.oldMouseBackend)Object.assign(defaults.gamepad,{mouseMode:'off',mouseBackend:c.oldMouseBackend});
+     active.writeRaw(defaults);
+    }
     entry.fileExistedBeforeRead=fs.existsSync(active.file);
     if(c.fault==='corrupt-no-backup'||c.fault==='future-schema'){
      const original=c.fault==='corrupt-no-backup'?'{broken-original':JSON.stringify({...defaults,schemaVersion:99});active.writeRaw(original);await page.goto(origin+'/',{waitUntil:'domcontentloaded'});
@@ -384,9 +400,9 @@ try{
      if(legacyOriginOnly)entry.unresolvedEditor=await inspectLegacyOrigin({page,focus,command,read:active.read});
      await command(page,'back');await page.locator('.boot-workbench').waitFor({state:'detached'});entry.editorPreservedDefaultOff=true;
     }
-    if(c.kind==='custom'||c.kind==='field-win5'&&c.custom){
+    if(c.kind==='custom'||c.kind==='field-win5'&&c.custom||c.expectedAutoBackend){
      const stopPower=c.kind==='custom'?await active.a.ports.startAppPowerWatch():undefined;
-     try{entry.realEdit=await editPersonaThroughUi(page,c.target,c.custom,c.kind==='custom');}
+     try{entry.realEdit=await editPersonaThroughUi(page,c.target,c.custom,c.kind==='custom',c.expectedAutoBackend);}
      finally{stopPower?.();}
      if(c.kind==='custom')await active.a.repository.updateSettings(s=>{s.extensions.bootModes.futureMetadata={provider:'fixture-peer',entries:[null,{keep:false}]};});
      const actualSettings=await active.a.repository.loadSettings(),staleContext={input:structuredClone(actualSettings.input),extensions:structuredClone(actualSettings.extensions)};staleContext.input.revision++;
@@ -480,6 +496,7 @@ try{
      assert.deepEqual({mouseMode:restored.gamepad.mouseMode,mouseBackend:restored.gamepad.mouseBackend},entry.globalMouseBeforeSelection,'startup overwrote the global mouse preference');
      entry.globalMousePreserved=true;
     }
+    if(c.expectedAutoBackend)assert.deepEqual([restored.gamepad.mouseMode,restored.gamepad.mouseBackend],['auto',c.expectedAutoBackend]);
     if(entry.sharedShortcutSaved){assert.equal(Object.hasOwn(restored.extensions.bootModes.global,'controller'),false);assert.deepEqual(restored.extensions.bootModeGlobalShortcutsBackup,entry.retiredShortcutBackup,'retired backup was duplicated or replaced');assert(restored.input.buttonMapping.rules.shortcutRules.some(r=>r.id===entry.sharedShortcutSaved));const effective=await native.invoke(active.file,{operation:'shortcutRules'});assert.equal(effective.rules.some(r=>r.id===entry.sharedShortcutSaved),true,'restart lost a shared global shortcut');entry.sharedShortcutSurvivedRestart=true;entry.nativeEffectiveRulesVerified=true;entry.noModeShortcutBackup=true;}
     const revision=restored.extensions.bootModes.revision;await next.boot.restoreSelectedBootMode();assert.equal(active.read().extensions.bootModes.revision,revision,'same boot restored more than once');const reopened=await active.startup('fixture-windows-boot-2','another-process-after-wake');assert.equal(reopened.ok,true);assert.equal(JSON.parse(reopened.content).input.outputTarget.persona,expected);
     fs.copyFileSync(active.file,dir+'/restored-settings.json');

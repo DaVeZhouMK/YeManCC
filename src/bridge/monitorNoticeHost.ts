@@ -57,6 +57,13 @@ export function startMonitorNoticeHost(){
   };
   return {wire:{powerScope,powerPublicationRevision},current};
  };
+ // Do not re-authorize a delayed native receipt using a newer Ready snapshot.
+ function feedbackPowerCurrent(value:ShortcutActionFeedback,power:ReturnType<typeof capturePower>):boolean{
+  if(value.origin!=='controller-shortcut')return true;
+  if(!power||!value.powerScope||!power.wire.powerScope.every((part,index)=>part===value.powerScope?.[index]))return false;
+  const revision=value.powerPublicationRevision;
+  return revision===undefined?value.actionId!=='power.tdpAdjust':revision===power.wire.powerPublicationRevision;
+ }
  const diagnosticHostId=++diagnosticHostSerial,diagnosticLast=new Map<string,string>();
  let diagnosticFailures=0,firstFrameLease=0;
  const diagnosticNow=()=>typeof performance!=='undefined'?performance.now():Date.now();
@@ -266,10 +273,14 @@ export function startMonitorNoticeHost(){
  async function send(value:ShortcutActionFeedback):Promise<boolean>{
   if(!desired()||!preferences?.popupEnabled||!own?.ready||own.id<1||value.expiresAtUnixMs<=Date.now())return false;
   const power=capturePower();if(!power)return false;
+  if(!feedbackPowerCurrent(value,power)){
+   if(state.inspect().current?.id===value.id)state.clear();
+   note('feedback-rejected',own,{reason:'stale-power-scope'});return false;
+  }
   const frame={type:'monitor-notice',protocol:1,hudId:own.id,nonce:own.nonce,seq:++sequence,expiresAt:value.expiresAtUnixMs,feedback:value,appearance:noticeAppearance({opacity:preferences.ymcc.opacity,theme:theme()})};
   const recipient=own;
   return invoke<boolean>('monitorNotice.frame',{hudId:own.id,nonce:own.nonce,frame,...power.wire},{timeoutMs:2000}).then(result=>{
-   const accepted=result===true&&own===recipient&&desired()&&power.current(false);
+   const accepted=result===true&&own===recipient&&desired()&&power.current(value.origin==='controller-shortcut'&&value.powerPublicationRevision!==undefined);
    if(accepted&&firstFrameLease!==recipient.leaseId){firstFrameLease=recipient.leaseId;note('frame-confirmed',recipient,{ok:true});}
    return accepted;
   }).catch(()=>false);
@@ -323,7 +334,9 @@ export function startMonitorNoticeHost(){
  };
  const offMouseMode=watchMouseModeState(observeMouseMode);
  const offFeedback=onShortcutActionFeedback(value=>{
-  if(!desired()){note('feedback-rejected',own,{reason:ended?'ended':!preferences?.popupEnabled?'off':powerHeld?'power-held':carrierBlocked?'carrier-blocked':'ambiguous'});return;}if(!state.accept(value))return;pendingFeedbackId=value.id;flushPendingFeedback();if(pendingFeedbackId)void prepare(true);
+  if(!desired()){note('feedback-rejected',own,{reason:ended?'ended':!preferences?.popupEnabled?'off':powerHeld?'power-held':carrierBlocked?'carrier-blocked':'ambiguous'});return;}
+  if(!feedbackPowerCurrent(value,capturePower())){note('feedback-rejected',own,{reason:'stale-power-scope'});return;}
+  if(!state.accept(value))return;pendingFeedbackId=value.id;flushPendingFeedback();if(pendingFeedbackId)void prepare(true);
  });
  const offUpdateReady=registerUpdateReadyPresenter(async version=>{
   if(!desired()||!own?.ready||own.id<1){void prepare(true);return false;}

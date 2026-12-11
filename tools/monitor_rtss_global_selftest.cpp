@@ -1,13 +1,18 @@
 #include <windows.h>
 #include <cstddef>
+#include <utility>
 static std::size_t readerOpens = 0, readerReads = 0, watchesOpened = 0, watchesClosed = 0;
 static HANDLE lastWatch = INVALID_HANDLE_VALUE;
 static bool denyWatch = false;
+static void (*afterRead)() = nullptr;
 static HANDLE countedCreateFileW(LPCWSTR p, DWORD a, DWORD s, LPSECURITY_ATTRIBUTES sa, DWORD c, DWORD f, HANDLE t) {
     ++readerOpens; return CreateFileW(p,a,s,sa,c,f,t);
 }
 static BOOL countedReadFile(HANDLE h, LPVOID b, DWORD n, LPDWORD r, LPOVERLAPPED o) {
-    ++readerReads; return ReadFile(h,b,n,r,o);
+    ++readerReads;
+    const BOOL ok = ReadFile(h,b,n,r,o);
+    if (ok) if (auto callback = std::exchange(afterRead, nullptr)) callback();
+    return ok;
 }
 static HANDLE countedFindFirstChangeNotificationW(LPCWSTR p, BOOL subtree, DWORD filter) {
     if (denyWatch) { SetLastError(ERROR_NOT_SUPPORTED); return INVALID_HANDLE_VALUE; }
@@ -28,6 +33,7 @@ static BOOL countedFindCloseChangeNotification(HANDLE h) {
 #undef FindFirstChangeNotificationW
 #undef FindCloseChangeNotification
 #include <cassert>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -41,7 +47,7 @@ int main(int argc, char** argv) {
     const auto path = (dir / "Global").wstring();
     auto write = [&](std::string text) { std::ofstream f(path, std::ios::binary | std::ios::trunc); assert(f.good()); f << text; f.close(); };
     std::vector<std::string> cases;
-    auto check = [&](const char* name, bool ok) { if (!ok) { std::cerr << "FAIL: " << name << '\n'; std::abort(); } cases.emplace_back(name); };
+    auto check = [&](const char* name, bool ok) { if (!ok) { std::cerr << "FAIL: " << name << '\n'; std::exit(EXIT_FAILURE); } cases.emplace_back(name); };
     for (const auto& input : {"[Framerate]\nLimit=120\n", "[framerate]\r\nLimit = 120\r\nLimitDenominator=1\r\n", "\xef\xbb\xbf[Framerate]\nLIMIT=120\n", "[Other]\nLimit=99\n[Framerate]\nLimit=120 ; cap\n"}) {
         const auto x = parseGlobal(input); check("valid integral 120", x.valid && x.fps == 120);
     }
@@ -82,6 +88,10 @@ int main(int argc, char** argv) {
     registerDirectory(registered.wstring());
     check("existing-owner directory change invalidates old cap",!reader.sample(now+=1000,tick+=1000).valid);
     const auto registeredCap=reader.sample(now+=1000,tick+=1000);check("registered path is sole source",registeredCap.valid && registeredCap.fps==30);
+    registerDirectory(L"");
+    registerDirectory(registered.wstring());
+    check("direct reader cannot reuse an observation from the previous registration",!reader.sample(now+=1000,tick+=1000).valid);
+    check("direct reader confirms the reclaimed registration",reader.sample(now+=1000,tick+=1000).fps==30);
     registerDirectory(L"");check("lost path never falls back to another installation",globalPath().empty() && !reader.sample(now+=1000,tick+=1000).valid);
     const auto quietDir=dir / "Triggered";std::filesystem::create_directories(quietDir);
     const auto quietPath=(quietDir / "Global").wstring();
@@ -128,6 +138,49 @@ int main(int argc, char** argv) {
     const auto retained=qs();check("missing notification cannot renew old observation timestamp",retained.valid && retained.ts==noWatch.ts && retained.ts<qn);
     quiet.reset();denyWatch=false;check("all notification resources returned",watchesOpened==watchesClosed);
     check("unregistered path remains unknown without creating a watch",!quiet.sample(qn,qt).valid && watchesOpened==watchesClosed);
+    registerDirectory(registered.wstring());
+    auto registeredSample=[&]{qn+=1000;qt+=1000;return quiet.sample(qn,qt);};
+    check("registered watch starts with no prior cap",!registeredSample().valid);
+    check("registered watch confirms cap",registeredSample().fps==30);
+    readsBefore=readerReads;opensBefore=readerOpens;
+    registerDirectory(registered.wstring());
+    check("repeated directory claim keeps the quiet cap",registeredSample().fps==30);
+    check("repeated directory claim performs no file IO",readerReads==readsBefore && readerOpens==opensBefore);
+    const auto retiredWatches=watchesClosed;
+    registerDirectory(L"");
+    registerDirectory(registered.wstring());
+    check("reclaimed directory cannot reuse the old cap",!registeredSample().valid);
+    check("reclaimed directory replaces the old watch and reads once",watchesClosed==retiredWatches+1 && readerReads==readsBefore+1);
+    check("reclaimed directory requires a fresh confirmation",registeredSample().fps==30);
+    quiet.reset();registerDirectory(L"");
+    check("reclaimed directory watch returned",watchesOpened==watchesClosed);
+    // Inject the owner transition after real ReadFile, with unchanged path and bytes.
+    const auto checkInFlightReclaim = [&](auto& active) {
+        registerDirectory(registered.wstring());
+        const auto next = [&]{ qn+=1000; qt+=1000; return active.sample(qn,qt); };
+        check("in-flight reclaim setup starts unconfirmed",!next().valid);
+        const auto reads = readerReads;
+        const auto closed = watchesClosed;
+        afterRead = +[]{
+            const auto previous = registeredGlobal().path;
+            const auto root = std::filesystem::path(previous).parent_path().parent_path();
+            registerDirectory(L"");
+            registerDirectory(root.wstring());
+        };
+        check("in-flight same-path reclaim rejects the old confirmation",!next().valid);
+        check("reclaim was injected during one real read",afterRead==nullptr && readerReads==reads+1);
+        return closed;
+    };
+    GlobalReader direct;
+    checkInFlightReclaim(direct);
+    check("direct reader restarts its confirmation after in-flight reclaim",!direct.sample(qn+=1000,qt+=1000).valid);
+    check("direct reader publishes only after a new confirmation",direct.sample(qn+=1000,qt+=1000).fps==30);
+    const auto beforeRetiredWatch = checkInFlightReclaim(quiet);
+    check("in-flight reclaim closes its retired watch immediately",watchesClosed==beforeRetiredWatch+1 && watchesOpened==watchesClosed);
+    check("watched reader restarts its confirmation after in-flight reclaim",!registeredSample().valid);
+    check("watched reader publishes only after a new confirmation",registeredSample().fps==30);
+    quiet.reset();registerDirectory(L"");
+    check("all in-flight reclaim watches returned",watchesOpened==watchesClosed);
     std::cout << "Native event configuration reader: opens=" << readerOpens << ", reads=" << readerReads << ", watches=" << watchesOpened << "/" << watchesClosed << ".\n";
     std::cout << "Native Global reader PASS: " << cases.size() << " assertions (10000 malformed suffixes included).\n";
 }

@@ -120,10 +120,10 @@ public:
         if(!health.required||health.connected){
             const auto action=active_?(health.connected?Action::recovered:Action::stopped):Action::none;
             active_=false;waiting_=Action::none;due_=commandRetryAt_=0;
-            if(action!=Action::none||!check_||now>=check_){
-                check_=health.required&&health.connected&&health.healthyReadDue>now?
-                    (std::min)(health.healthyReadDue,now+intervalMs):now+intervalMs;
-            }
+            if(action!=Action::none||!check_||now>=check_)check_=now+intervalMs;
+            // Reuse keeps the read's original expiry, not the last wake's timer.
+            if(health.required&&health.connected&&health.healthyReadDue>now)
+                check_=(std::min)(check_,health.healthyReadDue);
             if(health.required&&health.connected&&health.initialBackendReadDue>now)
                 check_=(std::min)(check_,health.initialBackendReadDue);
             return action;

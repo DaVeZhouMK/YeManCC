@@ -10,6 +10,7 @@ export const PRODUCT_SOURCES = [
   'src/bridge/monitorNoticeHost.ts', 'src/bridge/ipc.ts', 'src/bridge/shortcutActionFeedback.ts',
   'src/bridge/monitorShortcutNotice.ts', 'src/bridge/frameRateModel.ts', 'src/bridge/updateReadyNotice.ts',
   'src/bridge/powerLifecycleState.ts',
+  'src/bridge/mouseModePresentation.ts', 'src/bridge/mouseModeState.ts', 'src/bridge/mouseStatusHint.ts',
 ];
 export const LEGACY_INPUTS = [
   'tools/ymcc_sim/global/monitor-input/adapter.mjs',

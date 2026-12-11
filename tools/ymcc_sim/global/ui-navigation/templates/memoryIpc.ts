@@ -212,6 +212,10 @@ if(uvActions)(window as any).__uvActions=uvActions;
 // Independent read-only native power observation. Window/event delivery never
 // edits this state: missed commit and late-response regressions control both sides.
 const uiPowerFixture={state:{phase:'ready',generation:1,hardwareWritesAllowed:true,inputReady:true,resumeReady:false,hibernateAvailable:true},calls:0,holdNext:false,failNext:false,pending:[] as {value:any;resolve:(value:any)=>void}[],release(){const item=this.pending.shift();item?.resolve(item.value);}};
+// The monitor editor now submits scoped writes even in the H5 fixture.
+if(new URLSearchParams(location.search).get('route')==='/rtss')Object.assign(uiPowerFixture.state,{
+ known:true,suspendSerial:0,observedNotificationSequence:0,publicationRevision:1,notificationPending:false,
+});
 (window as any).__uiPowerFixture=uiPowerFixture;
 // Explicit Xbox fullscreen LS boundary. The real quickapp owner, XML parser,
 // top switch and gamepad engine execute; OS/file/process actions are memory only.
@@ -543,7 +547,11 @@ export async function invoke(cmd:string,args:any={}){
  // A bounded slow-save fixture exercises real Vue busy/disabled focus loss.
  if(cmd==='settings.write'&&fixture()?.scrollSaveDelay)await new Promise(resolve=>setTimeout(resolve,fixture().scrollSaveDelay));
  if(cmd==='radial.testing.configure'){
-  if(typeof args.enabled!=='boolean'||Object.keys(args).length!==1)throw Error('Invalid testing contract');
+  const power=uiPowerFixture.state, cleanup=args.enabled===false&&Object.keys(args).length===1;
+  if(typeof args.enabled!=='boolean'||!cleanup&&(Object.keys(args).length!==3||!Array.isArray(args.powerScope)||args.powerScope.length!==3))throw Error('Invalid testing contract');
+  if(!cleanup&&(power.known!==true||power.phase!=='ready'||power.hardwareWritesAllowed!==true||power.notificationPending===true||
+    args.powerPublicationRevision!==power.publicationRevision||args.powerScope.join(':')!==[power.generation,power.suspendSerial,power.observedNotificationSequence].join(':')))
+    return {ok:false,reason:'radial-power-transition'};
   const prefs=fixture()?.diagnosticPreferences;
   if(prefs?.radialReply==='reject')return {ok:false,enabled:false,reason:'fixture-radial-denied'};
   if(prefs?.radialReply==='mismatch')return {ok:true,enabled:!args.enabled,available:true};

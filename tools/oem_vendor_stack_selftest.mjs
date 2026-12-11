@@ -32,12 +32,16 @@ function productionSlice(start, end) {
 // device identification and Win32 boundaries are replaced by in-memory fixtures.
 const shieldIpc = hasShieldPolicy ? '\n#define YMCC_SHIELD_IPC_FIXTURE\n#include <limits>\n' + String.raw`
 static json g_shieldIpcSettings = json::object();
-static bool g_shieldWriteFails = false, g_shieldWriteConflict = false;
+static bool g_shieldWriteFails = false, g_shieldWriteConflict = false, g_shieldMovePublicationBeforeCommit = false;
 static unsigned g_shieldWrites = 0;
 static std::map<std::string, std::function<json(const json&)>> g_shieldIpc;
+static json shieldFixturePower() {
+    return {{"powerScope", json::array({currentPowerGeneration(), fixtureSuspendSerial, fixturePowerSequence})},
+        {"powerPublicationRevision", fixturePowerRevision}};
+}
 static json shieldFixtureSet(bool enabled) {
-    return g_shieldIpc["msiControllerShield.set"]({{"enabled", enabled},
-        {"powerScope", json::array({currentPowerGeneration(), fixtureSuspendSerial, fixturePowerSequence})}});
+    auto args=shieldFixturePower();args["enabled"]=enabled;
+    return g_shieldIpc["msiControllerShield.set"](args);
 }
 struct SettingsFileGuard {};
 static json ymSettingsReadUnlocked() { return g_shieldIpcSettings; }
@@ -53,6 +57,7 @@ static bool ymSettingsWriteDocumentUnlocked(const std::string& text, void*, void
                                             const std::function<bool()>& current = {}) {
     ++g_shieldWrites;
     *conflict = g_shieldWriteConflict;
+    if(g_shieldMovePublicationBeforeCommit)++fixturePowerRevision;
     if (g_shieldWriteFails || g_shieldWriteConflict || (current && !current())) return false;
     g_shieldIpcSettings = json::parse(text);
     return true;
@@ -60,7 +65,7 @@ static bool ymSettingsWriteDocumentUnlocked(const std::string& text, void*, void
 static void ymccResolveMachineIdentityOnce() {}
 static const char* ymccFamilyName(YmccFamily family) { return family == YmccFamily::MsiClaw ? "MsiClaw" : "Other"; }
 static void ipc_on(const char* command, std::function<json(const json&)> handler) { g_shieldIpc[command] = std::move(handler); }
-` + (main.includes('"shield-power-expired"') ? productionSlice('static bool captureTdpPowerScope(', '\nstatic void requireTdpRequestAdmission(') : '') +
+` + (main.includes('"shield-power-expired"') ? productionSlice('static bool captureTdpPowerScope(const json& scope, ymcc::sleeppower::SharedPowerV1& power) {', '\nstatic std::shared_ptr<const PowerPolicyWriteScope> bindTdpDaemonPower(') : '') +
 productionSlice('static bool ymSettingsSetInputBooleanCas(', '\nstatic bool ymSettingsExists()') +
 productionSlice('static json msiControllerShieldTargetProcessesJson()', '\nstatic bool sgShouldKeepInputDuringStandby()') +
 '\nstatic void registerShieldIpcFixture() {\n' + productionSlice('    ipc_on("msiControllerShield.get",', main.includes('    nativeShortcutActionRegisterIpc();') ? '    nativeShortcutActionRegisterIpc();' : '    ipc_on("shortcut.recording.set",') + '\n}\n' : '';
